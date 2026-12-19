@@ -27,7 +27,8 @@ module alu
   output cdb_t        out,
 
   output br_resolve_t br_out,     // to rename, ROB, issue queue, LSQ, units, fetch
-  input  br_resolve_t br_in       // same signal fed back, to kill own speculative work
+  input  br_resolve_t br_in,      // same signal fed back, to kill own speculative work
+  input  logic        flush       // drop everything (load-ordering violation)
 );
 
   // ---- 1. Arithmetic ------------------------------------------------------
@@ -97,7 +98,7 @@ module alu
   assign accept   = in_valid && in_ready;
 
   always_ff @(posedge clk) begin
-    if (rst) begin
+    if (rst || flush) begin                      // a flush drops the result and the branch outcome
       res_valid_q  <= 1'b0;
       br_out.valid <= 1'b0;
     end else begin

@@ -7,6 +7,12 @@
 //                                    |
 //                                 commit -> free list, store queue, commit trace
 //
+// Flush: a load that read a stale value (an older store to the same bytes got
+// its address after the load bypassed it) is marked violated in the LSQ. When
+// it reaches the ROB head it does not commit: every block drops everything not
+// committed, rename goes back to the committed mapping, and fetch restarts at
+// the load.
+//
 // Dispatch is the glue below: a renamed uop leaves rename only when the ROB,
 // the issue queue and (for loads and stores) the LSQ can all take it.
 
@@ -37,6 +43,7 @@ module core_top
   cdb_t        cdb;                // common data bus
   logic        mispredict;
   assign mispredict = br.valid && br.mispredict;
+  logic        flush;              // load-ordering violation at the ROB head
 
   // fetch -> decode
   logic       f_valid, f_ready;
@@ -77,8 +84,10 @@ module core_top
   cdb_t               unit_out [NUM_FUS];
 
   // commit
-  logic  commit_valid;
+  logic  commit_valid;             // the ROB head is ready to commit
+  logic  commit_ok;                // ... and does (not flushed)
   uop_t  commit_uop;
+  logic  load_violation;
   logic  store_commit_ready;
   logic  commit_store_valid;
   word_t commit_store_addr, commit_store_data;
@@ -89,8 +98,8 @@ module core_top
   fetch u_fetch (
     .clk            (clk),
     .rst            (rst),
-    .redirect_valid (mispredict),
-    .redirect_pc    (br.target),
+    .redirect_valid (mispredict || flush),
+    .redirect_pc    (flush ? commit_uop.d.pc : br.target),
     .resolve_valid  (br.valid),
     .imem_req       (imem_req),
     .imem_req_ready (imem_req_ready),
@@ -115,7 +124,7 @@ module core_top
   decode u_decode (
     .clk       (clk),
     .rst       (rst),
-    .flush     (mispredict),
+    .flush     (mispredict || flush),
     .in_valid  (f_valid),
     .in_ready  (f_ready),
     .in        (f_pkt),
@@ -135,8 +144,11 @@ module core_top
     .out               (r_uop),
     .cdb               (cdb),
     .br                (br),
-    .commit_free_valid (commit_valid && commit_uop.d.writes_rd),
-    .commit_free_preg  (commit_uop.prd_old)
+    .commit_free_valid (commit_ok && commit_uop.d.writes_rd),
+    .commit_free_preg  (commit_uop.prd_old),
+    .commit_rd         (commit_uop.d.rd),
+    .commit_prd        (commit_uop.prd),
+    .flush             (flush)
   );
 
   // ---------------------------------------------------------------------------
@@ -166,6 +178,7 @@ module core_top
     .cdb         (cdb),
     .br          (br),
     .rob_head    (rob_head),
+    .flush       (flush),
     .fu_ready    (fu_ready),
     .issue_valid (issue_valid),
     .issue_uop   (issue_uop)
@@ -202,7 +215,8 @@ module core_top
     .out_ready (unit_out_grant[FU_ALU]),
     .out       (unit_out[FU_ALU]),
     .br_out    (br),
-    .br_in     (br)
+    .br_in     (br),
+    .flush     (flush)
   );
 
   mul u_mul (
@@ -216,7 +230,8 @@ module core_top
     .out_valid (unit_out_valid[FU_MUL]),
     .out_ready (unit_out_grant[FU_MUL]),
     .out       (unit_out[FU_MUL]),
-    .br        (br)
+    .br        (br),
+    .flush     (flush)
   );
 
   div u_div (
@@ -230,7 +245,8 @@ module core_top
     .out_valid (unit_out_valid[FU_DIV]),
     .out_ready (unit_out_grant[FU_DIV]),
     .out       (unit_out[FU_DIV]),
-    .br        (br)
+    .br        (br),
+    .flush     (flush)
   );
 
   lsq u_lsq (
@@ -249,11 +265,14 @@ module core_top
     .out_valid          (unit_out_valid[FU_LSU]),
     .out_ready          (unit_out_grant[FU_LSU]),
     .out                (unit_out[FU_LSU]),
-    .commit_store       (commit_valid && commit_uop.d.is_store),
+    .commit_store       (commit_ok && commit_uop.d.is_store),
+    .commit_load        (commit_ok && commit_uop.d.is_load),
     .store_commit_ready (store_commit_ready),
     .commit_store_valid (commit_store_valid),
     .commit_store_addr  (commit_store_addr),
     .commit_store_data  (commit_store_data),
+    .load_violation     (load_violation),
+    .flush              (flush),
     .br                 (br),
     .dmem_req           (dmem_req),
     .dmem_req_ready     (dmem_req_ready),
@@ -284,12 +303,17 @@ module core_top
     .br                 (br),
     .commit_valid       (commit_valid),
     .commit_uop         (commit_uop),
-    .store_commit_ready (store_commit_ready)
+    .store_commit_ready (store_commit_ready),
+    .flush              (flush)
   );
+
+  // The oldest load is always the LSQ's oldest, so its violation bit applies
+  assign flush     = commit_valid && commit_uop.d.is_load && load_violation;
+  assign commit_ok = commit_valid && !flush;
 
   always_comb begin
     trace           = '0;
-    trace.valid     = commit_valid;
+    trace.valid     = commit_ok;
     trace.pc        = commit_uop.d.pc;
     trace.insn      = commit_uop.d.insn;
     trace.rd_we     = commit_uop.d.writes_rd;

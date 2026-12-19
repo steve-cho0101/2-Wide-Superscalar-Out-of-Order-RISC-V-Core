@@ -45,12 +45,18 @@ module tb_top
   int     trace_fd;
   longint cycles;
   longint retired;
+  longint flushes;        // load-ordering violations (each refetches from the load)
+  bit     ended;          // the store to TOHOST has committed: the program is over
+  logic   to_host;        // this commit is that store
+  assign to_host = trace.mem_we && trace.mem_addr == TOHOST_ADDR;
 
   initial begin
     rst      = 1'b1;
     trace_fd = 0;
     cycles   = 0;
     retired  = 0;
+    flushes  = 0;
+    ended    = 1'b0;
     if (!$value$plusargs("HEX=%s", hex_file))
       $fatal(1, "missing +HEX=<program.hex>");
     if (!$value$plusargs("MAX_CYCLES=%d", max_cycles))
@@ -73,8 +79,21 @@ module tb_top
   always @(posedge clk) begin
     if (!rst) begin
       cycles <= cycles + 1;
+      if (dut.u_core.flush) flushes <= flushes + 1;
 
-      if (trace.valid) begin
+      // Every register rename handed out belongs to an instruction in the ROB.
+      // With the ROB empty, none may be outstanding (a flush that loses
+      // registers would otherwise only show up when the free list runs dry).
+      if (dut.u_core.u_rob.empty &&
+          dut.u_core.u_rename.u_free_list.head != dut.u_core.u_rename.u_free_list.cmt_head)
+        $fatal(1, "free list: registers handed out with the ROB empty (cycle %0d)", cycles);
+
+      // The store to TOHOST ends the program. It reaches memory (and raises
+      // halt) a few cycles after it commits, so anything committing after it
+      // is not part of the program, and it is not in the reference trace either.
+      if (trace.valid && to_host) ended <= 1'b1;
+
+      if (trace.valid && !ended && !to_host) begin
         retired <= retired + 1;
         if (trace_fd != 0) begin
           $fwrite(trace_fd, "%08x %08x", trace.pc, trace.insn);
@@ -87,8 +106,8 @@ module tb_top
       end
 
       if (halt) begin
-        $display("cycles=%0d retired=%0d IPC=%0.3f (memory latency %0d)", cycles, retired,
-                 cycles == 0 ? 0.0 : real'(retired) / real'(cycles), MEM_LAT);
+        $display("cycles=%0d retired=%0d IPC=%0.3f flushes=%0d (memory latency %0d)", cycles, retired,
+                 cycles == 0 ? 0.0 : real'(retired) / real'(cycles), flushes, MEM_LAT);
         if (trace_fd != 0) $fclose(trace_fd);
         if (exit_code == 0) begin
           $display("PASS");

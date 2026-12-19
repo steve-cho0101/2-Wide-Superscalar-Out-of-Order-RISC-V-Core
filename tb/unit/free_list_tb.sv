@@ -41,6 +41,8 @@ module free_list_tb;
     .can_alloc       (can_alloc),
     .free_valid      (free_valid),
     .free_preg       (free_preg),
+    .commit_pop      (1'b0),
+    .flush           (1'b0),
     .ckpt_save       (ckpt_save),
     .ckpt_save_id    (ckpt_save_id),
     .ckpt_restore    (ckpt_restore),

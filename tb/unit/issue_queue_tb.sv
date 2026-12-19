@@ -44,6 +44,7 @@ module issue_queue_tb;
     .cdb         (cdb),
     .br          (br),
     .rob_head    (rob_head),
+    .flush       (1'b0),
     .fu_ready    (fu_ready),
     .issue_valid (issue_valid),
     .issue_uop   (issue_uop)

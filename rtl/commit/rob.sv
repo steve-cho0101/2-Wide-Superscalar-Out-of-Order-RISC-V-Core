@@ -10,6 +10,8 @@
 //   [x] commit the head when done; for a store, only when store_commit_ready
 //   [x] misprediction: move the tail back to just after the branch (br.rob_idx)
 //   [x] decide how many uops may commit per cycle (start with 1) -> 1
+//   [x] flush: drop every entry; the head does not commit (core_top raises it when
+//       the head is a violated load, and then ignores commit_valid)
 
 module rob
   import core_pkg::*;
@@ -31,7 +33,8 @@ module rob
   // Commit
   output logic        commit_valid,
   output uop_t        commit_uop,
-  input  logic        store_commit_ready   // store queue can accept a committing store
+  input  logic        store_commit_ready,  // store queue can accept a committing store
+  input  logic        flush                // drop everything; the head does not commit
 );
 
   uop_t           entries [ROB_DEPTH];
@@ -81,7 +84,9 @@ module rob
       // Allocate, or drop everything after a mispredicted branch. Recovery wins:
       // whatever is being dispatched this cycle is on the wrong path too.
       // Wrong-path entries need no clearing: done is cleared when a slot is reused.
-      if (recover) begin
+      if (flush) begin
+        tail <= head;
+      end else if (recover) begin
         tail <= br_ptr + 1'b1;
       end else if (do_alloc) begin
         entries[tail_idx] <= alloc_uop;
@@ -89,7 +94,7 @@ module rob
         tail              <= tail + 1'b1;
       end
 
-      if (commit_valid) head <= head + 1'b1;
+      if (commit_valid && !flush) head <= head + 1'b1;
     end
   end
 

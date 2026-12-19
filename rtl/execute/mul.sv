@@ -7,6 +7,7 @@
 //   [ ] carry prd, rob_idx and br_mask down the pipeline with the operands
 //   [ ] stall the whole pipeline when the last stage is valid and out_ready is low
 //   [ ] kill stages under a mispredicted branch; clear resolved bits from br_mask
+//   [ ] flush: drop everything in flight
 
 module mul
   import core_pkg::*;
@@ -24,7 +25,8 @@ module mul
   input  logic        out_ready,
   output cdb_t        out,
 
-  input  br_resolve_t br
+  input  br_resolve_t br,
+  input  logic        flush      // drop everything in flight (load-ordering violation)
 );
 
   // TODO: replace these placeholders.

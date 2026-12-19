@@ -8,6 +8,7 @@
 //   [ ] signed operations through absolute values and sign fix-up
 //   [ ] in_ready only when idle
 //   [ ] abort if the operation is under a mispredicted branch
+//   [ ] flush: drop everything in flight
 
 module div
   import core_pkg::*;
@@ -25,7 +26,8 @@ module div
   input  logic        out_ready,
   output cdb_t        out,
 
-  input  br_resolve_t br
+  input  br_resolve_t br,
+  input  logic        flush      // drop everything in flight (load-ordering violation)
 );
 
   // TODO: replace these placeholders.

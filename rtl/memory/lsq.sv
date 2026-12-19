@@ -1,32 +1,50 @@
 // lsq.sv
-// Load queue and store queue. Loads execute speculatively and may pass older
-// stores whose addresses are known not to match. Stores write memory only
-// after they commit.
+// Load queue and store queue with speculative load bypassing.
+//
+// Both are circular buffers in program order (with a lap bit, like the ROB).
+//
+//   Store queue: three pointers
+//
+//     sq_head          sq_cmt                     sq_tl
+//        | completed     | finished / waiting        |
+//        | (committed,   | (not committed: may       |
+//        |  not yet in   |  still be flushed)        |
+//        |  memory)      |                           |
+//
+//     Committing a store only moves sq_cmt, so commit never waits for memory.
+//     Completed stores drain to memory from sq_head when the port is free.
+//
+//   Load queue: every load from dispatch until it commits. Once it has its
+//   value it is the "finished load buffer": it stays so that older stores can
+//   still check it.
+//
+// A load goes as soon as it has its address. It checks every older store
+// (finished and completed):
+//   - youngest match that covers its bytes  -> forward that store's data
+//   - match that covers only some bytes      -> wait until that store is in memory
+//   - otherwise                              -> read memory
+// Older stores whose address is not known yet are skipped (speculative load
+// bypassing), and the load remembers which ones it skipped.
+//
+// When a store completes (commits), it checks the finished loads: a load that
+// skipped this store and reads any byte it writes has a stale value. It is
+// marked violated. When it reaches the ROB head it does not commit: core_top
+// flushes everything and fetch restarts at the load (load_violation, flush).
 //
 // TODO
-//   Dispatch
-//   [ ] allocate a load-queue or store-queue entry in program order; give out lq/sq indices
-//   Execute
-//   [ ] address = rs1 + imm; stores also capture rs2 (data)
-//   [ ] a store sends a CDB packet (writes_rd = 0) when its address and data are known,
-//       so the ROB can mark it done
-//   [ ] a load checks every older store:
-//         older store with unknown address        -> wait (or speculate, see below)
-//         youngest older store with same address  -> forward its data
-//         otherwise                               -> read memory
-//   [ ] lb/lbu/lh/lhu/lw: byte select and sign extension
-//   Memory (variable latency: see mem_req_t in core_pkg)
-//   [ ] a load sends a request and waits for its response; it may take many cycles
-//   [ ] responses come back in request order: keep a FIFO of which load each one is for
-//   [ ] a response for a load that was flushed in the meantime must be dropped
-//   [ ] decide whether loads and committed stores share the port, and who has priority
-//   Commit
-//   [ ] a committed store goes to memory from the head of the store queue
-//   [ ] store_commit_ready = there is room to accept it
-//   Recovery
-//   [ ] drop entries under a mispredicted branch; move the tails back
-//   Optional, later
-//   [ ] speculate past unknown store addresses and replay on a violation
+//   [x] allocate a load-queue or store-queue entry in program order; give out lq/sq indices
+//   [x] address = rs1 + imm; stores also capture rs2 (data)
+//   [x] a store sends a CDB packet (writes_rd = 0) when its address and data are known
+//   [x] a load forwards, waits on a partial match, or reads memory
+//   [x] speculative load bypassing past unknown store addresses; violation check at
+//       store completion; flush from the load at commit
+//   [x] lb/lbu/lh/lhu/lw: byte select and sign extension
+//   [x] one load read in flight; a flushed load's answer is dropped
+//   [x] one port: a load read first, a draining store when the store queue is full
+//   [x] completed store buffer: commit moves sq_cmt; stores drain from sq_head
+//   [ ] drop entries under a mispredicted branch; move the tails back (step 6)
+//   [ ] more than one load in flight; younger loads pass a blocked older one
+//   [ ] a predictor so a load that keeps being flushed waits for its store
 
 module lsq
   import core_pkg::*;
@@ -55,12 +73,15 @@ module lsq
 
   // Commit
   input  logic            commit_store,
+  input  logic            commit_load,
   output logic            store_commit_ready,
   output logic            commit_store_valid,   // for the commit trace
   output word_t           commit_store_addr,
   output word_t           commit_store_data,
+  output logic            load_violation,       // the oldest load read a stale value
+  input  logic            flush,                // drop everything not committed
 
-  input  br_resolve_t     br,
+  input  br_resolve_t     br,                   // unused until step 6
 
   // Data memory (or D-cache): request / response
   output mem_req_t        dmem_req,
@@ -68,17 +89,352 @@ module lsq
   input  mem_resp_t       dmem_resp
 );
 
-  // TODO: replace these placeholders.
-  assign alloc_ready        = 1'b0;
-  assign lq_tail            = '0;
-  assign sq_tail            = '0;
-  assign in_ready           = 1'b0;
-  assign out_valid          = 1'b0;
-  assign out                = '0;
-  assign store_commit_ready = 1'b0;
-  assign commit_store_valid = 1'b0;
-  assign commit_store_addr  = '0;
-  assign commit_store_data  = '0;
-  assign dmem_req           = '0;
+  // ---- Entries --------------------------------------------------------------------
+  typedef struct packed {
+    logic          addr_ok;     // executed: addr and data known
+    logic          sent;        // its done packet has been on the CDB
+    word_t         addr;
+    word_t         data;        // rs2, as is (for the trace)
+    logic [2:0]    funct3;      // sb / sh / sw
+    rob_idx_t      rob_idx;
+  } sq_entry_t;
+
+  typedef struct packed {
+    logic          addr_ok;     // executed: addr known
+    logic          issued;      // forwarded, or its memory read was sent
+    logic          done;        // value known
+    logic          sent;        // value has been on the CDB
+    logic          violated;    // an older store wrote its bytes after it read them
+    logic [SQ_DEPTH-1:0] skipped; // older stores (by slot) it went past with unknown address
+    word_t         addr;
+    word_t         value;
+    logic [2:0]    funct3;      // lb / lh / lw / lbu / lhu
+    logic          writes_rd;
+    preg_t         prd;
+    rob_idx_t      rob_idx;
+    logic [SQ_W:0] sq_tail_at;  // store-queue tail at dispatch: older stores are before it
+  } lq_entry_t;
+
+  sq_entry_t     sq [SQ_DEPTH];
+  lq_entry_t     lq [LQ_DEPTH];
+  logic [SQ_W:0] sq_head;          // oldest store not yet in memory (with lap bit)
+  logic [SQ_W:0] sq_cmt;           // oldest store not yet committed
+  logic [SQ_W:0] sq_tl;
+  logic [LQ_W:0] lq_head, lq_tl;   // oldest uncommitted load, next free
+
+  logic            ld_busy;        // a load read is in flight
+  logic            ld_drop;        // ... for a load that has been flushed
+  logic [LQ_W-1:0] ld_idx;         // ... for this entry
+
+  // ---- Byte lanes -------------------------------------------------------------------
+  // Bytes a 1/2/4-byte access touches within its word.
+  function automatic logic [3:0] byte_mask(logic [2:0] f3, logic [1:0] off);
+    case (f3[1:0])
+      2'b00:   return 4'b0001 << off;
+      2'b01:   return 4'b0011 << off;
+      default: return 4'b1111;
+    endcase
+  endfunction
+
+  // Store data repeated in every lane, so the byte enables alone pick the lane.
+  function automatic word_t lanes(logic [2:0] f3, word_t d);
+    case (f3[1:0])
+      2'b00:   return {4{d[7:0]}};
+      2'b01:   return {2{d[15:0]}};
+      default: return d;
+    endcase
+  endfunction
+
+  // A load's value from the word holding it: shift down, then sign or zero extend.
+  function automatic word_t load_value(logic [2:0] f3, logic [1:0] off, word_t w);
+    word_t s;
+    s = w >> (8 * off);
+    case (f3)
+      3'b000:  return {{24{s[7]}},  s[7:0]};     // lb
+      3'b001:  return {{16{s[15]}}, s[15:0]};    // lh
+      3'b100:  return {24'b0, s[7:0]};           // lbu
+      3'b101:  return {16'b0, s[15:0]};          // lhu
+      default: return s;                         // lw
+    endcase
+  endfunction
+
+  // Do two accesses touch a common byte?
+  function automatic logic overlap(word_t a1, logic [2:0] f1, word_t a2, logic [2:0] f2);
+    return (a1[31:2] == a2[31:2]) && ((byte_mask(f1, a1[1:0]) & byte_mask(f2, a2[1:0])) != 0);
+  endfunction
+
+  // Is load-queue slot i in use?
+  function automatic logic lq_live(int i);
+    logic [LQ_W:0] off;
+    off = (LQ_W+1)'(i) - {1'b0, lq_head[LQ_W-1:0]};
+    off[LQ_W] = 1'b0;                                       // distance from head, mod depth
+    return off < (lq_tl - lq_head);
+  endfunction
+
+  // ---- Dispatch -------------------------------------------------------------------
+  logic lq_full, sq_full;
+  assign lq_full = (lq_tl[LQ_W] != lq_head[LQ_W]) && (lq_tl[LQ_W-1:0] == lq_head[LQ_W-1:0]);
+  assign sq_full = (sq_tl[SQ_W] != sq_head[SQ_W]) && (sq_tl[SQ_W-1:0] == sq_head[SQ_W-1:0]);
+
+  // From the uop, not alloc_valid: alloc_valid is computed from alloc_ready.
+  assign alloc_ready = alloc_uop.d.is_load ? !lq_full : !sq_full;
+  assign lq_tail     = lq_tl[LQ_W-1:0];
+  assign sq_tail     = sq_tl[SQ_W-1:0];
+
+  // ---- Execute: the entry already exists, so execute only fills it in -------------
+  assign in_ready = 1'b1;
+
+  word_t ex_addr;
+  assign ex_addr = rs1_val + uop.d.imm;
+
+  // ---- Commit -----------------------------------------------------------------------
+  // A store: the oldest uncommitted one becomes completed.
+  // A load: the oldest one leaves, unless it is violated (then core_top flushes).
+  sq_entry_t sq_c, sq_h;
+  assign sq_c               = sq[sq_cmt[SQ_W-1:0]];
+  assign sq_h               = sq[sq_head[SQ_W-1:0]];
+  assign store_commit_ready = 1'b1;
+  assign commit_store_valid = commit_store;
+  assign commit_store_addr  = sq_c.addr;
+  assign commit_store_data  = sq_c.data;
+  assign load_violation     = (lq_tl != lq_head) && lq[lq_head[LQ_W-1:0]].violated;
+
+  // ---- Loads: the oldest load with an address checks older stores ------------------
+  logic                ld_found, ld_wait, ld_fwd, ld_mem;
+  logic [LQ_W-1:0]     ld_pick;
+  word_t               fwd_value;
+  logic [SQ_DEPTH-1:0] ld_skipped;
+
+  always_comb begin
+    logic [LQ_W:0]   lp;
+    logic [SQ_W:0]   sp;
+    logic [SQ_W:0]   n_old;
+    logic [3:0]      lmask, smask, match_mask;
+    logic            match;
+    sq_entry_t       st, match_st;
+    lq_entry_t       ld;
+
+    ld_found = 1'b0;
+    ld_pick  = '0;
+    for (int k = 0; k < LQ_DEPTH; k++) begin
+      lp = lq_head + (LQ_W+1)'(k);
+      if (!ld_found && (LQ_W+1)'(k) < (lq_tl - lq_head) &&
+          lq[lp[LQ_W-1:0]].addr_ok && !lq[lp[LQ_W-1:0]].issued) begin
+        ld_found = 1'b1;
+        ld_pick  = lp[LQ_W-1:0];
+      end
+    end
+
+    // Older stores, oldest first: from the store-queue head up to sq_tail_at
+    ld         = lq[ld_pick];
+    lmask      = byte_mask(ld.funct3, ld.addr[1:0]);
+    n_old      = ld.sq_tail_at - sq_head;
+    match      = 1'b0;
+    match_mask = '0;
+    match_st   = '0;
+    ld_skipped = '0;
+    for (int k = 0; k < SQ_DEPTH; k++) begin
+      sp    = sq_head + (SQ_W+1)'(k);
+      st    = sq[sp[SQ_W-1:0]];
+      smask = byte_mask(st.funct3, st.addr[1:0]);
+      if ((SQ_W+1)'(k) < n_old) begin
+        if (!st.addr_ok) begin
+          ld_skipped[sp[SQ_W-1:0]] = 1'b1;          // bypass it, speculatively
+        end else if (st.addr[31:2] == ld.addr[31:2] && (smask & lmask) != 0) begin
+          match      = 1'b1;                        // later (younger) matches win
+          match_mask = smask;
+          match_st   = st;
+          // A store that writes every byte hides the older ones: skipping them is safe
+          if ((lmask & ~smask) == 0) ld_skipped = '0;
+        end
+      end
+    end
+
+    // Forward only if the store wrote every byte the load reads; otherwise wait
+    // until that store is in memory.
+    ld_wait   = match && (lmask & ~match_mask) != 0;
+    ld_fwd    = ld_found && !ld_wait && match;
+    ld_mem    = ld_found && !ld_wait && !match;
+    fwd_value = load_value(ld.funct3, ld.addr[1:0], lanes(match_st.funct3, match_st.data));
+  end
+
+  // ---- Memory port: a load read first, else drain a completed store ------------------
+  // A full store queue drains first, so loads cannot keep stores out forever.
+  // (With one read in flight this cannot happen yet: while a read is out, the
+  // port is free for stores. It matters once more reads can be in flight.)
+  logic ld_want, st_drain, ld_req_fire, st_fire, resp_now;
+  assign ld_want     = ld_mem && !ld_busy;
+  assign st_drain    = (sq_head != sq_cmt) && (!ld_want || sq_full);
+  assign ld_req_fire = ld_want && !st_drain && dmem_req_ready;
+  assign st_fire     = st_drain && dmem_req_ready;
+  assign resp_now    = ld_busy && dmem_resp.valid;
+
+  always_comb begin
+    dmem_req = '0;
+    if (st_drain) begin
+      dmem_req.valid = 1'b1;
+      dmem_req.we    = 1'b1;
+      dmem_req.addr  = sq_h.addr;
+      dmem_req.be    = byte_mask(sq_h.funct3, sq_h.addr[1:0]);
+      dmem_req.wdata = lanes(sq_h.funct3, sq_h.data);
+    end else if (ld_want) begin
+      dmem_req.valid = 1'b1;
+      dmem_req.addr  = lq[ld_pick].addr;
+    end
+  end
+
+  // ---- To the CDB: a finished load first, else a store's done packet --------------
+  logic            out_is_ld;
+  logic [LQ_W-1:0] out_lq;
+  logic [SQ_W-1:0] out_sq;
+
+  always_comb begin
+    logic [LQ_W:0] lp;
+    logic [SQ_W:0] sp;
+    logic          found_ld, found_st;
+
+    found_ld = 1'b0;
+    found_st = 1'b0;
+    out_lq   = '0;
+    out_sq   = '0;
+    for (int k = 0; k < LQ_DEPTH; k++) begin
+      lp = lq_head + (LQ_W+1)'(k);
+      if (!found_ld && (LQ_W+1)'(k) < (lq_tl - lq_head) &&
+          lq[lp[LQ_W-1:0]].done && !lq[lp[LQ_W-1:0]].sent) begin
+        found_ld = 1'b1;
+        out_lq   = lp[LQ_W-1:0];
+      end
+    end
+    for (int k = 0; k < SQ_DEPTH; k++) begin
+      sp = sq_cmt + (SQ_W+1)'(k);                 // completed stores have all been sent
+      if (!found_st && (SQ_W+1)'(k) < (sq_tl - sq_cmt) &&
+          sq[sp[SQ_W-1:0]].addr_ok && !sq[sp[SQ_W-1:0]].sent) begin
+        found_st = 1'b1;
+        out_sq   = sp[SQ_W-1:0];
+      end
+    end
+
+    out_is_ld = found_ld;
+    out_valid = found_ld || found_st;
+    out       = '0;
+    out.valid = out_valid;
+    if (found_ld) begin
+      out.writes_rd = lq[out_lq].writes_rd;
+      out.prd       = lq[out_lq].prd;
+      out.rob_idx   = lq[out_lq].rob_idx;
+      out.value     = lq[out_lq].value;
+    end else begin
+      out.writes_rd = 1'b0;                       // a store wakes nothing
+      out.rob_idx   = sq[out_sq].rob_idx;
+    end
+  end
+
+  // ---- State ------------------------------------------------------------------------
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      lq_head <= '0;
+      lq_tl   <= '0;
+      sq_head <= '0;
+      sq_cmt  <= '0;
+      sq_tl   <= '0;
+      ld_busy <= 1'b0;
+      ld_drop <= 1'b0;
+      for (int i = 0; i < LQ_DEPTH; i++) lq[i] <= '0;
+      for (int i = 0; i < SQ_DEPTH; i++) sq[i] <= '0;
+    end else begin
+      // The memory port runs on through a flush: a read already sent still
+      // answers (and is dropped), and completed stores keep draining.
+      ld_busy <= (ld_busy && !resp_now) || ld_req_fire;
+      if (resp_now) ld_drop <= 1'b0;
+
+      if (st_fire) begin
+        sq[sq_head[SQ_W-1:0]] <= '0;
+        sq_head               <= sq_head + 1'b1;
+      end
+
+      if (flush) begin
+        // Everything not committed goes: all loads, the uncommitted stores
+        lq_tl   <= lq_head;
+        sq_tl   <= sq_cmt;
+        ld_drop <= (ld_busy && !resp_now) || ld_req_fire;
+      end else begin
+        // Dispatch
+        if (alloc_valid && alloc_ready) begin
+          if (alloc_uop.d.is_load) begin
+            lq[lq_tail] <= '{addr_ok:    1'b0,
+                             issued:     1'b0,
+                             done:       1'b0,
+                             sent:       1'b0,
+                             violated:   1'b0,
+                             skipped:    '0,
+                             addr:       '0,
+                             value:      '0,
+                             funct3:     alloc_uop.d.funct3,
+                             writes_rd:  alloc_uop.d.writes_rd,
+                             prd:        alloc_uop.prd,
+                             rob_idx:    alloc_uop.rob_idx,
+                             sq_tail_at: sq_tl};
+            lq_tl <= lq_tl + 1'b1;
+          end else begin
+            sq[sq_tail] <= '{addr_ok: 1'b0,
+                             sent:    1'b0,
+                             addr:    '0,
+                             data:    '0,
+                             funct3:  alloc_uop.d.funct3,
+                             rob_idx: alloc_uop.rob_idx};
+            sq_tl <= sq_tl + 1'b1;
+          end
+        end
+
+        // Execute
+        if (in_valid) begin
+          if (uop.d.is_load) begin
+            lq[uop.lq_idx].addr    <= ex_addr;
+            lq[uop.lq_idx].addr_ok <= 1'b1;
+          end else begin
+            sq[uop.sq_idx].addr    <= ex_addr;
+            sq[uop.sq_idx].data    <= rs2_val;
+            sq[uop.sq_idx].addr_ok <= 1'b1;
+          end
+        end
+
+        // Loads: forward, or send the read; either way remember what was skipped
+        if (ld_fwd) begin
+          lq[ld_pick].issued  <= 1'b1;
+          lq[ld_pick].skipped <= ld_skipped;
+          lq[ld_pick].done    <= 1'b1;
+          lq[ld_pick].value   <= fwd_value;
+        end
+        if (ld_req_fire) begin
+          lq[ld_pick].issued  <= 1'b1;
+          lq[ld_pick].skipped <= ld_skipped;
+          ld_idx              <= ld_pick;
+        end
+        if (resp_now && !ld_drop) begin
+          lq[ld_idx].done  <= 1'b1;
+          lq[ld_idx].value <= load_value(lq[ld_idx].funct3, lq[ld_idx].addr[1:0], dmem_resp.rdata);
+        end
+
+        // CDB
+        if (out_valid && out_ready) begin
+          if (out_is_ld) lq[out_lq].sent <= 1'b1;
+          else           sq[out_sq].sent <= 1'b1;
+        end
+
+        // Store completion: check the finished loads that skipped this store
+        if (commit_store) begin
+          for (int i = 0; i < LQ_DEPTH; i++) begin
+            if (lq_live(i) && lq[i].issued && lq[i].skipped[sq_cmt[SQ_W-1:0]] &&
+                overlap(lq[i].addr, lq[i].funct3, sq_c.addr, sq_c.funct3))
+              lq[i].violated <= 1'b1;
+          end
+          sq_cmt <= sq_cmt + 1'b1;
+        end
+
+        // Load commit: it leaves the finished load buffer
+        if (commit_load) lq_head <= lq_head + 1'b1;
+      end
+    end
+  end
 
 endmodule

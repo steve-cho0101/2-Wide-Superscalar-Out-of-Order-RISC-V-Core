@@ -31,6 +31,7 @@ module issue_queue
   input  cdb_t               cdb,
   input  br_resolve_t        br,           // unused until step 6
   input  rob_idx_t           rob_head,     // oldest uop in flight: ages are measured from here
+  input  logic               flush,        // drop everything
 
   // To units, indexed by fu_t. A uop leaves when issue_valid and fu_ready are both 1.
   input  logic [NUM_FUS-1:0] fu_ready,
@@ -101,7 +102,7 @@ module issue_queue
 
   // ---- State ---------------------------------------------------------------------------
   always_ff @(posedge clk) begin
-    if (rst) begin
+    if (rst || flush) begin
       for (int i = 0; i < IQ_DEPTH; i++) valid[i] <= 1'b0;
     end else begin
       // Wakeup: remember broadcasts for later cycles

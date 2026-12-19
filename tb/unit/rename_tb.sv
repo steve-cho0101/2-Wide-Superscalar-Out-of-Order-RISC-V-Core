@@ -48,7 +48,10 @@ module rename_tb;
     .cdb               (cdb),
     .br                (br),
     .commit_free_valid (commit_free_valid),
-    .commit_free_preg  (commit_free_preg)
+    .commit_free_preg  (commit_free_preg),
+    .commit_rd         ('0),
+    .commit_prd        ('0),
+    .flush             (1'b0)
   );
 
   int errors = 0;

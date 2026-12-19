@@ -44,7 +44,8 @@ module rob_tb;
     .br                 (br),
     .commit_valid       (commit_valid),
     .commit_uop         (commit_uop),
-    .store_commit_ready (store_commit_ready)
+    .store_commit_ready (store_commit_ready),
+    .flush              (1'b0)
   );
 
   int errors = 0;

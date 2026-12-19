@@ -16,6 +16,37 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-19: Speculative load bypassing, with a flush from the load at commit
+
+Context: A load whose older stores have unknown addresses either waits for all
+of them (safe, slow) or goes ahead and risks reading a stale value.
+Options: (a) wait (the first version of the LSQ); (b) go ahead, keep finished
+loads until they commit, and check them when each older store completes
+(speculative load bypassing, as in the "finished / completed store buffer"
+scheme). For (b), a violation must be undone: flush at once from the load
+(needs a RAT checkpoint at every load), or flush when the load reaches the ROB
+head (needs only the committed state).
+Decision: (b), with the flush at commit. Each load records which older stores
+it skipped (a bit per store-queue slot; a younger store that covers all its
+bytes clears the older bits). When a store commits, any finished load that
+skipped it and overlaps it is marked violated. At the ROB head a violated load
+does not commit: every block drops what is not committed, rename copies a
+retirement RAT (updated at commit) into the RAT, the free list moves its head
+back to cmt_head (the head as of the last committed allocation), completed
+stores keep draining, and fetch restarts at the load. The rerun cannot be
+flushed again: by then every older store has committed. Checking at store
+commit rather than at store execute finds violations later but needs no
+comparison of ages, since every load in the queue is younger than a committing
+store. The same flush can serve exceptions and interrupts later.
+Result: sw/tests/mem_order.S matches the reference model with 12 flushes at
+memory latency 1 (none at 3 or 10: fetch is then too slow for a load to get
+ahead). Deliberately broken versions (no flush, no RAT restore, free-list head
+not restored, ROB not emptied, flushed stores kept, a flushed read not dropped,
+no violation marked, a covering store not hiding older ones) all fail, in
+mem_order or the LSQ check; the tb_top check that no register is outstanding
+while the ROB is empty catches the free-list leak. To do: a predictor so a load
+that keeps being flushed waits instead; more than one load in flight.
+
 ## 2026-12-18: CDB arbiter uses round robin
 
 Context: Four units (ALU, MUL, DIV, LSU) can finish in the same cycle, but the

@@ -39,7 +39,8 @@ module alu_tb;
     .out_ready (out_ready),
     .out       (out),
     .br_out    (br),
-    .br_in     ('0)
+    .br_in     ('0),
+    .flush     (1'b0)
   );
 
   int errors = 0;

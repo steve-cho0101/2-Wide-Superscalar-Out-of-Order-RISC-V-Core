@@ -18,6 +18,8 @@
 //   [ ] on a correct prediction: release the checkpoint                     (step 6)
 //   [ ] on a misprediction: restore the RAT and free-list head from the checkpoint (step 6)
 //   [x] return prd_old to the free list at commit
+//   [x] retirement RAT (the committed mapping); a flush copies it into the RAT,
+//       clears the busy table and moves the free-list head back
 //
 // Until step 6, fetch stops after every branch, so nothing is ever on the wrong
 // path: br is unused, every uop has br_mask = 0, and no checkpoints are taken.
@@ -42,12 +44,18 @@ module rename
   // Branch resolution (checkpoint release / restore)
   input  br_resolve_t br,
 
-  // Commit: free the previous mapping
-  input  logic        commit_free_valid,
-  input  preg_t       commit_free_preg
+  // Commit: free the previous mapping, record the committed one
+  input  logic        commit_free_valid,  // a committing instruction that writes rd
+  input  preg_t       commit_free_preg,   // its prd_old
+  input  areg_t       commit_rd,
+  input  preg_t       commit_prd,
+
+  // Drop everything not committed (a load-ordering violation at the ROB head)
+  input  logic        flush
 );
 
   preg_t rat  [NUM_AREGS];        // x0..x31 -> physical register holding its newest value
+  preg_t rrat [NUM_AREGS];        // x0..x31 -> physical register holding its committed value
   logic  busy [NUM_PREGS];        // allocated, result not on the CDB yet
 
   preg_t fl_alloc_preg;           // next free register (shown before it is taken)
@@ -76,6 +84,8 @@ module rename
     .can_alloc       (fl_can_alloc),
     .free_valid      (commit_free_valid),
     .free_preg       (commit_free_preg),
+    .commit_pop      (commit_free_valid),
+    .flush           (flush),
     .ckpt_save       (1'b0),           // step 6
     .ckpt_save_id    ('0),
     .ckpt_restore    (1'b0),           // step 6
@@ -104,12 +114,24 @@ module rename
   always_ff @(posedge clk) begin
     if (rst) begin
       for (int i = 0; i < NUM_AREGS; i++) rat[i]  <= preg_t'(i);   // x_i -> p_i; p32..p63 start free
+      for (int i = 0; i < NUM_AREGS; i++) rrat[i] <= preg_t'(i);
       for (int i = 0; i < NUM_PREGS; i++) busy[i] <= 1'b0;         // reset values all exist (zero)
     end else begin
-      if (cdb_writes) busy[cdb.prd] <= 1'b0;                       // result arrived
-      if (do_alloc) begin
-        rat[in.rd]          <= fl_alloc_preg;                      // later instructions see the new register
-        busy[fl_alloc_preg] <= 1'b1;                               // not computed yet
+      if (commit_free_valid) rrat[commit_rd] <= commit_prd;
+
+      if (flush) begin
+        // Back to the committed state. (Nothing commits in a flush cycle.)
+        // Clearing busy is not strictly needed: the only busy registers belong
+        // to flushed instructions, go back to the free list, and are set busy
+        // again when handed out. It keeps the table simple to reason about.
+        for (int i = 0; i < NUM_AREGS; i++) rat[i]  <= rrat[i];
+        for (int i = 0; i < NUM_PREGS; i++) busy[i] <= 1'b0;
+      end else begin
+        if (cdb_writes) busy[cdb.prd] <= 1'b0;                     // result arrived
+        if (do_alloc) begin
+          rat[in.rd]          <= fl_alloc_preg;                    // later instructions see the new register
+          busy[fl_alloc_preg] <= 1'b1;                             // not computed yet
+        end
       end
     end
   end
