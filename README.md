@@ -1,4 +1,4 @@
-# tomasulo-ooo-processor
+# Tomasulo-based Out-of-Order Processor
 
 An out-of-order RISC-V (RV32IM) CPU in SystemVerilog, based on Tomasulo's
 algorithm with register renaming, a reorder buffer, branch prediction with
