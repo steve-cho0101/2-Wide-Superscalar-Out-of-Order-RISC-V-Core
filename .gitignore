@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+
+# Build output
+build/
+*.vcd
+*.fst
+
+# Yosys
+synth/out/

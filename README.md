@@ -1,0 +1,73 @@
+# tomasulo-ooo-processor
+
+An out-of-order RISC-V (RV32IM) CPU in SystemVerilog, based on Tomasulo's
+algorithm with register renaming, a reorder buffer, branch prediction with
+checkpoint recovery, and a load/store queue. Verified in simulation against a
+reference model.
+
+**Status: in progress.** The project structure, build flow and verification setup
+are in place; the blocks in `rtl/` are being implemented. See the roadmap in
+[docs/spec.md](docs/spec.md#roadmap).
+
+## Design
+
+| Item | Choice |
+|---|---|
+| ISA | RV32IM |
+| Pipeline | Fetch → decode → rename → dispatch → issue → execute → CDB → commit |
+| Renaming | 64 physical registers, RAT + free list |
+| ROB | 32 entries, in-order commit |
+| Issue | Unified 16-entry issue queue, oldest-ready-first, one uop per unit per cycle |
+| Units | ALU (+ branches), pipelined multiplier, iterative divider, load/store |
+| Branches | Bimodal predictor, BTB, return address stack; 4 checkpoints, 1-cycle recovery |
+| Memory | 8-entry load queue, 8-entry store queue, store-to-load forwarding |
+
+Details: [docs/spec.md](docs/spec.md). Decisions and their reasons:
+[docs/design-log.md](docs/design-log.md).
+
+## Layout
+
+```
+rtl/
+  core_pkg.sv        parameters and types shared by every block
+  core_top.sv        connects the blocks
+  frontend/          fetch, decode, branch predictor, return address stack
+  rename/            rename (RAT, busy table, checkpoints), free list
+  issue/             issue queue
+  execute/           ALU, multiplier, divider, CDB arbiter
+  memory/            load/store queue
+  commit/            reorder buffer, physical register file
+  soc/               core + RAM + test exit address
+tb/
+  tb_top.sv          runs a program, writes the commit trace
+  unit/              unit testbenches
+sw/
+  common/            linker script, C startup
+  tests/             test programs (.S and .c)
+scripts/
+  iss.py             reference model (in-order RV32IM simulator)
+  compare_trace.py   compares core and reference traces
+  bin2hex.py         program image for $readmemh
+docs/                spec, design log
+```
+
+## Running
+
+Requires Verilator 5, a RISC-V GCC (`riscv64-unknown-elf-gcc`) and Python 3.
+
+```sh
+make lint               # lint the RTL
+make sw                 # build the test programs
+make sim   TEST=smoke   # run a program on the core (add WAVE=1 for wave.vcd)
+make iss   TEST=smoke   # run it on the reference model
+make check TEST=smoke   # both, then compare the traces
+make test               # check every program
+make unit  UNIT=alu     # unit test
+```
+
+Every retired instruction is written as one trace line:
+`<pc> <insn> [x<rd>=<value>] [mem[<addr>]=<data>]`. The core is correct on a
+program when its trace matches the reference model's exactly.
+
+To add a test, drop `name.S` (with its own `_start`) or `name.c` (with a `main`
+that returns 0 on success) in `sw/tests/`.

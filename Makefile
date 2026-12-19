@@ -1,0 +1,100 @@
+# Build and test flow. Tools: Verilator 5, a RISC-V GCC, Python 3.
+#
+#   make lint                 Verilator lint of the RTL
+#   make sw                   build every program in sw/tests/
+#   make sim  TEST=smoke      run one program on the core (WAVE=1 for wave.vcd)
+#   make iss  TEST=smoke      run one program on the reference model
+#   make check TEST=smoke     both, then compare the commit traces
+#   make test                 check every program
+#   make unit UNIT=alu        run tb/unit/alu_tb.sv
+#   make clean
+
+TEST       ?= smoke
+UNIT       ?= alu
+MAX_CYCLES ?= 100000
+
+RISCV_PREFIX ?= riscv64-unknown-elf-
+CC      := $(RISCV_PREFIX)gcc
+OBJCOPY := $(RISCV_PREFIX)objcopy
+OBJDUMP := $(RISCV_PREFIX)objdump
+PYTHON  ?= python3
+VERILATOR ?= verilator
+
+BUILD := build
+
+# RTL: the package first, then everything else.
+RTL := rtl/core_pkg.sv $(sort $(filter-out rtl/core_pkg.sv,$(shell find rtl -name '*.sv')))
+
+# Unused-signal warnings are off while blocks are still stubs.
+# TODO: remove -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM once the blocks are implemented.
+VERILATOR_FLAGS := -Wall -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM --timing -j 0
+
+# Programs: sw/tests/<name>.S (standalone) or sw/tests/<name>.c (with crt0)
+TESTS  := $(sort $(basename $(notdir $(wildcard sw/tests/*.S sw/tests/*.c))))
+CFLAGS := -march=rv32im_zicsr -mabi=ilp32 -O2 -nostdlib -nostartfiles -ffreestanding \
+          -mno-relax -T sw/common/link.ld
+
+.PHONY: all lint sw sim iss check test unit clean
+.SECONDARY:
+
+all: lint
+
+# ---------------------------------------------------------------------------
+# RTL
+# ---------------------------------------------------------------------------
+lint:
+	$(VERILATOR) --lint-only $(VERILATOR_FLAGS) --top-module soc_top $(RTL)
+
+SIM_BIN := $(BUILD)/sim/obj_dir/Vtb_top
+
+$(SIM_BIN): $(RTL) tb/tb_top.sv
+	@mkdir -p $(BUILD)/sim
+	$(VERILATOR) --binary $(VERILATOR_FLAGS) --trace-vcd --top-module tb_top \
+	  --Mdir $(BUILD)/sim/obj_dir -o Vtb_top $(RTL) tb/tb_top.sv
+
+sim: $(SIM_BIN) $(BUILD)/sw/$(TEST).hex
+	$(SIM_BIN) +HEX=$(BUILD)/sw/$(TEST).hex +TRACE=$(BUILD)/sim/$(TEST).trace \
+	  +MAX_CYCLES=$(MAX_CYCLES) $(if $(WAVE),+WAVE)
+
+unit:
+	@mkdir -p $(BUILD)/unit
+	$(VERILATOR) --binary $(VERILATOR_FLAGS) --trace-vcd --top-module $(UNIT)_tb \
+	  --Mdir $(BUILD)/unit/$(UNIT) -o V$(UNIT)_tb $(RTL) tb/unit/$(UNIT)_tb.sv
+	$(BUILD)/unit/$(UNIT)/V$(UNIT)_tb
+
+# ---------------------------------------------------------------------------
+# Programs
+# ---------------------------------------------------------------------------
+sw: $(TESTS:%=$(BUILD)/sw/%.hex)
+
+$(BUILD)/sw/%.elf: sw/tests/%.S sw/common/link.ld
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(BUILD)/sw/%.elf: sw/tests/%.c sw/common/crt0.S sw/common/link.ld
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) sw/common/crt0.S $< -o $@
+
+$(BUILD)/sw/%.hex: $(BUILD)/sw/%.elf
+	$(OBJCOPY) -O binary $< $(BUILD)/sw/$*.bin
+	$(PYTHON) scripts/bin2hex.py $(BUILD)/sw/$*.bin $@
+	$(OBJDUMP) -d $< > $(BUILD)/sw/$*.dump
+
+# ---------------------------------------------------------------------------
+# Reference model and comparison
+# ---------------------------------------------------------------------------
+iss: $(BUILD)/sw/$(TEST).hex
+	@mkdir -p $(BUILD)/iss
+	$(PYTHON) scripts/iss.py $< > $(BUILD)/iss/$(TEST).trace
+
+check: sim iss
+	$(PYTHON) scripts/compare_trace.py $(BUILD)/sim/$(TEST).trace $(BUILD)/iss/$(TEST).trace
+
+test:
+	@fail=0; for t in $(TESTS); do \
+	  echo "=== $$t"; \
+	  $(MAKE) --no-print-directory check TEST=$$t || fail=1; \
+	done; exit $$fail
+
+clean:
+	rm -rf $(BUILD) wave.vcd
