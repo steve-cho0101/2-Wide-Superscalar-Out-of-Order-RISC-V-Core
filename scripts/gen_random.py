@@ -19,6 +19,9 @@ What it contains, so that the core's hard cases come up often:
     bytes: the load runs ahead and must be flushed
   - forward branches of every kind, loops (counted, so they end), calls and
     returns, direct and through a register
+  - branches that wait on a slow result, with multiplies, divides, loads and
+    stores behind them that use the same result: these wake up with the branch,
+    so some are issuing or in flight in the very cycle it mispredicts
 
 Every program ends: branches only jump forward, loops count down a register
 the random code never writes, and calls go to functions that only return.
@@ -125,6 +128,38 @@ class Gen:
             self.simple()
         self.lines.append(f"{lbl}:")
 
+    # ---- A branch on a slow value, with work behind it that wakes up at the same time -
+    # When the branch is taken (mispredicted: fetch predicts not taken), everything
+    # skipped is wrong-path work that is issuing, or inside a unit, as the branch
+    # resolves. Every unit must drop it then.
+    def slow_branch(self) -> None:
+        r = self.r
+        lbl = self.label()
+        t = self.reg()
+        slow = r.choice(["mul", "mulh", "div", "rem", "load"])
+        if slow == "load":
+            self.emit(f"lw {t}, {r.randrange(0, DATA_BYTES, 4)}(s0)")
+        else:
+            self.emit(f"{slow} {t}, {self.reg()}, {self.reg()}")
+        self.emit(f"{r.choice(BRANCHES)} {t}, {self.reg()}, {lbl}")
+        for _ in range(r.randint(2, 6)):
+            src = t if r.random() < 0.6 else self.reg()
+            kind = r.choice(["m", "m", "alu", "load", "store"])
+            rd = self.reg()
+            if kind == "m":
+                self.emit(f"{r.choice(M_OPS)} {rd}, {src}, {self.reg()}")
+            elif kind == "alu":
+                self.emit(f"{r.choice(R_OPS)} {rd}, {src}, {self.reg()}")
+            else:
+                ops = LOADS if kind == "load" else STORES
+                op = r.choice(list(ops))
+                size = ops[op]
+                mask = (DATA_BYTES - 1) & ~(size - 1)
+                self.emit(f"andi t6, {src}, {mask}")
+                self.emit("add t6, t6, s0")
+                self.emit(f"{op} {rd if kind == 'load' else self.reg()}, 0(t6)")
+        self.lines.append(f"{lbl}:")
+
     def call(self) -> None:
         f = f"func{self.r.randrange(self.funcs)}"
         if self.r.random() < 0.7:
@@ -173,6 +208,8 @@ class Gen:
                 self.branch_skip()
             elif x < 0.28:
                 self.late_store_alias()
+            elif x < 0.36:
+                self.slow_branch()
             else:
                 self.simple()
 

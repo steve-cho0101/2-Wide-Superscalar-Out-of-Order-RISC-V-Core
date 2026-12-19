@@ -7,8 +7,9 @@ reference model.
 
 **Status: in progress.** The core runs programs end to end and matches the
 reference model, with out-of-order execution, the load/store queue, the
-multiplier and the divider. Fetch still waits at every branch; branch
-prediction and checkpoint recovery are next. See the roadmap in
+multiplier and the divider. Fetch runs on past branches, and a mispredicted
+one is undone in one cycle from its rename checkpoint; for now fetch always
+predicts not taken, and the branch predictor is next. See the roadmap in
 [docs/spec.md](docs/spec.md#roadmap).
 
 ## Design

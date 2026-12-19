@@ -31,6 +31,11 @@
 // marked violated. When it reaches the ROB head it does not commit: core_top
 // flushes everything and fetch restarts at the load (load_violation, flush).
 //
+// A mispredicted branch drops the loads and stores younger than it. Both
+// queues are in program order, so those form the end of each queue: the tails
+// move back to the first one. (A surviving load only ever skipped older stores,
+// so none of its skipped bits name a dropped store.)
+//
 // TODO
 //   [x] allocate a load-queue or store-queue entry in program order; give out lq/sq indices
 //   [x] address = rs1 + imm; stores also capture rs2 (data)
@@ -42,7 +47,7 @@
 //   [x] one load read in flight; a flushed load's answer is dropped
 //   [x] one port: a load read first, a draining store when the store queue is full
 //   [x] completed store buffer: commit moves sq_cmt; stores drain from sq_head
-//   [ ] drop entries under a mispredicted branch; move the tails back (step 6)
+//   [x] drop entries younger than a mispredicted branch; move the tails back
 //   [ ] more than one load in flight; younger loads pass a blocked older one
 //   [ ] a predictor so a load that keeps being flushed waits for its store
 
@@ -81,7 +86,8 @@ module lsq
   output logic            load_violation,       // the oldest load read a stale value
   input  logic            flush,                // drop everything not committed
 
-  input  br_resolve_t     br,                   // unused until step 6
+  input  br_resolve_t     br,                   // a misprediction drops younger entries
+  input  rob_idx_t        rob_head,             // oldest uop in flight, for age comparisons
 
   // Data memory (or D-cache): request / response
   output mem_req_t        dmem_req,
@@ -331,6 +337,32 @@ module lsq
     end
   end
 
+  // ---- Misprediction: new tails -----------------------------------------------------
+  // Count the entries that survive (older than the branch). They come first in
+  // each queue, so the new tail is just past them. Completed stores (sq_head to
+  // sq_cmt) are committed, so older than any branch.
+  logic          recover;
+  logic [LQ_W:0] lq_keep_tl;
+  logic [SQ_W:0] sq_keep_tl;
+  assign recover = br.valid && br.mispredict;
+
+  always_comb begin
+    logic [LQ_W:0] lp;
+    logic [SQ_W:0] sp;
+    lq_keep_tl = lq_head;
+    for (int k = 0; k < LQ_DEPTH; k++) begin
+      lp = lq_head + (LQ_W+1)'(k);
+      if ((LQ_W+1)'(k) < (lq_tl - lq_head) && !younger(lq[lp[LQ_W-1:0]].rob_idx, br.rob_idx, rob_head))
+        lq_keep_tl = lq_keep_tl + 1'b1;
+    end
+    sq_keep_tl = sq_cmt;
+    for (int k = 0; k < SQ_DEPTH; k++) begin
+      sp = sq_cmt + (SQ_W+1)'(k);
+      if ((SQ_W+1)'(k) < (sq_tl - sq_cmt) && !younger(sq[sp[SQ_W-1:0]].rob_idx, br.rob_idx, rob_head))
+        sq_keep_tl = sq_keep_tl + 1'b1;
+    end
+  end
+
   // ---- State ------------------------------------------------------------------------
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -388,7 +420,9 @@ module lsq
           end
         end
 
-        // Execute
+        // Execute. A wrong-path uop executing as its branch mispredicts writes
+        // into a slot past the new tail; dispatch rewrites the whole entry before
+        // it is used again, so it is not checked here.
         if (in_valid) begin
           if (uop.d.is_load) begin
             lq[uop.lq_idx].addr    <= ex_addr;
@@ -435,6 +469,18 @@ module lsq
 
         // Load commit: it leaves the finished load buffer
         if (commit_load) lq_head <= lq_head + 1'b1;
+
+        // Misprediction: drop the younger entries (dispatch is held back this
+        // cycle, so these do not race an allocation). A read in flight for a
+        // dropped load, or sent this cycle, is ignored when it answers. Its slot
+        // may be reused before then; the answer is still matched by ld_drop.
+        if (recover) begin
+          lq_tl <= lq_keep_tl;
+          sq_tl <= sq_keep_tl;
+          if ((ld_busy && !resp_now && br_kills(br, rob_head, lq[ld_idx].rob_idx)) ||
+              (ld_req_fire && br_kills(br, rob_head, lq[ld_pick].rob_idx)))
+            ld_drop <= 1'b1;
+        end
       end
     end
   end

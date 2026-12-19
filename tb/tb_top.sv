@@ -46,6 +46,8 @@ module tb_top
   longint cycles;
   longint retired;
   longint flushes;        // load-ordering violations (each refetches from the load)
+  longint branches;       // branches and jumps resolved
+  longint mispredicts;    // ... that went the other way from the prediction
   bit     ended;          // the store to TOHOST has committed: the program is over
   logic   to_host;        // this commit is that store
   assign to_host = trace.mem_we && trace.mem_addr == TOHOST_ADDR;
@@ -56,6 +58,8 @@ module tb_top
     cycles   = 0;
     retired  = 0;
     flushes  = 0;
+    branches    = 0;
+    mispredicts = 0;
     ended    = 1'b0;
     if (!$value$plusargs("HEX=%s", hex_file))
       $fatal(1, "missing +HEX=<program.hex>");
@@ -80,6 +84,10 @@ module tb_top
     if (!rst) begin
       cycles <= cycles + 1;
       if (dut.u_core.flush) flushes <= flushes + 1;
+      if (dut.u_core.br.valid) begin
+        branches <= branches + 1;
+        if (dut.u_core.br.mispredict) mispredicts <= mispredicts + 1;
+      end
 
       // Every register rename handed out belongs to an instruction in the ROB.
       // With the ROB empty, none may be outstanding (a flush that loses
@@ -87,6 +95,30 @@ module tb_top
       if (dut.u_core.u_rob.empty &&
           dut.u_core.u_rename.u_free_list.head != dut.u_core.u_rename.u_free_list.cmt_head)
         $fatal(1, "free list: registers handed out with the ROB empty (cycle %0d)", cycles);
+
+      // Every result on the CDB belongs to an instruction in the ROB, and names
+      // that instruction's register. A wrong-path result that a unit failed to
+      // drop usually does no visible harm (its ROB slot and register are not
+      // reused yet when it arrives), so the trace comparison alone misses it.
+      // In the mispredict cycle itself the wrong-path entries are still in the
+      // ROB, so a broadcast then passes, as it should.
+      if (dut.u_core.cdb.valid) begin
+        automatic logic [core_pkg::ROB_W:0] off =
+          {1'b0, core_pkg::rob_idx_t'(dut.u_core.cdb.rob_idx - dut.u_core.u_rob.head_idx)};
+        if (off >= dut.u_core.u_rob.tail - dut.u_core.u_rob.head)
+          $fatal(1, "CDB: result for ROB slot %0d, which holds no instruction (cycle %0d)",
+                 dut.u_core.cdb.rob_idx, cycles);
+        if (dut.u_core.cdb.writes_rd &&
+            dut.u_core.cdb.prd != dut.u_core.u_rob.entries[dut.u_core.cdb.rob_idx].prd)
+          $fatal(1, "CDB: result for p%0d, but ROB slot %0d is p%0d's (cycle %0d)", dut.u_core.cdb.prd,
+                 dut.u_core.cdb.rob_idx, dut.u_core.u_rob.entries[dut.u_core.cdb.rob_idx].prd, cycles);
+      end
+
+      // Likewise every checkpoint belongs to a branch in the ROB.
+      if (dut.u_core.u_rob.empty)
+        for (int c = 0; c < core_pkg::NUM_CKPTS; c++)
+          if (dut.u_core.u_rename.ckpt_valid[c])
+            $fatal(1, "rename: checkpoint %0d still taken with the ROB empty (cycle %0d)", c, cycles);
 
       // The store to TOHOST ends the program. It reaches memory (and raises
       // halt) a few cycles after it commits, so anything committing after it
@@ -106,8 +138,9 @@ module tb_top
       end
 
       if (halt) begin
-        $display("cycles=%0d retired=%0d IPC=%0.3f flushes=%0d (memory latency %0d)", cycles, retired,
-                 cycles == 0 ? 0.0 : real'(retired) / real'(cycles), flushes, MEM_LAT);
+        $display("cycles=%0d retired=%0d IPC=%0.3f flushes=%0d branches=%0d mispredicts=%0d (memory latency %0d)",
+                 cycles, retired, cycles == 0 ? 0.0 : real'(retired) / real'(cycles), flushes,
+                 branches, mispredicts, MEM_LAT);
         if (trace_fd != 0) $fclose(trace_fd);
         if (exit_code == 0) begin
           $display("PASS");

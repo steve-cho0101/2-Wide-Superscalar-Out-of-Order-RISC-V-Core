@@ -51,6 +51,7 @@ module div_tb;
     .out_ready (out_ready),
     .out       (out),
     .br        ('0),
+    .rob_head  ('0),
     .flush     (flush)
   );
 

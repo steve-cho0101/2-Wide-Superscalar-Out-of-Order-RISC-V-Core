@@ -33,7 +33,7 @@
 //       overflow (-2^31 / -1: q = -2^31, r = 0); no exceptions
 //   [x] signed operations through absolute values and sign fix-up
 //   [x] in_ready only when idle (or when the result leaves this cycle)
-//   [ ] abort if the operation is under a mispredicted branch (step 6)
+//   [x] abort if the operation is younger than a mispredicted branch
 //   [x] flush: drop everything in flight
 //   [ ] finish early for small dividends (skip leading zero bits)
 
@@ -53,7 +53,8 @@ module div
   input  logic        out_ready,
   output cdb_t        out,
 
-  input  br_resolve_t br,        // unused until step 6
+  input  br_resolve_t br,        // a misprediction aborts a younger operation
+  input  rob_idx_t    rob_head,  // oldest uop in flight, for age comparisons
   input  logic        flush      // drop everything in flight (load-ordering violation)
 );
 
@@ -136,6 +137,13 @@ module div
 
         default: state <= IDLE;
       endcase
+
+      // Misprediction: a wrong-path operation is dropped, whether it is
+      // arriving now or already in progress. (If one arrives, the one before
+      // it was leaving anyway, so either way the divider ends up idle.)
+      if (accept ? br_kills(br, rob_head, uop.rob_idx)
+                 : (state != IDLE && br_kills(br, rob_head, rob_idx)))
+        state <= IDLE;
     end
   end
 

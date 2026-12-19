@@ -23,9 +23,9 @@
 //   [x] choose the pipeline depth (start with 3) and note why in docs/design-log.md
 //   [x] signed / unsigned handling for the three mulh variants
 //   [x] carry prd, rob_idx and br_mask down the pipeline with the operands
-//       -> prd, writes_rd, rob_idx (br_mask in step 6)
+//       -> prd, writes_rd, rob_idx (rob_idx also decides what a misprediction kills)
 //   [x] stall the whole pipeline when the last stage is valid and out_ready is low
-//   [ ] kill stages under a mispredicted branch; clear resolved bits from br_mask (step 6)
+//   [x] kill stages younger than a mispredicted branch
 //   [x] flush: drop everything in flight
 
 module mul
@@ -44,7 +44,8 @@ module mul
   input  logic        out_ready,
   output cdb_t        out,
 
-  input  br_resolve_t br,        // unused until step 6
+  input  br_resolve_t br,        // a misprediction kills younger stages
+  input  rob_idx_t    rob_head,  // oldest uop in flight, for age comparisons
   input  logic        flush      // drop everything in flight (load-ordering violation)
 );
 
@@ -78,7 +79,7 @@ module mul
       t3.valid <= 1'b0;
     end else if (advance) begin
       // Stage 1: operands
-      t1 <= '{valid:     in_valid,
+      t1 <= '{valid:     in_valid && !br_kills(br, rob_head, uop.rob_idx),
               hi:        uop.d.funct3[1:0] != 2'b00,
               writes_rd: uop.d.writes_rd,
               prd:       uop.prd,
@@ -87,12 +88,19 @@ module mul
       b1 <= {b_signed && rs2_val[31], rs2_val};
 
       // Stage 2: multiply
-      t2 <= t1;
-      p2 <= 66'(a1) * 66'(b1);
+      t2       <= t1;
+      t2.valid <= t1.valid && !br_kills(br, rob_head, t1.rob_idx);
+      p2       <= 66'(a1) * 66'(b1);
 
       // Stage 3: select
-      t3 <= t2;
-      r3 <= t2.hi ? p2[63:32] : p2[31:0];
+      t3       <= t2;
+      t3.valid <= t2.valid && !br_kills(br, rob_head, t2.rob_idx);
+      r3       <= t2.hi ? p2[63:32] : p2[31:0];
+    end else begin
+      // Stalled: nothing moves, but wrong-path work still goes
+      if (br_kills(br, rob_head, t1.rob_idx)) t1.valid <= 1'b0;
+      if (br_kills(br, rob_head, t2.rob_idx)) t2.valid <= 1'b0;
+      if (br_kills(br, rob_head, t3.rob_idx)) t3.valid <= 1'b0;
     end
   end
 

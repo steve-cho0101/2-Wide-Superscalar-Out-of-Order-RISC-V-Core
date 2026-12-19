@@ -16,6 +16,42 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-19: Misprediction recovery: RAT checkpoints, wrong-path uops killed by age
+
+Context: Step 6 lets fetch run past unresolved branches, so a misprediction
+must undo two things: the rename state (the RAT and the free list) and the
+wrong-path uops already in the issue queue, the units and the LSQ.
+Options for the rename state: (a) checkpoints: a copy of the RAT at each
+branch, restored in one cycle; (b) walk-back: undo the renames one per cycle
+from the ROB tail back to the branch, using the `rd` and `prd_old` the ROB
+already holds.
+Walk-back costs no extra storage and allows any number of branches in flight,
+but takes one cycle per squashed instruction (up to 31 here). Checkpoints take
+4 x 32 x 6 = 768 flops plus a 4:1 restore mux on every RAT bit, and stall
+rename at a fifth unresolved branch.
+Options for the kill: (c) a branch mask per uop: drop a uop if it carries the
+mispredicted branch's bit; a correctly predicted branch must clear its bit in
+every entry of every structure, including a uop being dispatched that cycle;
+(d) by age: drop a uop if its ROB index is younger than the branch's, measured
+from the ROB head (the issue queue already computes this age for select).
+Decision: (a) and (d). Checkpoints for a one-cycle restore; each also records
+its branch's ROB index, so a misprediction frees its own and every younger
+checkpoint by age. Every branch and jump takes one (jal mispredicts too while
+there is no BTB). Kill by age: a correct prediction changes nothing but its
+checkpoint, which removes the mask-clearing logic and its same-cycle corner
+case, for one subtract and compare per entry. Dispatch is held off in the
+mispredict cycle (what is in rename then is wrong-path). The busy table is not
+restored: wrong-path registers go back to the free list and are set busy again
+when handed out.
+Two kills turned out unnecessary, and were left out: the ALU's result register
+(branches resolve only in the ALU, one at a time, so in that cycle it holds the
+resolving branch itself) and the LSQ's execute port (a wrong-path uop
+executing then writes a slot past the new tail, which dispatch rewrites
+before it is used).
+Result: with fetch predicting not taken, `sum` goes from IPC 0.44 (stop at
+every branch) to 0.51, with 98 of 132 branches mispredicted. Walk-back as an
+option, to measure what the checkpoints buy, is a later experiment.
+
 ## 2026-12-19: Divider is iterative, one quotient bit per cycle
 
 Context: RV32M needs div, divu, rem and remu. Division cannot be split into

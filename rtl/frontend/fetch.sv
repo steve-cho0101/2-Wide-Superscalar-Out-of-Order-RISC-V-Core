@@ -5,16 +5,15 @@
 // Memory answers a variable number of cycles after a request (see mem_req_t in
 // core_pkg), so fetch keeps one request in flight and remembers its PC.
 //
-// Step 3: no prediction. After fetching a branch or jump, fetch stops until
-// that branch resolves (resolve_valid), then continues at the correct next PC
-// (redirect_pc = br.target, which is the taken target or pc + 4). So nothing
-// after an unresolved branch is ever fetched, and nothing needs undoing.
+// Fetch does not wait for branches: it keeps going at pc + 4 (predicted not
+// taken) and the rest of the core undoes the wrong path when a branch turns out
+// otherwise. Then redirect_valid restarts fetch at the correct PC.
 //
 // TODO
 //   [x] PC register, reset to RESET_PC
 //   [x] send a request for the PC when imem_req_ready; advance the PC when it is accepted
 //   [ ] next PC = redirect_pc if redirect_valid, else bp_target if bp_taken, else pc + 4
-//       -> redirect or pc + 4 for now; the predictor comes in step 6
+//       -> redirect or pc + 4 (always not taken) for now; the predictor is step 6 stage B
 //   [x] remember the PC (and prediction) of each request in flight, in order, so each
 //       response can be matched to its PC (a small FIFO) -> one in flight, so one register
 //   [x] limit requests in flight to what that FIFO can hold
@@ -33,7 +32,6 @@ module fetch
   // Redirect after a mispredicted branch or jump (highest priority)
   input  logic        redirect_valid,
   input  word_t       redirect_pc,
-  input  logic        resolve_valid,   // any branch resolved (step 3: resume after a stall)
 
   // Instruction memory (or I-cache): request / response
   output mem_req_t    imem_req,
@@ -57,38 +55,29 @@ module fetch
   logic       busy;                             // a request is in flight
   word_t      busy_pc;                          // its PC
   logic       drop;                             // the in-flight response is wrong-path
-  logic       stalled;                          // waiting for a fetched branch to resolve
 
   fetch_pkt_t q [QD];                           // fetched instructions waiting for decode
   logic       q_rd;                             // oldest entry
   logic [1:0] q_cnt;                            // 0..2 entries
 
-  logic       resp_now, keep, is_ctrl, deq, resume, room, req_fire;
-  logic [6:0] opcode;
+  logic       resp_now, keep, deq, room, req_fire;
 
   // ---- Response -----------------------------------------------------------------
   assign resp_now = busy && imem_resp.valid;    // our request's instruction arrives
-  assign keep     = resp_now && !drop;          // and it is on the right path
-  assign opcode   = imem_resp.rdata[6:0];
-  assign is_ctrl  = (opcode == 7'h63) || (opcode == 7'h6F) || (opcode == 7'h67);  // branch, jal, jalr
-
-  // ---- Resume -------------------------------------------------------------------
-  // A misprediction, or (step 3) the branch we stopped for has resolved.
-  // Either way the correct next PC is redirect_pc.
-  assign resume = redirect_valid || (stalled && resolve_valid);
+  assign keep     = resp_now && !drop;          // and it is not from before a redirect
 
   // ---- Request ------------------------------------------------------------------
   // One request in flight; a new one may go in the cycle the previous answer
   // arrives. Only request if the queue will have room for the answer (the
-  // in-flight one and everything queued count against it), not after a branch,
-  // and not while the PC is being changed.
+  // in-flight one and everything queued count against it), and not while the
+  // PC is being changed.
   assign deq  = out_valid && out_ready;
   assign room = (int'(q_cnt) + int'(busy) - int'(deq)) < QD;
 
   always_comb begin
     imem_req       = '0;
     imem_req.addr  = pc;
-    imem_req.valid = (!busy || resp_now) && room && !stalled && !(keep && is_ctrl) && !resume;
+    imem_req.valid = (!busy || resp_now) && room && !redirect_valid;
   end
 
   assign req_fire = imem_req.valid && imem_req_ready;
@@ -104,16 +93,14 @@ module fetch
       pc      <= RESET_PC;
       busy    <= 1'b0;
       drop    <= 1'b0;
-      stalled <= 1'b0;
       q_rd    <= 1'b0;
       q_cnt   <= '0;
     end else begin
       busy <= (busy && !resp_now) || req_fire;
 
-      if (resume) begin
+      if (redirect_valid) begin
         // Everything queued or in flight is from before the redirect: drop it
         pc      <= redirect_pc;
-        stalled <= 1'b0;
         q_cnt   <= '0;
         drop    <= busy && !resp_now;           // an answer still to come is wrong-path
       end else begin
@@ -122,13 +109,12 @@ module fetch
           busy_pc <= pc;
         end
         if (resp_now) drop <= 1'b0;
-        if (keep && is_ctrl) stalled <= 1'b1;   // step 3: wait for this branch
 
         // Queue: enqueue the arriving instruction, dequeue what decode took
         if (keep) begin
           q[q_rd + 1'(q_cnt)] <= '{pc:          busy_pc,
                                              insn:        imem_resp.rdata,
-                                             pred_taken:  1'b0,      // no prediction in step 3
+                                             pred_taken:  1'b0,      // always not taken for now
                                              pred_target: '0};
         end
         if (deq) q_rd <= q_rd + 1'b1;

@@ -8,7 +8,8 @@
 //   [x] jal/jalr: result = pc + 4; target = pc + imm, or (rs1 + imm) & ~1 for jalr
 //   [x] mispredict = actual direction or target differs from uop.d.pred_taken / pred_target
 //   [x] output register so the result waits for its CDB slot (out_ready)
-//   [ ] drop a result that is under a mispredicted branch (uop.br_mask)  -- roadmap step 6
+//   [x] drop work younger than a mispredicted branch (the incoming uop; the result
+//       register then holds the branch itself, which is never younger)
 
 module alu
   import core_pkg::*;
@@ -28,6 +29,7 @@ module alu
 
   output br_resolve_t br_out,     // to rename, ROB, issue queue, LSQ, units, fetch
   input  br_resolve_t br_in,      // same signal fed back, to kill own speculative work
+  input  rob_idx_t    rob_head,   // oldest uop in flight, for age comparisons
   input  logic        flush       // drop everything (load-ordering violation)
 );
 
@@ -91,11 +93,16 @@ module alu
 
   // ---- 3. Output register and handshake -----------------------------------
   logic accept;                   // a uop enters this cycle
+  logic keep_in;                  // ... and is not on the wrong path of a branch resolving now
   cdb_t res_q;                    // the result waiting for its CDB slot
   logic res_valid_q;
 
   assign in_ready = !res_valid_q || out_ready;   // empty, or emptying this cycle
   assign accept   = in_valid && in_ready;
+  // A uop arriving as a branch mispredicts is dropped if it is younger. The
+  // result register needs no check: branches resolve only here, one at a time,
+  // so in that cycle it holds the branch that resolved, which is not younger.
+  assign keep_in  = accept && !br_kills(br_in, rob_head, uop.rob_idx);
 
   always_ff @(posedge clk) begin
     if (rst || flush) begin                      // a flush drops the result and the branch outcome
@@ -103,7 +110,7 @@ module alu
       br_out.valid <= 1'b0;
     end else begin
       // Result register
-      if (accept) begin
+      if (keep_in) begin
         res_valid_q <= 1'b1;
         res_q       <= '{valid:     1'b1,      // unused: out.valid comes from res_valid_q
                          prd:       uop.prd,
@@ -115,7 +122,7 @@ module alu
       end
 
       // Branch outcome: a one-cycle pulse, not held back by the CDB
-      br_out.valid      <= accept && is_ctrl;
+      br_out.valid      <= keep_in && is_ctrl;
       br_out.mispredict <= mispredict;
       br_out.taken      <= taken;
       br_out.target     <= actual_next;          // the correct next PC (fetch redirects here)

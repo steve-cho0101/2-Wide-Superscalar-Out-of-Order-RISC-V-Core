@@ -81,6 +81,7 @@ module lsq_tb;
     .load_violation     (load_violation),
     .flush              (flush),
     .br                 ('0),
+    .rob_head           ('0),
     .dmem_req           (dmem_req),
     .dmem_req_ready     (dmem_req_ready),
     .dmem_resp          (dmem_resp)

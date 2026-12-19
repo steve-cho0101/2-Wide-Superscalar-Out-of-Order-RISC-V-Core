@@ -43,7 +43,6 @@ package core_pkg;
   typedef logic [PREG_W-1:0]  preg_t;
   typedef logic [ROB_W-1:0]   rob_idx_t;
   typedef logic [CKPT_W-1:0]  ckpt_id_t;
-  typedef logic [NUM_CKPTS-1:0] br_mask_t;  // which unresolved branches a uop depends on
 
   // Functional unit a uop is sent to.
   typedef enum logic [1:0] {
@@ -102,9 +101,7 @@ package core_pkg;
     preg_t     prd;          // new physical destination
     preg_t     prd_old;      // previous mapping of rd, freed at commit
     rob_idx_t  rob_idx;
-    br_mask_t  br_mask;      // branches this uop is speculative under
-    logic      has_ckpt;     // this uop is a branch that took a checkpoint
-    ckpt_id_t  ckpt_id;
+    ckpt_id_t  ckpt_id;      // branches and jumps: the checkpoint taken at rename
     logic [LQ_W-1:0] lq_idx;
     logic [SQ_W-1:0] sq_idx;
   } uop_t;
@@ -129,6 +126,19 @@ package core_pkg;
     word_t    target;        // correct next PC
     logic     is_cond;       // conditional branch (updates the BHT)
   } br_resolve_t;
+
+  // Age, as distance from the ROB head: smaller is older. Wraps like the ROB.
+  function automatic logic younger(rob_idx_t a, rob_idx_t b, rob_idx_t head);
+    return rob_idx_t'(a - head) > rob_idx_t'(b - head);
+  endfunction
+
+  // Does this cycle's branch resolution kill the uop at ROB index idx?
+  // It does if the branch mispredicted and the uop is younger: it was fetched
+  // down the wrong path. Every block drops such uops in that same cycle, so
+  // nothing from the wrong path is left the cycle after.
+  function automatic logic br_kills(br_resolve_t br, rob_idx_t head, rob_idx_t idx);
+    return br.valid && br.mispredict && younger(idx, br.rob_idx, head);
+  endfunction
 
   // ---------------------------------------------------------------------------
   // Memory interface (core <-> caches <-> memory)

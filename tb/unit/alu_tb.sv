@@ -40,6 +40,7 @@ module alu_tb;
     .out       (out),
     .br_out    (br),
     .br_in     ('0),
+    .rob_head  ('0),
     .flush     (1'b0)
   );
 

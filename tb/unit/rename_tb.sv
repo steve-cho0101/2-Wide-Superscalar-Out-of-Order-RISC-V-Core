@@ -47,6 +47,8 @@ module rename_tb;
     .out               (out),
     .cdb               (cdb),
     .br                (br),
+    .rob_tail          ('0),
+    .rob_head          ('0),
     .commit_free_valid (commit_free_valid),
     .commit_free_preg  (commit_free_preg),
     .commit_rd         ('0),
@@ -152,7 +154,6 @@ module rename_tb;
         fail($sformatf("prs1_ready=%0d for p%0d (busy %0d, cdb p%0d)", out.prs1_ready, p1, busy_m[p1], cdb_p));
       if (out.prs2_ready !== (!d.uses_rs2 || !busy_m[p2] || (cw && cdb_p == p2)))
         fail($sformatf("prs2_ready=%0d for p%0d (busy %0d, cdb p%0d)", out.prs2_ready, p2, busy_m[p2], cdb_p));
-      if (out.br_mask !== '0 || out.has_ckpt !== 1'b0) fail("no checkpoints before step 6");
     end
     got      = out;
     got_fire = iv && ordy && go;

@@ -54,7 +54,8 @@ transfer when both are high. A stage must not make `valid` depend on `ready`.
 
 | From → to | Signal | Meaning |
 |---|---|---|
-| ALU → everyone | `br_resolve_t br` | A branch or jump resolved. If `mispredict`: fetch redirects, rename restores checkpoint `ckpt_id`, every structure drops uops whose `br_mask` has that bit. If not: that bit is cleared everywhere |
+| ALU → everyone | `br_resolve_t br` | A branch or jump resolved. If `mispredict`: fetch redirects, rename restores checkpoint `ckpt_id`, every structure drops the uops younger than the branch (`core_pkg::br_kills`, by ROB index). If not: rename frees the checkpoint; nothing else changes |
+| ROB → rename, issue queue, units, LSQ | `rob_head` | The oldest uop in flight; ages are ROB index minus `rob_head` |
 | Units → arbiter → everyone | `cdb_t cdb` | A result: writes the PRF, wakes up the issue queue, sets the busy table, marks the ROB entry done |
 | ROB → rename | commit + `prd_old`, `rd`, `prd` | Return the previous mapping to the free list; update the retirement RAT |
 | ROB → LSQ | `commit_store`, `commit_load` | A store becomes completed (it drains to memory later); a load leaves the load queue |
@@ -92,8 +93,16 @@ latency. Measure IPC with and without caches, and across memory latencies.
 
 ## Recovery
 
-- **Branch misprediction**: checkpoint restore (RAT + free-list head), branch-mask
-  kill in every structure, ROB tail moves back to the branch. One cycle.
+- **Branch misprediction**: one cycle. Every branch and jump takes a checkpoint
+  at rename (the RAT after it, the free-list head, and its ROB index); a fifth
+  unresolved one waits in rename. On a misprediction, rename restores the RAT
+  and the free-list head from the branch's checkpoint and frees it and every
+  younger one; every other structure drops the uops younger than the branch,
+  by age (ROB index minus the ROB head), in that same cycle; the ROB tail moves
+  back to just after the branch; fetch restarts at the correct PC. Nothing is
+  dispatched in that cycle. A correct prediction only frees the checkpoint.
+  Killing by age rather than a per-uop branch mask means a correct prediction
+  touches nothing else (see the design log).
 - **Load-ordering violation**: recovered at commit. The violated load does not
   commit; every structure drops what is not committed, rename copies the
   retirement RAT into the RAT, the free list moves its head back to its commit
@@ -135,7 +144,10 @@ and an IPC comparison with the conservative version.
 - [x] 3. In order end to end: fetch, decode, rename, ROB, commit, one ALU; no prediction. `smoke` passes `make check`
 - [x] 4. Issue queue and CDB: instructions actually execute out of order
 - [x] 5. Loads and stores through the LSQ; `sum` passes (with speculative load bypassing)
-- [ ] 6. Branch prediction, checkpoints, branch-mask recovery
+- [ ] 6. Branch prediction, checkpoints, age-based recovery
+  - [x] A. Recovery: fetch runs on past branches (always predicts not taken); checkpoints; kill by age
+  - [ ] B. Predictor: BHT, BTB, return address stack
+  - [ ] C. Measure: mispredictions and IPC, against always-not-taken
 - [x] 7. Multiplier and divider (done before step 6: `sum` and `isa_edge` need them)
 - [ ] 8. Random-program tests; performance counters and IPC table
 - [ ] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them

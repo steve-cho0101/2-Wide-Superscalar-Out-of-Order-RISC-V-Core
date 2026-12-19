@@ -1,5 +1,5 @@
 // fetch_tb.sv
-// Unit test for fetch (step 3: stop after every branch until it resolves). Run with:
+// Unit test for fetch (predicts not taken: always fetches pc + 4). Run with:
 // make unit UNIT=fetch
 //
 // The testbench plays the three things around fetch:
@@ -7,29 +7,29 @@
 //     always ready to accept one
 //   - the program: the instruction at each address is a function of the address,
 //     and some addresses hold a branch, jal or jalr
-//   - the branch unit: some cycles after a control instruction reaches decode,
-//     it resolves it (resolve_valid) with the next PC, and sets redirect_valid
-//     when that PC is not pc + 4
-// Every cycle goes through cycle(), which checks against a model of the
-// correct path:
-//   - each request is for the next correct-path address, and none goes out
-//     after a control instruction until it resolves, or in a resume cycle
+//   - the branch unit: resolves the delivered control instructions in order,
+//     each some cycles after it reaches decode. One that does not go to
+//     pc + 4 was mispredicted: redirect_valid with the correct PC, and every
+//     control instruction delivered after it is dropped (wrong path), as the
+//     core does
+// Every cycle goes through cycle(), which checks against a model:
+//   - each request is for the next sequential address (pc + 4), or the
+//     redirect PC after a redirect; none goes out in a redirect cycle
 //   - at most one request is in flight
-//   - each packet to decode has the next correct-path PC, the instruction at
-//     that address, and no prediction (pred_taken = 0, bp_* ignored)
+//   - each packet to decode has the next PC, the instruction at that address,
+//     and no prediction (pred_taken = 0, bp_* ignored)
 //   - a packet that decode does not take stays the same next cycle
-//   - nothing reaches decode while a branch is unresolved
 //   - fetch never goes 100 cycles without delivering anything (no deadlock)
 //
 //   1. Straight-line code: one instruction per cycle at latency 1, one per
 //      LATENCY cycles above that
 //   2. Decode stalled: exactly two requests go out (queue full), nothing is lost
 //   3. Taken branch, not-taken branch, jal, jalr, and a branch whose target is
-//      another branch
-//   4. A redirect (step-6 mispredict) at every point of a request: before,
-//      while it is in flight, the cycle its answer arrives, with a full queue.
-//      The old answer is dropped
-//   5. 5000 random cycles, with a reset in the middle
+//      another branch. Fetch runs on past an unresolved branch
+//   4. Not-taken branches cost nothing: one instruction per cycle at latency 1
+//   5. A redirect at every point of a request: before, while it is in flight,
+//      the cycle its answer arrives, with a full queue. The old answer is dropped
+//   6. 5000 random cycles, with a reset in the middle
 //
 // Inputs change on the falling edge; outputs are checked just after, before
 // the rising edge.
@@ -43,7 +43,7 @@ module fetch_tb;
     forever #5 clk = ~clk;
   end
 
-  logic       redirect_valid, resolve_valid, imem_req_ready, bp_taken, out_valid, out_ready;
+  logic       redirect_valid, imem_req_ready, bp_taken, out_valid, out_ready;
   word_t      redirect_pc, bp_pc, bp_target;
   mem_req_t   imem_req;
   mem_resp_t  imem_resp;
@@ -54,7 +54,6 @@ module fetch_tb;
     .rst            (rst),
     .redirect_valid (redirect_valid),
     .redirect_pc    (redirect_pc),
-    .resolve_valid  (resolve_valid),
     .imem_req       (imem_req),
     .imem_req_ready (imem_req_ready),
     .imem_resp      (imem_resp),
@@ -115,7 +114,7 @@ module fetch_tb;
   // ---- Knobs (set by each test) -----------------------------------------------------
   int    lat_min, lat_max;            // memory latency range
   int    p_req_ready, p_out_ready;    // % of cycles memory / decode are ready
-  int    p_redirect;                  // per mille of cycles with a redirect (no branch pending)
+  int    p_redirect;                  // per mille of cycles with a redirect out of the blue (a flush)
   int    taken_mode;                  // 0: random, 1: taken to force_target, 2: not taken
   word_t force_target;
   int    fix_wait;                    // cycles to resolve (-1: random 0..8)
@@ -127,11 +126,10 @@ module fetch_tb;
   word_t mq_addr [$];                 // memory: requests waiting for their answer
   int    mq_due  [$];
   word_t req_exp;                     // next address fetch should request
-  bit    req_block;                   // a control instruction was requested: stop
   word_t del_exp;                     // next PC fetch should deliver
-  bit    pending;                     // a delivered control instruction is unresolved
-  int    pend_wait;
-  word_t pend_pc, pend_next;
+  word_t pend_pc   [$];               // delivered control instructions, not resolved yet
+  word_t pend_next [$];               // ... the PC each really goes to
+  int    pend_wait;                   // cycles until the oldest resolves
   bit    prev_hold;                   // last cycle: out_valid, not taken, no resume
   fetch_pkt_t prev_out;
   int    idle;                        // cycles since the last delivery or resume
@@ -142,8 +140,8 @@ module fetch_tb;
     mq_addr.delete();  mq_due.delete();  delivered.delete();
     req_exp   = RESET_PC;
     del_exp   = RESET_PC;
-    req_block = 1'b0;
-    pending   = 1'b0;
+    pend_pc.delete();
+    pend_next.delete();
     prev_hold = 1'b0;
     idle      = 0;
     n_req     = 0;
@@ -155,7 +153,6 @@ module fetch_tb;
     @(negedge clk);
     rst            = 1'b1;
     redirect_valid = 1'b0;
-    resolve_valid  = 1'b0;
     redirect_pc    = '0;
     imem_req_ready = 1'b0;
     imem_resp      = '0;
@@ -171,7 +168,7 @@ module fetch_tb;
 
   // ---- One cycle ------------------------------------------------------------------------
   task automatic cycle();
-    bit    did_resume, resolving, delivered_now;
+    bit    did_resume, delivered_now;
     word_t resume_to, a;
     int    due;
 
@@ -187,35 +184,37 @@ module fetch_tb;
       void'(mq_due.pop_front());
     end
 
-    // Branch unit: resolve the pending control instruction, or redirect out of the blue
+    // Branch unit: resolve the oldest pending control instruction, or redirect
+    // out of the blue (like a flush)
     redirect_valid = 1'b0;
-    resolve_valid  = 1'b0;
     redirect_pc    = $urandom;
     did_resume     = 1'b0;
-    resolving      = 1'b0;
     resume_to      = '0;
-    if (pending) begin
-      if (pend_wait == 0) begin
-        resolve_valid  = 1'b1;
-        redirect_valid = (pend_next != pend_pc + 32'd4);
-        redirect_pc    = pend_next;
-        pending        = 1'b0;
-        did_resume     = 1'b1;
-        resolving      = 1'b1;
-        resume_to      = pend_next;
-      end else begin
-        pend_wait--;
-      end
-    end else if (force_redirect || ($urandom_range(0, 999) < p_redirect)) begin
+    if (force_redirect || ($urandom_range(0, 999) < p_redirect)) begin
       redirect_valid = 1'b1;
       redirect_pc    = force_redirect ? redirect_to : rand_pc();
       force_redirect = 1'b0;
-      did_resume     = 1'b1;
-      resume_to      = redirect_pc;
+    end else if (pend_pc.size() > 0) begin
+      if (pend_wait == 0) begin
+        // Mispredicted if it does not go to pc + 4 (fetch always predicts that)
+        redirect_valid = (pend_next[0] != pend_pc[0] + 32'd4);
+        redirect_pc    = pend_next[0];
+        void'(pend_pc.pop_front());
+        void'(pend_next.pop_front());
+        pend_wait = new_wait();
+      end else begin
+        pend_wait--;
+      end
+    end
+    if (redirect_valid) begin
+      did_resume = 1'b1;
+      resume_to  = redirect_pc;
+      pend_pc.delete();                           // everything younger was the wrong path
+      pend_next.delete();
     end
 
     // Decode takes nothing in a redirect cycle (in the core, the redirect kills it)
-    out_ready      = !(did_resume && !resolving) && ($urandom_range(0, 99) < p_out_ready);
+    out_ready      = !did_resume && ($urandom_range(0, 99) < p_out_ready);
     imem_req_ready = ($urandom_range(0, 99) < p_req_ready);
     bp_taken       = 1'($urandom);          // ignored until step 6
     bp_target      = $urandom;
@@ -225,7 +224,6 @@ module fetch_tb;
     if (imem_req.valid && imem_req_ready) begin
       a = imem_req.addr;
       check(!did_resume, $sformatf("request for %08x in a resume cycle", a));
-      check(!req_block, $sformatf("request for %08x after an unresolved control instruction", a));
       check(a == req_exp, $sformatf("request for %08x, expected %08x", a, req_exp));
       due = cyc + $urandom_range(lat_min, lat_max);
       if (mq_due.size() > 0 && due <= mq_due[$]) due = mq_due[$] + 1;
@@ -233,7 +231,6 @@ module fetch_tb;
       mq_due.push_back(due);
       check(mq_addr.size() <= 1, "more than one request in flight");
       req_exp = a + 32'd4;
-      if (is_ctrl(a)) req_block = 1'b1;
       n_req++;
     end
 
@@ -241,28 +238,25 @@ module fetch_tb;
     if (prev_hold && !did_resume) begin
       check(out_valid && out == prev_out, "a packet decode did not take changed or went away");
     end
-    if (resolving) check(!out_valid, "out_valid in the cycle a branch resolves (queue should be empty)");
 
     delivered_now = out_valid && out_ready;
     if (delivered_now) begin
-      check(!pending, $sformatf("delivered %08x while a branch is unresolved", out.pc));
       check(out.pc == del_exp, $sformatf("delivered pc %08x, expected %08x", out.pc, del_exp));
       check(out.insn == insn_at(out.pc), $sformatf("pc %08x: insn %08x, expected %08x",
                                                   out.pc, out.insn, insn_at(out.pc)));
-      check(!out.pred_taken, "pred_taken set in step 3");
+      check(!out.pred_taken, "pred_taken set (fetch predicts not taken)");
       delivered.push_back(out.pc);
       n_del++;
       del_exp = out.pc + 32'd4;
       if (is_ctrl(out.pc)) begin
         n_ctrl++;
-        pending   = 1'b1;
-        pend_pc   = out.pc;
-        pend_wait = (fix_wait >= 0) ? fix_wait : $urandom_range(0, 8);
+        if (pend_pc.size() == 0) pend_wait = new_wait();
+        pend_pc.push_back(out.pc);
         case (taken_mode)
-          1:       pend_next = force_target;
-          2:       pend_next = out.pc + 32'd4;
-          default: pend_next = (op_at(out.pc) == OP_BR && $urandom_range(0, 1) == 1) ? out.pc + 32'd4
-                                                                                : rand_pc();
+          1:       pend_next.push_back(force_target);
+          2:       pend_next.push_back(out.pc + 32'd4);
+          default: pend_next.push_back((op_at(out.pc) == OP_BR && $urandom_range(0, 1) == 1)
+                                       ? out.pc + 32'd4 : rand_pc());
         endcase
       end
     end
@@ -274,14 +268,17 @@ module fetch_tb;
     if (did_resume) begin
       req_exp   = resume_to;
       del_exp   = resume_to;
-      req_block = 1'b0;
       prev_hold = 1'b0;
     end
 
-    if (delivered_now || did_resume || pending) idle = 0;
+    if (delivered_now || did_resume || pend_pc.size() > 0) idle = 0;
     else idle++;
     check(idle < 100, "nothing delivered for 100 cycles");
   endtask
+
+  function automatic int new_wait();
+    return (fix_wait >= 0) ? fix_wait : $urandom_range(0, 8);
+  endfunction
 
   task automatic run(int n);
     repeat (n) cycle();
@@ -347,7 +344,8 @@ module fetch_tb;
     force_op[32'h8] = OP_BR;
     do_reset();
     run(30);
-    check(saw(32'h8) && saw(32'h400) && !saw(32'hc), "taken branch: wrong path");
+    check(saw(32'h8) && saw(32'h400), "taken branch: never got to the target");
+    check(saw(32'hc), "taken branch: fetch did not run on past it while it was unresolved");
 
     //    not-taken branch: continues at 0xc, with redirect_valid = 0
     defaults();
@@ -366,7 +364,7 @@ module fetch_tb;
       force_op[32'h10] = (i == 0) ? OP_JAL : OP_JALR;
       do_reset();
       run(60);
-      check(saw(32'h10) && saw(32'h400) && !saw(32'h14), "jal/jalr: wrong path");
+      check(saw(32'h10) && saw(32'h400), "jal/jalr: never got to the target");
     end
 
     //    the target is another branch, which goes back to 0x400 (a loop)
@@ -376,10 +374,21 @@ module fetch_tb;
     fix_wait          = 0;
     do_reset();
     run(40);
-    check(saw(32'h400) && !saw(32'h8) && !saw(32'h404), "branch to a branch: wrong path");
+    check(saw(32'h400), "branch to a branch: never got to 0x400");
     check(n_del >= 8, $sformatf("branch to a branch: only %0d delivered", n_del));
 
-    // 4. A redirect at every point of a request (latency 3, decode slow)
+    // 4. Not-taken branches cost nothing
+    defaults();
+    ctrl_pct   = 30;
+    taken_mode = 2;
+    fix_wait   = -1;
+    do_reset();
+    run(50);
+    check(n_ctrl > 5 && n_del >= 47,
+          $sformatf("not-taken branches: %0d delivered (%0d control) in 50 cycles, expected one per cycle",
+                    n_del, n_ctrl));
+
+    // 5. A redirect at every point of a request (latency 3, decode slow)
     for (int lat = 1; lat <= 3; lat++) begin
       for (int at = 0; at < 8; at++) begin
         defaults();
@@ -396,7 +405,7 @@ module fetch_tb;
       end
     end
 
-    // 5. Random: control instructions, latency 1..6, slow memory and decode, redirects
+    // 6. Random: control instructions, latency 1..6, slow memory and decode, redirects
     defaults();
     ctrl_pct    = 20;
     lat_max     = 6;

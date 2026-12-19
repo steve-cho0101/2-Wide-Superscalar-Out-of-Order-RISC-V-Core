@@ -28,21 +28,43 @@ and stores of every size at fixed and computed addresses, forward branches,
 counted loops, and calls and returns (direct and through a register), on a small
 set of registers so most instructions depend on recent ones. It also places
 stores whose address comes out of a divide, followed by a load of the same
-bytes, so the load runs ahead and has to be flushed. Every program ends:
-branches only jump forward and loops count down a register the random code
-never writes.
+bytes, so the load runs ahead and has to be flushed. And it places branches
+that wait on a slow result (a divide, multiply or load) with multiplies,
+divides, loads and stores behind them that use the same result: when the
+branch mispredicts, that wrong-path work is issuing or inside a unit in the
+very cycle it resolves. Every program ends: branches only jump forward and
+loops count down a register the random code never writes.
 
-200 seeds at memory latency 1 and 60 at latency 5 pass, about 10 flushes per
-program. The first seed found a real bug: the commit trace showed the whole
-`rs2` of an `sb` / `sh` instead of the bytes stored. Planted bugs (a violation
-never marked, `lh` not sign-extended, no CDB bypass in rename, the wrong
-remainder sign) fail 15 to 20 of 20 seeds.
+Besides the trace comparison, [tb_top](tb_top.sv) checks every cycle that:
+- every result on the CDB belongs to an instruction in the ROB and names its
+  register. A wrong-path result a unit failed to drop usually lands on a ROB
+  slot and register nobody uses yet, so the trace alone would miss it
+- with the ROB empty, the free list has nothing handed out and no checkpoint
+  is taken (nothing leaked by a flush or a misprediction)
+
+200 seeds at memory latency 1 and 60 at latency 5 pass, about 10 flushes and
+many mispredictions per program (fetch predicts not taken). The first seed
+found a real bug: the commit trace showed the whole `rs2` of an `sb` / `sh`
+instead of the bytes stored. Planted bugs (a violation never marked, `lh` not
+sign-extended, no CDB bypass in rename, the wrong remainder sign) fail 15 to 20
+of 20 seeds.
+
+Planted recovery bugs, 20 seeds at latency 1: the RAT not restored, younger
+checkpoints not freed, a jump's own mapping left out of its checkpoint, the
+free-list head not restored, no kill in the issue queue or at the ALU input,
+the divider not aborted, either LSQ tail not moved back, and dispatching in
+the mispredict cycle all fail 20 of 20. The multiplier not killing at its
+input or between stages fails 20 of 20 (only through the CDB check); not
+killing its stalled last stage fails 4 of 20. A dropped load read not ignored
+fails 0 of 20 at latency 1 and 5: the answer always arrives before the
+refetched code can reuse the load's slot. It matters once caches give loads
+and fetches different latencies, and belongs in lsq_tb.
 
 ## Unit testbenches
 
 | Testbench | Block | Checks |
 |---|---|---|
-| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (stop at every branch) | 18960 |
+| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (predicts not taken) | 17954 |
 | [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
 | [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2054 |
 | [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
@@ -56,25 +78,29 @@ remainder sign) fail 15 to 20 of 20 seeds.
 | [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 101742 |
 | [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv) | |
 
-### fetch_tb: the right instructions, in order (step 3)
+### fetch_tb: the right instructions, in order
 
 The testbench plays memory (random latency, not always ready), the program
 (the instruction at each address is made from the address; some addresses hold
-a branch, `jal` or `jalr`) and the branch unit (it resolves each control
-instruction some cycles after decode takes it). Every cycle is checked against
-the correct path: each request is for the next correct address, none goes out
-past an unresolved control instruction or in the cycle the PC changes, only
-one is in flight, each packet has the right PC and instruction, a packet decode
-has not taken stays put, and fetch never goes 100 cycles without progress.
+a branch, `jal` or `jalr`) and the branch unit. Fetch predicts not taken, so
+it runs on at pc + 4 past every control instruction; the branch unit resolves
+the delivered ones in order, each some cycles after decode takes it, and one
+that does not go to pc + 4 redirects fetch and drops the younger ones (they
+were the wrong path), as the core does. Every cycle is checked: each request
+is for the next address (pc + 4, or the redirect PC), none goes out in the
+cycle the PC changes, only one is in flight, each packet has the right PC and
+instruction and no prediction, a packet decode has not taken stays put, and
+fetch never goes 100 cycles without progress.
 
 1. Straight-line code: one instruction per cycle at latency 1, one per
    `LATENCY` cycles above that.
 2. Decode stalled: exactly two requests go out (the queue's size), nothing is lost.
-3. A taken branch, a not-taken branch (resumes at pc + 4 with `redirect_valid = 0`),
+3. A taken branch (fetch runs on past it until it resolves), a not-taken branch,
    `jal`, `jalr`, and a branch whose target is another branch.
-4. A redirect at every point of a request: before it, while it is in flight, the
+4. Not-taken branches cost nothing: one instruction per cycle at latency 1.
+5. A redirect at every point of a request: before it, while it is in flight, the
    cycle its answer arrives, with a full queue. The old answer is dropped.
-5. 5000 random cycles with a reset in the middle.
+6. 5000 random cycles with a reset in the middle.
 
 ### decode_tb: is every instruction understood correctly?
 

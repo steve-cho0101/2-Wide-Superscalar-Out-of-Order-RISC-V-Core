@@ -7,6 +7,12 @@
 //                                    |
 //                                 commit -> free list, store queue, commit trace
 //
+// Misprediction: fetch goes on at pc + 4 past every branch. When the ALU finds
+// a branch went the other way (br.mispredict), in that same cycle every block
+// drops the uops younger than it (core_pkg::br_kills, by ROB index), rename
+// restores the RAT from the branch's checkpoint, and fetch restarts at the
+// correct PC. Nothing is dispatched in that cycle: it would be wrong-path.
+//
 // Flush: a load that read a stale value (an older store to the same bytes got
 // its address after the load bypassed it) is marked violated in the LSQ. When
 // it reaches the ROB head it does not commit: every block drops everything not
@@ -100,7 +106,6 @@ module core_top
     .rst            (rst),
     .redirect_valid (mispredict || flush),
     .redirect_pc    (flush ? commit_uop.d.pc : br.target),
-    .resolve_valid  (br.valid),
     .imem_req       (imem_req),
     .imem_req_ready (imem_req_ready),
     .imem_resp      (imem_resp),
@@ -144,6 +149,8 @@ module core_top
     .out               (r_uop),
     .cdb               (cdb),
     .br                (br),
+    .rob_tail          (rob_tail),
+    .rob_head          (rob_head),
     .commit_free_valid (commit_ok && commit_uop.d.writes_rd),
     .commit_free_preg  (commit_uop.prd_old),
     .commit_rd         (commit_uop.d.rd),
@@ -163,7 +170,9 @@ module core_top
   end
 
   assign disp_needs_lsq = r_uop.d.is_load || r_uop.d.is_store;
-  assign r_ready   = rob_alloc_ready && iq_in_ready && (!disp_needs_lsq || lsq_alloc_ready);
+  // Nothing goes in a misprediction or flush cycle: what is in rename then is wrong-path.
+  assign r_ready   = rob_alloc_ready && iq_in_ready && (!disp_needs_lsq || lsq_alloc_ready)
+                     && !mispredict && !flush;
   assign disp_fire = r_valid && r_ready;
 
   // ---------------------------------------------------------------------------
@@ -216,6 +225,7 @@ module core_top
     .out       (unit_out[FU_ALU]),
     .br_out    (br),
     .br_in     (br),
+    .rob_head  (rob_head),
     .flush     (flush)
   );
 
@@ -231,6 +241,7 @@ module core_top
     .out_ready (unit_out_grant[FU_MUL]),
     .out       (unit_out[FU_MUL]),
     .br        (br),
+    .rob_head  (rob_head),
     .flush     (flush)
   );
 
@@ -246,6 +257,7 @@ module core_top
     .out_ready (unit_out_grant[FU_DIV]),
     .out       (unit_out[FU_DIV]),
     .br        (br),
+    .rob_head  (rob_head),
     .flush     (flush)
   );
 
@@ -274,6 +286,7 @@ module core_top
     .load_violation     (load_violation),
     .flush              (flush),
     .br                 (br),
+    .rob_head           (rob_head),
     .dmem_req           (dmem_req),
     .dmem_req_ready     (dmem_req_ready),
     .dmem_resp          (dmem_resp)

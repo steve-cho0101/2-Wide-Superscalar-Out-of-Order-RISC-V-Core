@@ -9,8 +9,8 @@
 //   [x] select: for each unit, the oldest ready entry whose unit has fu_ready set
 //       (age by ROB index relative to the ROB head, or an age matrix)
 //       -> ROB index relative to the ROB head
-//   [ ] misprediction: drop entries whose br_mask has the mispredicted checkpoint;
-//       correct prediction: clear that bit from every br_mask              (step 6)
+//   [x] misprediction: drop entries younger than the branch (by ROB index);
+//       a correct prediction needs nothing
 //   [x] in_ready = at least one free entry
 //   [x] stores: decide whether a store issues when its address is ready or waits
 //       for its data too (affects the LSQ)
@@ -29,7 +29,7 @@ module issue_queue
 
   // Wakeup and branch resolution
   input  cdb_t               cdb,
-  input  br_resolve_t        br,           // unused until step 6
+  input  br_resolve_t        br,           // a misprediction drops younger entries
   input  rob_idx_t           rob_head,     // oldest uop in flight: ages are measured from here
   input  logic               flush,        // drop everything
 
@@ -114,6 +114,11 @@ module issue_queue
       // Issue: an entry leaves only when its unit takes it
       for (int f = 0; f < NUM_FUS; f++)
         if (issue_valid[f] && fu_ready[f]) valid[pick[f]] <= 1'b0;
+
+      // Misprediction: drop everything younger than the branch. (One issuing to
+      // a unit this cycle is dropped by the unit.)
+      for (int i = 0; i < IQ_DEPTH; i++)
+        if (br_kills(br, rob_head, ent[i].rob_idx)) valid[i] <= 1'b0;
 
       // Insert: free_idx was free before this cycle, so it never collides with an
       // issuing entry, and the new uop's ready bits already include this cycle's
