@@ -15,8 +15,9 @@ are in place; the blocks in `rtl/` are being implemented. See the roadmap in
 
 Instructions are fetched, decoded and renamed in order, wait in the issue queue until
 their operands are ready, execute out of order, and broadcast results on the common
-data bus. The reorder buffer retires them in program order. A mispredicted branch
-(red) redirects fetch and restores the rename checkpoint taken at that branch.
+data bus. The reorder buffer retires them in program order (thick lines). A
+mispredicted branch (dashed lines) redirects fetch and restores the rename
+checkpoint taken at that branch.
 
 | Item | Choice |
 |---|---|
