@@ -5,8 +5,10 @@ algorithm with register renaming, a reorder buffer, branch prediction with
 checkpoint recovery, and a load/store queue. Verified in simulation against a
 reference model.
 
-**Status: in progress.** The project structure, build flow and verification setup
-are in place; the blocks in `rtl/` are being implemented. See the roadmap in
+**Status: in progress.** The core runs programs end to end and matches the
+reference model, with out-of-order execution, the load/store queue, the
+multiplier and the divider. Fetch still waits at every branch; branch
+prediction and checkpoint recovery are next. See the roadmap in
 [docs/spec.md](docs/spec.md#roadmap).
 
 ## Design
@@ -28,7 +30,7 @@ checkpoint taken at that branch.
 | Issue | Unified 16-entry issue queue, oldest-ready-first, one uop per unit per cycle |
 | Units | ALU (+ branches), pipelined multiplier, iterative divider, load/store |
 | Branches | Bimodal predictor, BTB, return address stack; 4 checkpoints, 1-cycle recovery |
-| Load/store | 8-entry load queue, 8-entry store queue, store-to-load forwarding |
+| Load/store | 8-entry load queue, 8-entry store queue, store-to-load forwarding, speculative load bypassing |
 | Memory | Request/response interface with variable latency; main memory latency is a parameter |
 | Caches | I-cache and D-cache planned; non-blocking D-cache as a stretch goal |
 

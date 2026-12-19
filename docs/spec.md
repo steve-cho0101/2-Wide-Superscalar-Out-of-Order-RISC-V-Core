@@ -32,14 +32,14 @@ All in `rtl/core_pkg.sv`.
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
 | Issue queue | 16 entries, unified **(open)** | Split per unit if select logic limits timing |
-| Load / store queue | 8 + 8 | |
+| Load / store queue | 8 + 8 | Committed stores stay in the store queue until they drain to memory |
 | Branch checkpoints | 4 | Rename stalls when all are in use |
 | BHT | 256 × 2-bit | Bimodal **(open: gshare later?)** |
 | BTB | 64 entries | |
 | RAS | 8 entries | |
 | CDB | 1 result per cycle **(open)** | A second CDB is a likely IPC experiment |
-| Multiplier | pipelined, 3 stages **(open)** | |
-| Divider | iterative, ~32 cycles | |
+| Multiplier | pipelined, 3 stages | Revisit at step 11 with timing |
+| Divider | iterative restoring, 33 cycles | One at a time |
 | Main memory | 64 KiB at 0x0, `MEM_LATENCY` cycles per read (default 1) | Simulation model (`mem_model.sv`); one request per cycle per port |
 | I-cache | direct-mapped, blocking **(open: size, line size)** | Planned, roadmap step 9 |
 | D-cache | direct-mapped, blocking, write-back **(open)** | Planned, roadmap step 9; non-blocking later |
@@ -56,8 +56,10 @@ transfer when both are high. A stage must not make `valid` depend on `ready`.
 |---|---|---|
 | ALU → everyone | `br_resolve_t br` | A branch or jump resolved. If `mispredict`: fetch redirects, rename restores checkpoint `ckpt_id`, every structure drops uops whose `br_mask` has that bit. If not: that bit is cleared everywhere |
 | Units → arbiter → everyone | `cdb_t cdb` | A result: writes the PRF, wakes up the issue queue, sets the busy table, marks the ROB entry done |
-| ROB → rename | commit + `prd_old` | Return the previous mapping to the free list |
-| ROB → LSQ | `commit_store` | The store at the head of the store queue may write memory |
+| ROB → rename | commit + `prd_old`, `rd`, `prd` | Return the previous mapping to the free list; update the retirement RAT |
+| ROB → LSQ | `commit_store`, `commit_load` | A store becomes completed (it drains to memory later); a load leaves the load queue |
+| LSQ → core | `load_violation` | The oldest load read a stale value: at the ROB head it raises `flush` instead of committing |
+| Core → everyone | `flush` | Drop everything not committed; rename copies the retirement RAT; fetch restarts at the load |
 | Fetch → memory, LSQ → memory | `mem_req_t` / `req_ready` / `mem_resp_t` | See [Memory interface](#memory-interface) |
 
 ## Memory interface
@@ -92,17 +94,27 @@ latency. Measure IPC with and without caches, and across memory latencies.
 
 - **Branch misprediction**: checkpoint restore (RAT + free-list head), branch-mask
   kill in every structure, ROB tail moves back to the branch. One cycle.
-- **Other exceptions**: none supported yet. If added, recover at commit by
-  rebuilding the RAT from a committed copy.
+- **Load-ordering violation**: recovered at commit. The violated load does not
+  commit; every structure drops what is not committed, rename copies the
+  retirement RAT into the RAT, the free list moves its head back to its commit
+  position, and fetch restarts at the load. Exceptions, if added, can use the
+  same path.
 
-## Memory ordering **(open)**
+## Memory ordering
 
-First version: a load waits until every older store has a known address, then
-forwards from the youngest matching older store or reads memory. Stores write
-memory after commit.
+Speculative load bypassing. A load goes as soon as it has its address: it
+forwards from the youngest older store that covers its bytes, waits if a store
+covers only some of them, and otherwise reads memory. Older stores whose
+address is not known yet are skipped, and the load records which ones.
 
-Later: let loads go ahead of stores with unknown addresses, detect the conflict
-when the store's address arrives, and replay. Measure IPC before and after.
+Stores write memory only after they commit. A committed store stays in the
+store queue (the completed part) until it drains to memory, so commit never
+waits for memory, and loads still forward from it.
+
+When a store commits, it checks the finished loads that skipped it; one that
+reads any of its bytes is marked violated and is flushed at the ROB head (see
+Recovery). Later: a predictor so a load that keeps being flushed waits instead,
+and an IPC comparison with the conservative version.
 
 ## Verification
 
@@ -112,7 +124,7 @@ when the store's address arrives, and replay. Measure IPC before and after.
 3. **Unit tests**: `tb/unit/<block>_tb.sv` for blocks with tricky corners
    (ALU, divider, free list, LSQ).
 4. **Programs**: hand-written assembly for specific hazards, C programs for
-   coverage, then randomly generated programs (`scripts/`, to be written).
+   coverage, then randomly generated programs (`scripts/gen_random.py`; `make random N=100`).
 5. **Performance counters**: cycles, retired, mispredictions, CDB conflicts, stalls
    by cause. Report IPC per program.
 
@@ -120,11 +132,11 @@ when the store's address arrives, and replay. Measure IPC before and after.
 
 - [ ] 1. Spec reviewed and parameters decided (this document)
 - [x] 2. Reference model runs `smoke` and `sum` (`make iss`)
-- [ ] 3. In order end to end: fetch, decode, rename, ROB, commit, one ALU; no prediction. `smoke` passes `make check`
-- [ ] 4. Issue queue and CDB: instructions actually execute out of order
-- [ ] 5. Loads and stores through the LSQ; `sum` passes
+- [x] 3. In order end to end: fetch, decode, rename, ROB, commit, one ALU; no prediction. `smoke` passes `make check`
+- [x] 4. Issue queue and CDB: instructions actually execute out of order
+- [x] 5. Loads and stores through the LSQ; `sum` passes (with speculative load bypassing)
 - [ ] 6. Branch prediction, checkpoints, branch-mask recovery
-- [ ] 7. Multiplier and divider
+- [x] 7. Multiplier and divider (done before step 6: `sum` and `isa_edge` need them)
 - [ ] 8. Random-program tests; performance counters and IPC table
 - [ ] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
 - [ ] 10. Non-blocking D-cache (MSHRs) (stretch)

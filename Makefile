@@ -7,10 +7,14 @@
 #   make iss  TEST=smoke      run one program on the reference model
 #   make check TEST=smoke     both, then compare the commit traces
 #   make test                 check every program
+#   make check TEST=rand_7    a random program (scripts/gen_random.py, seed 7)
+#   make random N=100         random programs with seeds START..START+N-1 (START=1)
 #   make unit UNIT=alu        run tb/unit/alu_tb.sv
 #   make clean
 
 TEST       ?= smoke
+N          ?= 20
+START      ?= 1
 UNIT       ?= alu
 MAX_CYCLES ?= 100000
 MEM_LATENCY ?= 1
@@ -36,7 +40,7 @@ TESTS  := $(sort $(basename $(notdir $(wildcard sw/tests/*.S sw/tests/*.c))))
 CFLAGS := -march=rv32im_zicsr -mabi=ilp32 -O2 -nostdlib -nostartfiles -ffreestanding \
           -mno-relax -T sw/common/link.ld
 
-.PHONY: all lint sw sim iss check test unit clean
+.PHONY: all lint sw sim iss check test random unit clean
 .SECONDARY:
 
 all: lint
@@ -79,6 +83,15 @@ $(BUILD)/sw/%.elf: sw/tests/%.c sw/common/crt0.S sw/common/link.ld
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) sw/common/crt0.S $< -o $@
 
+# Random programs: generated from the seed in the name
+$(BUILD)/random/rand_%.S: scripts/gen_random.py
+	@mkdir -p $(dir $@)
+	$(PYTHON) scripts/gen_random.py --seed $* > $@
+
+$(BUILD)/sw/%.elf: $(BUILD)/random/%.S sw/common/link.ld
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $< -o $@
+
 $(BUILD)/sw/%.hex: $(BUILD)/sw/%.elf
 	$(OBJCOPY) -O binary $< $(BUILD)/sw/$*.bin
 	$(PYTHON) scripts/bin2hex.py $(BUILD)/sw/$*.bin $@
@@ -99,6 +112,9 @@ test:
 	  echo "=== $$t"; \
 	  $(MAKE) --no-print-directory check TEST=$$t || fail=1; \
 	done; exit $$fail
+
+random:
+	$(PYTHON) scripts/run_random.py --start $(START) --count $(N) --latency $(MEM_LATENCY)
 
 clean:
 	rm -rf $(BUILD) wave.vcd

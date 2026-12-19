@@ -99,7 +99,7 @@ module mul_tb;
     u.d.fu        = FU_MUL;
     u.d.funct3    = f3;
     u.d.writes_rd = wr;
-    u.prd         = wr ? preg_t'(tag) : '0;
+    u.prd         = wr ? preg_t'(7 * tag + 3) : '0;     // differs from rob_idx, so a mix-up shows
     u.rob_idx     = rob_idx_t'(tag);
     return u;
   endfunction

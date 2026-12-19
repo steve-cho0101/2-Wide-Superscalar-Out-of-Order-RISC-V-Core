@@ -12,7 +12,31 @@ Two levels of testing:
 ```
 make unit UNIT=rob        # one unit test: prints PASS (N checks), or a FAIL line per problem
 make check TEST=smoke     # a program on the core vs. the reference model
+make random N=100         # 100 random programs on the core vs. the reference model
 ```
+
+## Random programs
+
+[scripts/gen_random.py](../scripts/gen_random.py) writes a random RV32IM program
+from a seed; `make check TEST=rand_<seed>` generates, builds and compares one,
+and `make random N=<count> [START=<seed>] [MEM_LATENCY=<n>]` runs a range of
+seeds and lists the ones that fail (logs in `build/random/`). The programs check
+nothing themselves: the trace comparison catches any wrong register value or store.
+
+Each program mixes ALU, multiply and divide instructions on edge values, loads
+and stores of every size at fixed and computed addresses, forward branches,
+counted loops, and calls and returns (direct and through a register), on a small
+set of registers so most instructions depend on recent ones. It also places
+stores whose address comes out of a divide, followed by a load of the same
+bytes, so the load runs ahead and has to be flushed. Every program ends:
+branches only jump forward and loops count down a register the random code
+never writes.
+
+200 seeds at memory latency 1 and 60 at latency 5 pass, about 10 flushes per
+program. The first seed found a real bug: the commit trace showed the whole
+`rs2` of an `sb` / `sh` instead of the bytes stored. Planted bugs (a violation
+never marked, `lh` not sign-extended, no CDB bypass in rename, the wrong
+remainder sign) fail 15 to 20 of 20 seeds.
 
 ## Unit testbenches
 

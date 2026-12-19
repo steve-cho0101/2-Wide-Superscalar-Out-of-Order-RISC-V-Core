@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Random RV32IM program generator, for testing the core against iss.py.
+
+    python3 scripts/gen_random.py --seed 7 > build/random/rand_7.S
+    make check TEST=rand_7          # generates, builds and compares
+    make random N=100               # seeds 1..100
+
+The program needs no checks of its own: `make check` compares every register
+write and store with the reference model, so any wrong value shows up as a
+mismatch on the instruction that produced it.
+
+What it contains, so that the core's hard cases come up often:
+  - ALU, M (mul/div/rem on edge values too), lui, auipc, all on a small set of
+    registers, so most instructions depend on recent ones
+  - loads and stores of every size, at fixed offsets or at addresses computed
+    from register values (so a store's address can be known late, and a load
+    can run ahead of it: speculative load bypassing and its flushes)
+  - stores whose address comes out of a divide, followed by a load of the same
+    bytes: the load runs ahead and must be flushed
+  - forward branches of every kind, loops (counted, so they end), calls and
+    returns, direct and through a register
+
+Every program ends: branches only jump forward, loops count down a register
+the random code never writes, and calls go to functions that only return.
+
+Registers the random code never writes:
+  x0          zero
+  ra  (x1)    return address
+  s0  (x8)    base of the data area
+  s1  (x9)    loop counter
+  t6  (x31)   address scratch
+"""
+
+import argparse
+import random
+
+POOL = ["t0", "t1", "t2", "a0", "a1", "a2", "a3", "a4", "a5", "s2", "s3", "s4"]
+EDGE = [0, 1, 2, 7, -1, -2, -7, 0x7FFFFFFF, -0x80000000, 0x80000001 - (1 << 32), 0x1234, 0xFFFF]
+DATA_BYTES = 512                # data area at s0; dynamic addresses stay inside it
+
+R_OPS = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
+I_OPS = ["addi", "slti", "sltiu", "xori", "ori", "andi"]
+SH_OPS = ["slli", "srli", "srai"]
+M_OPS = ["mul", "mulh", "mulhsu", "mulhu", "div", "divu", "rem", "remu"]
+BRANCHES = ["beq", "bne", "blt", "bge", "bltu", "bgeu"]
+LOADS = {"lb": 1, "lbu": 1, "lh": 2, "lhu": 2, "lw": 4}
+STORES = {"sb": 1, "sh": 2, "sw": 4}
+
+
+class Gen:
+    def __init__(self, seed: int, length: int):
+        self.r = random.Random(seed)
+        self.length = length
+        self.lines = []
+        self.labels = 0
+        self.funcs = self.r.randint(2, 4)
+
+    def label(self) -> str:
+        self.labels += 1
+        return f"L{self.labels}"
+
+    def reg(self) -> str:
+        return self.r.choice(POOL)
+
+    def emit(self, text: str) -> None:
+        self.lines.append("    " + text)
+
+    # ---- One straight-line instruction (or a short address sequence) --------------
+    def simple(self) -> None:
+        r = self.r
+        kind = r.choices(["r", "i", "sh", "m", "lui", "auipc", "load", "store"],
+                         weights=[20, 15, 6, 10, 2, 2, 15, 12])[0]
+        rd, rs1, rs2 = self.reg(), self.reg(), self.reg()
+        if kind == "r":
+            self.emit(f"{r.choice(R_OPS)} {rd}, {rs1}, {rs2}")
+        elif kind == "i":
+            self.emit(f"{r.choice(I_OPS)} {rd}, {rs1}, {r.randint(-2048, 2047)}")
+        elif kind == "sh":
+            self.emit(f"{r.choice(SH_OPS)} {rd}, {rs1}, {r.randint(0, 31)}")
+        elif kind == "m":
+            self.emit(f"{r.choice(M_OPS)} {rd}, {rs1}, {rs2}")
+        elif kind == "lui":
+            self.emit(f"lui {rd}, {r.randint(0, 0xFFFFF)}")
+        elif kind == "auipc":
+            self.emit(f"auipc {rd}, {r.randint(0, 0xFFFFF)}")
+        else:
+            ops = LOADS if kind == "load" else STORES
+            op = r.choice(list(ops))
+            size = ops[op]
+            data = rd if kind == "load" else rs2
+            if r.random() < 0.5:
+                # Fixed address: base + offset
+                off = r.randrange(0, DATA_BYTES, size)
+                self.emit(f"{op} {data}, {off}(s0)")
+            else:
+                # Address from a register value: known only when that value is
+                mask = (DATA_BYTES - 1) & ~(size - 1)
+                self.emit(f"andi t6, {rs1}, {mask}")
+                self.emit("add t6, t6, s0")
+                self.emit(f"{op} {data}, 0(t6)")
+
+    # ---- A store whose address comes late, then a load of the same bytes -------------
+    # The address goes through a divide (33 cycles), so the load, whose address is
+    # a constant, runs ahead of the store: it must be flushed and run again.
+    def late_store_alias(self) -> None:
+        r = self.r
+        op = r.choice(list(STORES))
+        size = STORES[op]
+        off = r.randrange(0, DATA_BYTES, size)
+        k = r.randint(1, 1000)
+        x, y, z = r.sample(POOL, 3)
+        self.emit(f"li {x}, {off * k}")
+        self.emit(f"li {y}, {k}")
+        self.emit(f"div {z}, {x}, {y}              # = {off}, slowly")
+        self.emit(f"add t6, {z}, s0")
+        self.emit(f"{op} {self.reg()}, 0(t6)")
+        ld = r.choice([l for l, s in LOADS.items() if s <= size])
+        self.emit(f"{ld} {self.reg()}, {off}(s0)     # same bytes, address known at once")
+
+    # ---- A forward branch over a few instructions ----------------------------------
+    def branch_skip(self) -> None:
+        lbl = self.label()
+        self.emit(f"{self.r.choice(BRANCHES)} {self.reg()}, {self.reg()}, {lbl}")
+        for _ in range(self.r.randint(1, 5)):
+            self.simple()
+        self.lines.append(f"{lbl}:")
+
+    def call(self) -> None:
+        f = f"func{self.r.randrange(self.funcs)}"
+        if self.r.random() < 0.7:
+            self.emit(f"jal ra, {f}")
+        else:
+            self.emit(f"la t6, {f}")              # through a register
+            self.emit("jalr ra, 0(t6)")
+
+    # A block of straight-line code, skips and calls (no loops: s1 is the only counter)
+    def body(self, n: int, calls: bool) -> None:
+        for _ in range(n):
+            x = self.r.random()
+            if x < 0.15:
+                self.branch_skip()
+            elif calls and x < 0.20:
+                self.call()
+            else:
+                self.simple()
+
+    def loop(self) -> None:
+        lbl = self.label()
+        self.emit(f"li s1, {self.r.randint(1, 8)}")
+        self.lines.append(f"{lbl}:")
+        self.body(self.r.randint(3, 12), calls=True)
+        self.emit("addi s1, s1, -1")
+        self.emit(f"bnez s1, {lbl}")
+
+    # ---- The whole program -----------------------------------------------------------
+    def program(self) -> str:
+        r = self.r
+        out = ["# Random program (scripts/gen_random.py). Checked by trace comparison only.",
+               "", "    .section .text.init", "    .globl _start", "_start:",
+               "    la s0, data"]
+        for reg in POOL:
+            v = r.choice(EDGE) if r.random() < 0.4 else r.randint(-(1 << 31), (1 << 31) - 1)
+            out.append(f"    li {reg}, {v}")
+        self.lines = out
+
+        for _ in range(self.length):
+            x = r.random()
+            if x < 0.08:
+                self.loop()
+            elif x < 0.13:
+                self.call()
+            elif x < 0.25:
+                self.branch_skip()
+            elif x < 0.28:
+                self.late_store_alias()
+            else:
+                self.simple()
+
+        self.emit("la t6, __tohost")
+        self.emit("sw zero, 0(t6)              # exit code 0: the trace comparison decides")
+        self.lines.append("1:  j 1b")
+
+        for i in range(self.funcs):
+            self.lines += ["", f"func{i}:"]
+            self.body(r.randint(2, 8), calls=False)   # no calls: ra must survive
+            self.emit("ret")
+
+        self.lines += ["", "    .data", "    .align 2", "data:"]
+        for _ in range(DATA_BYTES // 4):
+            self.lines.append(f"    .word 0x{r.getrandbits(32):08x}")
+        return "\n".join(self.lines) + "\n"
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--length", type=int, default=300, help="top-level items (default 300)")
+    a = p.parse_args()
+    print(Gen(a.seed, a.length).program(), end="")
+
+
+if __name__ == "__main__":
+    main()
