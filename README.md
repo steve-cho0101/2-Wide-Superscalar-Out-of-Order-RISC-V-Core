@@ -11,7 +11,7 @@ are in place; the blocks in `rtl/` are being implemented. See the roadmap in
 
 ## Design
 
-![Block diagram of the processor](docs/block-diagram.svg)
+![Block diagram of the processor](docs/processor-diagram.svg)
 
 Instructions are fetched, decoded and renamed in order, wait in the issue queue until
 their operands are ready, execute out of order, and broadcast results on the common

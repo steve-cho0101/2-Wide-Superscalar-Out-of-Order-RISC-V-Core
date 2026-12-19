@@ -18,7 +18,7 @@ superscalar fetch, multicore / coherence.
 
 ## Pipeline
 
-![Block diagram](block-diagram.svg)
+![Block diagram](processor-diagram.svg)
 
 One instruction per cycle enters and leaves the pipeline; up to one per unit per
 cycle issues out of order.
