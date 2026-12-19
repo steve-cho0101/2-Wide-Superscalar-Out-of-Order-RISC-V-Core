@@ -16,6 +16,20 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-18: Register file bypasses the CDB value to its read ports
+
+Context: The PRF is written at the clock edge, but read combinationally during
+the cycle. A uop woken up by a CDB broadcast and issued in that same cycle
+would read its operand before the write lands, and get the old value.
+Options: (a) bypass: a read of the register the CDB is writing this cycle
+returns the CDB value; (b) the issue queue waits one cycle after a wakeup
+before issuing.
+Decision: (a). Dependent ops can issue back to back with no gap, at the cost of
+one comparator and one mux per read port (9 ports). The issue queue may
+therefore issue a uop in the same cycle its last operand appears on the CDB.
+Result: (fill in at step 11: the bypass's share of the PRF area and its effect
+on the longest path)
+
 ## 2026-12-18: Variable-latency memory interface, caches planned
 
 Context: Want an I-cache and D-cache. With a 1-cycle RAM a cache cannot help, so
