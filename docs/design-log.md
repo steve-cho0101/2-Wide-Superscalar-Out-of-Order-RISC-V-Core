@@ -16,6 +16,23 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-18: CDB arbiter uses round robin
+
+Context: Four units (ALU, MUL, DIV, LSU) can finish in the same cycle, but the
+CDB carries one result per cycle. A unit that loses keeps its result in its
+output register and asks again, so the policy decides who waits and how long.
+Options: (a) fixed priority (e.g. ALU first): tiny, but a unit can starve if a
+higher one finishes something every cycle; (b) round robin: the last winner
+goes to the back of the line; (c) oldest first by ROB index: helps commit,
+which always waits on the oldest instruction, but needs age comparisons that
+handle the ROB wrapping around.
+Decision: (b). No unit can starve: a waiting result gets the CDB within
+NUM_FUS - 1 = 3 cycles. The wrap in the search relies on NUM_FUS being a
+power of 2.
+Result: cdb_arbiter_tb holds requests until granted, as the units do; over
+5000 random cycles the longest wait was 3 cycles. To try at step 8: oldest
+first, and whether it changes IPC.
+
 ## 2026-12-18: Free list recovers from a misprediction by restoring only its head
 
 Context: On a misprediction, every physical register handed out after the
