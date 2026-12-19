@@ -24,6 +24,7 @@ make check TEST=smoke     # a program on the core vs. the reference model
 | [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
 | [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 5155 |
 | [mul_tb](unit/mul_tb.sv) | [mul](../rtl/execute/mul.sv) | 24797 |
+| [div_tb](unit/div_tb.sv) | [div](../rtl/execute/div.sv) | 275515 |
 | [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 5038 |
 | [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5252 |
 | [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (without checkpoints) | 5063 |
@@ -126,6 +127,23 @@ result the CDB does not take must stay unchanged.
 4. Flush with the pipeline full, and with an input in the same cycle: nothing
    comes out afterwards.
 5. 5000 random cycles of input, CDB stalls and flushes, then a reset mid-work.
+
+### div_tb: the iterative divider
+
+Every cycle is checked against a model of the divider: idle, busy until a due
+cycle, or done with a result waiting for the CDB. Expected results follow the
+RISC-V rules, computed with 64-bit arithmetic (not the magnitude-and-sign
+method the design uses). A result must appear exactly 33 cycles after the
+operation is taken and stay, unchanged, until the CDB takes it; `in_ready`
+must be high only when idle or when the result leaves that cycle.
+
+1. `div`, `divu`, `rem`, `remu` on every pair of 9 edge operands, covering
+   divide by zero, -2^31 / -1, rounding toward zero and the remainder's sign.
+2. Back to back: a new operation starts in the cycle the result leaves.
+3. CDB stall: the result waits and nothing new is taken.
+4. Flush while busy, while done, and in the cycle an operation is taken.
+5. 20000 random cycles with CDB stalls and flushes, 3000 more random
+   operations back to back, then a reset mid-operation.
 
 ### cdb_arbiter_tb: one result per cycle, fairly
 
@@ -247,6 +265,9 @@ fails. For example:
 - Multiplier: `mulhsu` with the wrong operand signed, `mulhu` taking the low
   half, no sign extension, input taken during a CDB stall, a flush that keeps a
   stage, only two stages (11, all caught)
+- Divider: a divide by zero negated, the remainder taking the quotient's sign,
+  `divu` done signed, 31 steps instead of 32, no extra compare bit, a result
+  leaving without the CDB, a flush ignored (12, all caught)
 - Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not
   measured from the ROB head, a uop dropped while its unit is busy (9, all caught)
 

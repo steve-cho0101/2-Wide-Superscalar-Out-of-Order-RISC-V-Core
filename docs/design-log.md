@@ -16,6 +16,26 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-19: Divider is iterative, one quotient bit per cycle
+
+Context: RV32M needs div, divu, rem and remu. Division cannot be split into
+independent pieces the way a multiply can, and programs divide far less often
+than they multiply.
+Options: (a) radix-2 restoring: one compare-and-subtract per cycle, 32 cycles;
+(b) non-restoring: the same speed, saves the restore mux; (c) radix-4 / SRT:
+two bits per cycle, much more logic; (d) early exit: skip the leading zero
+bits of small dividends.
+Decision: (a), one operation at a time, on magnitudes with a sign fix-up at
+the end. Its result asks for the CDB 33 cycles after it starts. The RISC-V
+corner cases need no special path: a divide by zero subtracts 0 every step and
+leaves quotient all ones and remainder = dividend (only the quotient's sign
+fix is skipped), and -2^31 / -1 works because 2^31 fits as an unsigned
+magnitude. Out-of-order execution keeps other instructions moving meanwhile.
+Result: isa_edge's divide cases (rounding toward zero, remainder sign, divide
+by zero, overflow) match the reference model, as do 20000 random divisions
+against a 64-bit model. Early exit (d) is the cheap speed-up to try if
+programs turn out to divide often.
+
 ## 2026-12-19: Multiplier is a 3-stage pipeline
 
 Context: RV32M needs mul, mulh, mulhsu and mulhu. A 32 x 32 multiply is too
