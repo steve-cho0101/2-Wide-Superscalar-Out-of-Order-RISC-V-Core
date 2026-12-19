@@ -9,16 +9,7 @@ line, the core computed the same result.
 
 The program ends when it stores to TOHOST; the stored value is the exit code.
 
-TODO (this is step 2 of the roadmap in docs/spec.md)
-  [ ] LUI, AUIPC
-  [ ] JAL, JALR (clear bit 0 of the target)
-  [ ] BEQ BNE BLT BGE BLTU BGEU
-  [ ] LB LH LW LBU LHU, SB SH SW
-  [ ] OP-IMM: ADDI (done, as the example) SLTI SLTIU XORI ORI ANDI SLLI SRLI SRAI
-  [ ] OP: ADD SUB SLL SLT SLTU XOR SRL SRA OR AND
-  [ ] M extension: MUL MULH MULHSU MULHU DIV DIVU REM REMU (with RISC-V's
-      divide-by-zero and overflow results)
-  [ ] ECALL / EBREAK: stop
+Supports all of RV32IM; see docs/isa.md for each instruction.
 """
 
 import sys
@@ -28,23 +19,42 @@ TOHOST_ADDR = 0x1000_0000
 MASK = 0xFFFF_FFFF
 
 
-def sext(value: int, bits: int) -> int:
+def sign_extend(value: int, bits: int) -> int:
     """Sign-extend the low `bits` bits of value to a Python int."""
     value &= (1 << bits) - 1
     return value - (1 << bits) if value >> (bits - 1) else value
 
 
+# Signed division, RISC-V style. Python's // rounds toward negative infinity;
+# RISC-V rounds toward zero and never traps.
+def div_signed(a: int, b: int) -> int:
+    if b == 0:
+        return -1                       # divide by zero
+    if a == -(1 << 31) and b == -1:
+        return a                        # overflow: -2^31 / -1
+    q = abs(a) // abs(b)
+    return -q if (a < 0) != (b < 0) else q
+
+
+def rem_signed(a: int, b: int) -> int:
+    if b == 0:
+        return a                        # divide by zero: remainder is the dividend
+    if a == -(1 << 31) and b == -1:
+        return 0                        # overflow
+    return a - b * div_signed(a, b)     # sign follows the dividend
+
+
 # Immediate formats
 def imm_i(insn: int) -> int:
-    return sext(insn >> 20, 12)
+    return sign_extend(insn >> 20, 12)
 
 
 def imm_s(insn: int) -> int:
-    return sext(((insn >> 25) << 5) | ((insn >> 7) & 0x1F), 12)
+    return sign_extend(((insn >> 25) << 5) | ((insn >> 7) & 0x1F), 12)
 
 
 def imm_b(insn: int) -> int:
-    return sext(((insn >> 31) << 12) | (((insn >> 7) & 1) << 11)
+    return sign_extend(((insn >> 31) << 12) | (((insn >> 7) & 1) << 11)
                 | (((insn >> 25) & 0x3F) << 5) | (((insn >> 8) & 0xF) << 1), 13)
 
 
@@ -53,7 +63,7 @@ def imm_u(insn: int) -> int:
 
 
 def imm_j(insn: int) -> int:
-    return sext(((insn >> 31) << 20) | (((insn >> 12) & 0xFF) << 12)
+    return sign_extend(((insn >> 31) << 20) | (((insn >> 12) & 0xFF) << 12)
                 | (((insn >> 20) & 1) << 11) | (((insn >> 21) & 0x3FF) << 1), 21)
 
 
@@ -97,13 +107,146 @@ class Machine:
         rd_val = None          # set when the instruction writes rd
         mem_write = None       # (addr, value) for stores
 
-        if opcode == 0x13 and funct3 == 0:          # ADDI
-            rd_val = a + imm_i(insn)
-        # TODO: the rest of RV32IM (see the list at the top of this file)
-        else:
-            raise NotImplementedError(
+        def unknown() -> NotImplementedError:
+            return NotImplementedError(
                 f"pc {pc:08x}: insn {insn:08x} (opcode {opcode:#04x}, funct3 {funct3}, "
                 f"funct7 {funct7:#04x}) not implemented in iss.py")
+
+        # 1. Upper immediates
+        if opcode == 0x37:          # LUI
+            rd_val = imm_u(insn)
+        elif opcode == 0x17:        # AUIPC
+            rd_val = pc + imm_u(insn)
+
+        # 2. Register-immediate
+        elif opcode == 0x13:
+            imm = imm_i(insn)
+            shamt = rs2             # shift amount is in the rs2 field
+            if funct3 == 0:         # ADDI
+                rd_val = a + imm
+            elif funct3 == 1:       # SLLI
+                rd_val = a << shamt
+            elif funct3 == 2:       # SLTI
+                rd_val = 1 if sign_extend(a, 32) < imm else 0
+            elif funct3 == 3:       # SLTIU
+                rd_val = 1 if a < (imm & MASK) else 0
+            elif funct3 == 4:       # XORI
+                rd_val = a ^ imm
+            elif funct3 == 5:
+                if funct7 == 0x20:  # SRAI
+                    rd_val = sign_extend(a, 32) >> shamt
+                else:               # SRLI
+                    rd_val = a >> shamt
+            elif funct3 == 6:       # ORI
+                rd_val = a | imm
+            elif funct3 == 7:       # ANDI
+                rd_val = a & imm
+
+        # 3. Register-register and 6. multiply/divide
+        elif opcode == 0x33 and funct7 == 0x01:
+            sa, sb = sign_extend(a, 32), sign_extend(b, 32)
+            if funct3 == 0:         # MUL
+                rd_val = a * b
+            elif funct3 == 1:       # MULH
+                rd_val = (sa * sb) >> 32
+            elif funct3 == 2:       # MULHSU
+                rd_val = (sa * b) >> 32
+            elif funct3 == 3:       # MULHU
+                rd_val = (a * b) >> 32
+            elif funct3 == 4:       # DIV
+                rd_val = div_signed(sa, sb)
+            elif funct3 == 5:       # DIVU
+                rd_val = MASK if b == 0 else a // b
+            elif funct3 == 6:       # REM
+                rd_val = rem_signed(sa, sb)
+            elif funct3 == 7:       # REMU
+                rd_val = a if b == 0 else a % b
+        elif opcode == 0x33:
+            shamt = b & 31          # register shifts use the low 5 bits of rs2's value
+            if funct3 == 0:
+                if funct7 == 0x20:  # SUB
+                    rd_val = a - b
+                else:               # ADD
+                    rd_val = a + b
+            elif funct3 == 1:       # SLL
+                rd_val = a << shamt
+            elif funct3 == 2:       # SLT
+                rd_val = 1 if sign_extend(a, 32) < sign_extend(b, 32) else 0
+            elif funct3 == 3:       # SLTU
+                rd_val = 1 if a < b else 0
+            elif funct3 == 4:       # XOR
+                rd_val = a ^ b
+            elif funct3 == 5:
+                if funct7 == 0x20:  # SRA
+                    rd_val = sign_extend(a, 32) >> shamt
+                else:               # SRL
+                    rd_val = a >> shamt
+            elif funct3 == 6:       # OR
+                rd_val = a | b
+            elif funct3 == 7:       # AND
+                rd_val = a & b
+
+        # 4. Jumps and branches
+        elif opcode == 0x6F:        # JAL
+            rd_val = pc + 4
+            next_pc = (pc + imm_j(insn)) & MASK
+        elif opcode == 0x67 and funct3 == 0:   # JALR
+            target = (a + imm_i(insn)) & MASK & ~1   # before writing rd: rd may be rs1
+            rd_val = pc + 4
+            next_pc = target
+        elif opcode == 0x63:
+            sa, sb = sign_extend(a, 32), sign_extend(b, 32)
+            if funct3 == 0:         # BEQ
+                taken = a == b
+            elif funct3 == 1:       # BNE
+                taken = a != b
+            elif funct3 == 4:       # BLT
+                taken = sa < sb
+            elif funct3 == 5:       # BGE
+                taken = sa >= sb
+            elif funct3 == 6:       # BLTU
+                taken = a < b
+            elif funct3 == 7:       # BGEU
+                taken = a >= b
+            else:
+                raise unknown()
+            if taken:
+                next_pc = (pc + imm_b(insn)) & MASK
+
+        # 5. Loads and stores
+        elif opcode == 0x03:
+            addr = (a + imm_i(insn)) & MASK
+            if funct3 == 0:         # LB
+                rd_val = sign_extend(self.load(addr, 1), 8)
+            elif funct3 == 1:       # LH
+                rd_val = sign_extend(self.load(addr, 2), 16)
+            elif funct3 == 2:       # LW
+                rd_val = self.load(addr, 4)
+            elif funct3 == 4:       # LBU
+                rd_val = self.load(addr, 1)
+            elif funct3 == 5:       # LHU
+                rd_val = self.load(addr, 2)
+            else:
+                raise unknown()
+        elif opcode == 0x23:
+            addr = (a + imm_s(insn)) & MASK
+            size = {0: 1, 1: 2, 2: 4}.get(funct3)   # SB, SH, SW
+            if size is None:
+                raise unknown()
+            value = b & ((1 << (8 * size)) - 1)
+            self.store(addr, size, value)
+            mem_write = (addr, value)
+
+        # 7. System
+        elif opcode == 0x73 and funct3 == 0:   # ECALL / EBREAK: stop, exit code in a0
+            raise Halt(self.x[10])
+
+        else:
+            raise unknown()
+
+        # Valid opcode, but a funct3/funct7 combination none of the branches handled
+        if rd_val is None and mem_write is None and opcode not in (0x63,):
+            raise unknown()
 
         line = f"{pc:08x} {insn:08x}"
         if rd_val is not None and rd != 0:
