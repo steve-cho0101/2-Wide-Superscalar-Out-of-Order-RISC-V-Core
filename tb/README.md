@@ -27,6 +27,7 @@ make check TEST=smoke     # a program on the core vs. the reference model
 | [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5252 |
 | [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (without checkpoints) | 5063 |
 | [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 25363 |
+| [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 101742 |
 | [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv) | |
 
 ### fetch_tb: the right instructions, in order (step 3)
@@ -167,6 +168,36 @@ sequence number travels in its `pc`, so the test knows exactly which uop issued.
 6. Full: 16 uops, then inserts are refused, then it drains.
 7. 5000 random cycles with a moving ROB head, busy units and random broadcasts.
 
+### lsq_tb: loads, stores, speculation and flushes
+
+The testbench plays dispatch (a program of loads and stores), issue (each op
+executes some cycles after dispatch, in any order, so loads often run ahead of
+older stores), the ROB (commits the oldest op once its CDB packet is seen; a
+violated load at the head is flushed and the program dispatched again from it)
+and memory (random latency, not always ready). It keeps a golden memory, bytes
+updated as stores commit, and checks:
+
+- every committed load has the golden value (a stale load that is not flushed fails)
+- a flushed load had an older store to its bytes that executed after it
+- memory writes arrive in commit order with the right word, byte enables and
+  bytes, and memory equals the golden memory at the end
+- CDB packets: from a live op, once, after it executed, with its `prd`;
+  stores send `writes_rd = 0`
+- `commit_store_addr` / `data`, `lq_tail` / `sq_tail`, at most one read in flight
+- a dispatch or execute in a flush cycle is ignored (driven on purpose)
+- no deadlock: something commits at least every 300 cycles
+
+1. Forwarding from a store still in the store queue: no memory read.
+2. A load under a byte store waits until the store is in memory.
+3. A load that ran ahead of a store to its address: flushed, replayed, right
+   value. A flush while a younger load's read is in flight, with its slot
+   reused before the answer comes back: the answer is dropped.
+4. Running ahead of stores to another word, and to other bytes: no flush.
+5. An unknown older store hidden by a younger store that covers the load: no flush.
+6. `lb` / `lbu` / `lh` / `lhu` / `lw` at every offset, with the sign bits set.
+7. A full store queue refuses stores and still takes loads.
+8. Two random programs of 3000 ops (about 30 flushes each), with a reset between.
+
 ### mem_model_tb: memory model
 
 At latency 1 and 5: read data arrives exactly `LATENCY` cycles after the
@@ -190,6 +221,11 @@ fails. For example:
   waking a register (9, all caught)
 - Fetch: requesting past a branch, `jalr` not treated as a jump, wrong-path
   answer not dropped, room check forgetting the request in flight (12, all caught)
+- LSQ: no forwarding, skipped stores not recorded, a violation without an
+  overlap, completed stores not searched, a flushed read not dropped, a load
+  leaving at its CDB packet instead of at commit (15, 14 caught; the one left,
+  "no drain when the store queue is full", cannot matter with one read in
+  flight)
 - Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not
   measured from the ROB head, a uop dropped while its unit is busy (9, all caught)
 

@@ -1,0 +1,616 @@
+// lsq_tb.sv
+// Unit test for the LSQ (speculative load bypassing, completed store buffer).
+// Run with: make unit UNIT=lsq
+//
+// The testbench plays everything around the LSQ:
+//   - dispatch: a program of loads and stores, in order, when alloc_ready
+//   - issue: each op executes some cycles after dispatch (its delay), in any
+//     order, so loads often go before older stores know their address
+//   - the ROB: commits the oldest op once its CDB packet has been seen; when
+//     the oldest is a load and load_violation is set, it raises flush instead,
+//     and the program is dispatched again from that load
+//   - memory: random latency, not always ready, answers reads in order
+//
+// Checked against a golden memory (bytes, updated as stores commit, in order):
+//   - every committed load has the value the golden memory gives at that point
+//     (so a stale load that is not flushed is caught)
+//   - a flushed load had an older store to the same bytes that executed no
+//     earlier than it (no flush without a reason)
+//   - memory writes come in commit order, with the right word, byte enables
+//     and bytes; memory equals the golden memory once they have drained
+//   - each CDB packet belongs to a live op, comes once, after it executed, with
+//     its prd / writes_rd; stores send writes_rd = 0
+//   - commit_store_addr / data, lq_tail / sq_tail, one read in flight at most
+//   - a flush ignores a dispatch or execute in the same cycle (driven on purpose)
+//   - nothing commits for 300 cycles while ops are waiting: deadlock
+//
+//   1. Forwarding: a load after a known store to its word reads no memory
+//   2. Partial match: a load under a byte store waits until it is in memory
+//   3. Bypass with a violation: flush, replay, right value; and a flush while a
+//      younger load's read is in flight, whose slot is reused before the answer
+//   4. Bypass of a store to another word, and to other bytes: no flush
+//   5. An unknown older store hidden by a younger store that covers the load
+//   6. lb / lbu / lh / lhu / lw at every offset, with sign bits set
+//   7. Full store queue: stores stall, loads still go in
+//   8. Random programs, 6000 ops, with a reset in the middle
+//
+// Inputs change on the falling edge; outputs are checked just after.
+
+module lsq_tb;
+  import core_pkg::*;
+
+  logic clk, rst;
+  initial begin
+    clk = 1'b0;
+    forever #5 clk = ~clk;
+  end
+
+  logic            alloc_valid, alloc_ready, in_valid, in_ready, out_valid, out_ready;
+  logic            commit_store, commit_load, store_commit_ready, commit_store_valid;
+  logic            load_violation, flush, dmem_req_ready;
+  uop_t            alloc_uop, uop;
+  word_t           rs1_val, rs2_val, commit_store_addr, commit_store_data;
+  cdb_t            out;
+  logic [LQ_W-1:0] lq_tail;
+  logic [SQ_W-1:0] sq_tail;
+  mem_req_t        dmem_req;
+  mem_resp_t       dmem_resp;
+
+  lsq dut (
+    .clk                (clk),
+    .rst                (rst),
+    .alloc_valid        (alloc_valid),
+    .alloc_ready        (alloc_ready),
+    .alloc_uop          (alloc_uop),
+    .lq_tail            (lq_tail),
+    .sq_tail            (sq_tail),
+    .in_valid           (in_valid),
+    .in_ready           (in_ready),
+    .uop                (uop),
+    .rs1_val            (rs1_val),
+    .rs2_val            (rs2_val),
+    .out_valid          (out_valid),
+    .out_ready          (out_ready),
+    .out                (out),
+    .commit_store       (commit_store),
+    .commit_load        (commit_load),
+    .store_commit_ready (store_commit_ready),
+    .commit_store_valid (commit_store_valid),
+    .commit_store_addr  (commit_store_addr),
+    .commit_store_data  (commit_store_data),
+    .load_violation     (load_violation),
+    .flush              (flush),
+    .br                 ('0),
+    .dmem_req           (dmem_req),
+    .dmem_req_ready     (dmem_req_ready),
+    .dmem_resp          (dmem_resp)
+  );
+
+  int errors = 0;
+  int checks = 0;
+
+  task automatic fail(string msg);
+    $display("FAIL [cycle %0d] %s", cyc, msg);
+    errors++;
+  endtask
+
+  task automatic check(bit ok, string msg);
+    checks++;
+    if (!ok) fail(msg);
+  endtask
+
+  // ---- Memory: 8 words at BASE -------------------------------------------------------
+  localparam word_t BASE  = 32'h100;
+  localparam int    WORDS = 8;
+
+  logic [7:0] mem  [WORDS*4];     // what the LSQ wrote (through dmem_req)
+  logic [7:0] gold [WORDS*4];     // what it should hold: stores applied at commit
+
+  function automatic int size_of(logic [2:0] f3);
+    return 1 << f3[1:0];
+  endfunction
+
+  // Golden load: assemble bytes, then sign-extend unless lbu / lhu
+  function automatic word_t gold_load(word_t a, logic [2:0] f3);
+    word_t v;
+    int    n, i;
+    n = size_of(f3);
+    v = '0;
+    for (i = 0; i < n; i++) v[8*i +: 8] = gold[a - BASE + i];
+    if (!f3[2] && n == 1) v = {{24{v[7]}}, v[7:0]};
+    if (!f3[2] && n == 2) v = {{16{v[15]}}, v[15:0]};
+    return v;
+  endfunction
+
+  function automatic void gold_store(word_t a, logic [2:0] f3, word_t d);
+    for (int i = 0; i < size_of(f3); i++) gold[a - BASE + i] = d[8*i +: 8];
+  endfunction
+
+  function automatic bit overlaps(word_t a1, logic [2:0] f1, word_t a2, logic [2:0] f2);
+    return (a1 < a2 + size_of(f2)) && (a2 < a1 + size_of(f1));
+  endfunction
+
+  // ---- Program --------------------------------------------------------------------------
+  typedef struct {
+    bit         ld;
+    logic [2:0] f3;
+    word_t      addr;
+    word_t      data;       // stores
+    int         delay;      // cycles from dispatch until it may execute
+  } op_t;
+
+  op_t prog [$];
+
+  function automatic op_t mk(bit ld, logic [2:0] f3, word_t addr, int delay, word_t data = 0);
+    op_t o;
+    o.ld = ld;  o.f3 = f3;  o.addr = addr;  o.delay = delay;  o.data = data;
+    return o;
+  endfunction
+
+  function automatic op_t rand_op();
+    op_t o;
+    int  n;
+    o.ld = ($urandom_range(0, 1) == 1);
+    case ($urandom_range(0, 4))
+      0:       o.f3 = o.ld ? 3'b000 : 3'b000;     // lb / sb
+      1:       o.f3 = o.ld ? 3'b100 : 3'b001;     // lbu / sh
+      2:       o.f3 = o.ld ? 3'b001 : 3'b010;     // lh / sw
+      3:       o.f3 = o.ld ? 3'b101 : 3'b010;     // lhu / sw
+      default: o.f3 = 3'b010;                     // lw / sw
+    endcase
+    n      = size_of(o.f3);
+    o.addr = BASE + 4 * $urandom_range(0, WORDS - 1) + n * $urandom_range(0, 4 / n - 1);
+    o.data = $urandom;
+    // Stores sometimes take long to get their address; loads are quick
+    o.delay = o.ld ? $urandom_range(0, 3)
+                   : (($urandom_range(0, 3) == 0) ? $urandom_range(6, 20) : $urandom_range(0, 3));
+    return o;
+  endfunction
+
+  // ---- Ops in flight, in program order ----------------------------------------------------
+  typedef struct {
+    int              pi;          // index into prog
+    int              seq;         // unique per dispatch (a replay gets a new one)
+    op_t             o;
+    uop_t            u;
+    int              ready_at;
+    bit              executed;
+    int              exec_cyc;
+    bit              got;         // its CDB packet has been seen
+    int              got_cyc;
+    word_t           val;
+  } fl_t;
+
+  typedef struct {
+    int         seq;
+    word_t      addr;
+    logic [2:0] f3;
+    word_t      data;
+    int         exec_cyc;
+  } st_t;
+
+  fl_t   fl   [$];                // in flight
+  st_t   wq   [$];                // committed stores, not yet written to memory
+  st_t   hist [$];                // committed stores, for the flush check
+  int    write_cyc [int];         // seq -> cycle its write reached memory
+
+  word_t mq_addr [$];             // memory reads waiting for their answer
+  int    mq_due  [$];
+
+  int    cyc, seq_next, pi_next, lq_t, sq_t, idle;
+  int    n_ld, n_st, n_flush, n_flush_busy, n_reads;
+
+  // ---- Knobs -------------------------------------------------------------------------------
+  int p_disp, p_commit, p_out, p_dready, lat_min, lat_max;
+
+  task automatic defaults();
+    p_disp   = 100;
+    p_commit = 100;
+    p_out    = 100;
+    p_dready = 100;
+    lat_min  = 2;
+    lat_max  = 2;
+  endtask
+
+  task automatic do_reset();
+    @(negedge clk);
+    rst            = 1'b1;
+    alloc_valid    = 1'b0;
+    in_valid       = 1'b0;
+    commit_store   = 1'b0;
+    commit_load    = 1'b0;
+    flush          = 1'b0;
+    out_ready      = 1'b0;
+    dmem_req_ready = 1'b0;
+    dmem_resp      = '0;
+    fl.delete();  wq.delete();  hist.delete();  write_cyc.delete();
+    mq_addr.delete();  mq_due.delete();
+    pi_next = 0;  lq_t = 0;  sq_t = 0;  idle = 0;
+    n_ld = 0;  n_st = 0;  n_flush = 0;  n_flush_busy = 0;  n_reads = 0;
+    foreach (gold[i]) gold[i] = mem[i];   // stores not yet in memory are lost on reset
+    @(negedge clk);
+    @(negedge clk);
+    rst = 1'b0;
+  endtask
+
+  function automatic uop_t mk_uop(op_t o, int seq);
+    uop_t u;
+    u             = '0;
+    u.d.is_load   = o.ld;
+    u.d.is_store  = !o.ld;
+    u.d.funct3    = o.f3;
+    u.d.imm       = word_t'(int'($urandom_range(0, 63)) - 32);
+    u.d.writes_rd = o.ld && ($urandom_range(0, 7) != 0);   // some loads target x0
+    u.prd         = u.d.writes_rd ? preg_t'(seq) : '0;
+    u.rob_idx     = rob_idx_t'(seq);
+    return u;
+  endfunction
+
+  function automatic int find_rob(rob_idx_t r);
+    foreach (fl[i]) if (fl[i].u.rob_idx == r) return i;
+    return -1;
+  endfunction
+
+  // ---- One cycle -----------------------------------------------------------------------------
+  task automatic cycle();
+    bit    do_flush, do_commit, disp, exec_now;
+    int    e, k, exec_seq, cand [$];
+    op_t   o;
+    fl_t   f, h;
+    st_t   s;
+    word_t a;
+    bit    reason;
+    int    off;
+
+    @(negedge clk);
+    cyc++;
+
+    // Memory: answer the oldest read when its time comes (garbage otherwise)
+    dmem_resp.valid = 1'b0;
+    dmem_resp.rdata = $urandom;
+    if (mq_addr.size() > 0 && mq_due[0] <= cyc) begin
+      a = mq_addr.pop_front();
+      void'(mq_due.pop_front());
+      dmem_resp.valid = 1'b1;
+      for (int i = 0; i < 4; i++) dmem_resp.rdata[8*i +: 8] = mem[{a[31:2], 2'b00} - BASE + i];
+    end
+
+    // ROB: flush on a violated load at the head, else commit the head if done
+    do_flush  = (fl.size() > 0) && fl[0].o.ld && fl[0].got && load_violation;
+    do_commit = !do_flush && (fl.size() > 0) && fl[0].got && ($urandom_range(0, 99) < p_commit);
+    flush        = do_flush;
+    commit_store = do_commit && !fl[0].o.ld;
+    commit_load  = do_commit && fl[0].o.ld;
+
+    // Dispatch the next op (in a flush cycle: a junk one, which must be ignored)
+    disp        = (pi_next < prog.size()) && ($urandom_range(0, 99) < p_disp);
+    alloc_valid = disp || (do_flush && $urandom_range(0, 1) == 1);
+    o           = (pi_next < prog.size()) ? prog[pi_next] : rand_op();
+    alloc_uop   = mk_uop(o, seq_next);
+    alloc_uop.lq_idx = lq_tail;
+    alloc_uop.sq_idx = sq_tail;
+
+    // Execute one op whose delay has passed, any of them (in a flush cycle: still
+    // driven, and must be ignored)
+    cand.delete();
+    foreach (fl[i]) if (!fl[i].executed && cyc >= fl[i].ready_at) cand.push_back(i);
+    exec_now = (cand.size() > 0);
+    in_valid = exec_now;
+    if (exec_now) begin
+      e        = cand[$urandom_range(0, cand.size() - 1)];
+      exec_seq = fl[e].seq;                       // fl may shift (commit) before it is marked
+      uop      = fl[e].u;
+      rs1_val  = fl[e].o.addr - fl[e].u.d.imm;
+      rs2_val  = fl[e].o.data;
+    end
+
+    out_ready      = ($urandom_range(0, 99) < p_out);
+    dmem_req_ready = ($urandom_range(0, 99) < p_dready);
+    #1;
+
+    // ---- Checks: always-true outputs
+    check(in_ready && store_commit_ready, "in_ready and store_commit_ready are always 1");
+
+    // ---- Memory port
+    if (dmem_req.valid && dmem_req_ready) begin
+      a = dmem_req.addr;
+      if (dmem_req.we) begin
+        if (wq.size() == 0) fail($sformatf("memory write to %08x with no committed store waiting", a));
+        else begin
+          s   = wq.pop_front();
+          off = int'(s.addr[1:0]);
+          check(a[31:2] == s.addr[31:2], $sformatf("write to %08x, expected the store to %08x", a, s.addr));
+          for (int i = 0; i < 4; i++) begin
+            check(dmem_req.be[i] == (i >= off && i < off + size_of(s.f3)),
+                  $sformatf("store to %08x (size %0d): be = %04b", s.addr, size_of(s.f3), dmem_req.be));
+            if (dmem_req.be[i]) begin
+              check(dmem_req.wdata[8*i +: 8] == s.data[8*(i - off) +: 8],
+                    $sformatf("store to %08x: byte %0d is %02x", s.addr, i, dmem_req.wdata[8*i +: 8]));
+              mem[{a[31:2], 2'b00} - BASE + i] = dmem_req.wdata[8*i +: 8];
+            end
+          end
+          write_cyc[s.seq] = cyc;
+        end
+      end else begin
+        check(mq_addr.size() == 0, "a second load read while one is in flight");
+        mq_addr.push_back(a);
+        mq_due.push_back(cyc + $urandom_range(lat_min, lat_max));
+        n_reads++;
+      end
+    end
+
+    // ---- CDB packet
+    if (out_valid && out_ready && !do_flush) begin
+      k = find_rob(out.rob_idx);
+      if (k < 0) fail($sformatf("CDB packet for rob %0d, which is not in flight", out.rob_idx));
+      else begin
+        f = fl[k];
+        check(!f.got, $sformatf("rob %0d sent twice", out.rob_idx));
+        check(f.executed && cyc > f.exec_cyc, $sformatf("rob %0d sent before it executed", out.rob_idx));
+        if (f.o.ld) begin
+          check(out.writes_rd == f.u.d.writes_rd && (!f.u.d.writes_rd || out.prd == f.u.prd),
+                $sformatf("load rob %0d: writes_rd %0d prd %0d", out.rob_idx, out.writes_rd, out.prd));
+        end else begin
+          check(!out.writes_rd, $sformatf("store rob %0d sent writes_rd = 1", out.rob_idx));
+        end
+        fl[k].got     = 1'b1;
+        fl[k].got_cyc = cyc;
+        fl[k].val     = out.value;
+      end
+    end
+
+    // ---- Commit
+    if (do_commit) begin
+      h = fl.pop_front();
+      if (h.o.ld) begin
+        check(h.val == gold_load(h.o.addr, h.o.f3),
+              $sformatf("load (f3 %0d) from %08x committed %08x, expected %08x",
+                        h.o.f3, h.o.addr, h.val, gold_load(h.o.addr, h.o.f3)));
+        n_ld++;
+      end else begin
+        check(commit_store_valid && commit_store_addr == h.o.addr && commit_store_data == h.o.data,
+              $sformatf("commit_store: %0d %08x %08x, expected %08x %08x", commit_store_valid,
+                        commit_store_addr, commit_store_data, h.o.addr, h.o.data));
+        gold_store(h.o.addr, h.o.f3, h.o.data);
+        s = '{seq: h.seq, addr: h.o.addr, f3: h.o.f3, data: h.o.data, exec_cyc: h.exec_cyc};
+        wq.push_back(s);
+        hist.push_back(s);
+        if (hist.size() > 64) void'(hist.pop_front());
+        n_st++;
+      end
+      idle = 0;
+    end else begin
+      check(!commit_store_valid, "commit_store_valid without a commit");
+    end
+
+    // ---- Flush: there must be a reason, then replay from the load
+    if (do_flush) begin
+      h      = fl[0];
+      reason = 1'b0;
+      foreach (hist[i])
+        if (hist[i].seq < h.seq && overlaps(hist[i].addr, hist[i].f3, h.o.addr, h.o.f3) &&
+            hist[i].exec_cyc >= h.exec_cyc)
+          reason = 1'b1;
+      check(reason, $sformatf("load from %08x flushed, but no older store to its bytes executed after it",
+                              h.o.addr));
+      n_flush++;
+      if (dut.ld_busy) n_flush_busy++;
+      lq_t = int'(h.u.lq_idx);
+      foreach (fl[i]) if (!fl[i].o.ld) begin
+        sq_t = int'(fl[i].u.sq_idx);              // the oldest flushed store's slot
+        break;
+      end
+      pi_next = h.pi;
+      fl.delete();
+      idle = 0;
+    end
+
+    // ---- Dispatch
+    if (disp && !do_flush && alloc_ready) begin
+      if (o.ld) check(int'(lq_tail) == lq_t, $sformatf("lq_tail %0d, expected %0d", lq_tail, lq_t));
+      else      check(int'(sq_tail) == sq_t, $sformatf("sq_tail %0d, expected %0d", sq_tail, sq_t));
+      if (o.ld) lq_t = (lq_t + 1) % LQ_DEPTH;
+      else      sq_t = (sq_t + 1) % SQ_DEPTH;
+      f.executed = 1'b0;
+      f.exec_cyc = 0;
+      f.got      = 1'b0;
+      f.got_cyc  = 0;
+      f.val      = '0;
+      f.pi       = pi_next;
+      f.seq      = seq_next;
+      f.o        = o;
+      f.u        = alloc_uop;
+      f.ready_at = cyc + 1 + o.delay;
+      fl.push_back(f);
+      pi_next++;
+      seq_next++;
+    end
+    if (disp && !do_flush && !alloc_ready) begin
+      // Only a full queue of its own kind may refuse it
+      k = 0;
+      foreach (fl[i]) if (fl[i].o.ld == o.ld) k++;
+      if (!o.ld) foreach (wq[i]) k++;             // completed stores still hold their slot
+      check(k >= (o.ld ? LQ_DEPTH : SQ_DEPTH) - 1,
+            $sformatf("alloc refused a %s with only %0d in its queue", o.ld ? "load" : "store", k));
+    end
+
+    // ---- Execute
+    if (exec_now && !do_flush) begin
+      foreach (fl[i]) if (fl[i].seq == exec_seq) begin
+        fl[i].executed = 1'b1;
+        fl[i].exec_cyc = cyc;
+      end
+    end
+
+    if (fl.size() > 0) idle++;
+    check(idle < 300, "nothing committed for 300 cycles");
+  endtask
+
+  // Run the program to the end: all of it committed, every store in memory
+  task automatic run_prog(int max_cycles = 20000);
+    int n;
+    n = 0;
+    while ((pi_next < prog.size() || fl.size() > 0 || wq.size() > 0) && n < max_cycles && errors < 10) begin
+      cycle();
+      n++;
+    end
+    check(n < max_cycles, "program did not finish");
+    foreach (mem[i]) check(mem[i] == gold[i], $sformatf("memory byte %08x = %02x, expected %02x",
+                                                        BASE + i, mem[i], gold[i]));
+  endtask
+
+  task automatic fresh_mem();
+    foreach (mem[i]) begin
+      mem[i]  = 8'($urandom);
+      gold[i] = mem[i];
+    end
+  endtask
+
+  // ---- Tests --------------------------------------------------------------------------------
+  int t_ld, t_st, flush0, reads0;
+
+  initial begin
+    rst = 1'b1;
+    cyc = 0;
+    seq_next = 0;
+    fresh_mem();
+
+    // 1. Forwarding: the store knows its address before the load goes
+    defaults();
+    do_reset();
+    prog = '{mk(0, 3'b010, BASE + 8, 0, 32'hdeadbeef), mk(1, 3'b010, BASE + 8, 3),
+             mk(0, 3'b001, BASE + 16, 0, 32'h1234), mk(1, 3'b101, BASE + 16, 3)};
+    p_commit = 0;                                 // keep the stores in the store queue
+    repeat (15) cycle();
+    p_commit = 100;
+    run_prog();
+    check(n_reads == 0, $sformatf("forwarding: %0d memory reads, expected 0", n_reads));
+    check(n_flush == 0, "forwarding: flushed");
+
+    // 2. Partial match: lw under an sb waits for the sb to reach memory
+    defaults();
+    do_reset();
+    prog = '{mk(0, 3'b000, BASE + 1, 0, 32'h5a), mk(1, 3'b010, BASE, 3)};
+    begin
+      int ld_got, st_seq;
+      ld_got = -1;
+      st_seq = seq_next;                          // the sb is dispatched first
+      while (pi_next < prog.size() || fl.size() > 0 || wq.size() > 0) begin
+        cycle();
+        if (fl.size() > 0 && fl[$].o.ld && fl[$].got && ld_got < 0) ld_got = fl[$].got_cyc;
+      end
+      check(write_cyc.exists(st_seq) && ld_got > write_cyc[st_seq],
+            "partial match: the load got its value before the sb was in memory");
+    end
+
+    // 3. Bypass with a violation: the store's address comes late
+    defaults();
+    do_reset();
+    prog = '{mk(0, 3'b010, BASE + 4, 15, 32'hcafef00d), mk(1, 3'b010, BASE + 4, 0),
+             mk(1, 3'b000, BASE + 5, 0)};
+    run_prog();
+    check(n_flush >= 1, $sformatf("violation: %0d flushes, expected at least 1", n_flush));
+
+    // 3b. A flush while a younger load's read is in flight, with slow memory:
+    //     the replay reuses that load's slot before the old answer arrives, so
+    //     the answer must be dropped. The young load's delay is swept to hit it.
+    t_ld = 0;
+    for (int d = 6; d <= 18; d++) begin
+      defaults();
+      lat_min = 7;
+      lat_max = 7;
+      do_reset();
+      prog = '{mk(0, 3'b010, BASE + 4, 12, 32'hcafef00d), mk(1, 3'b010, BASE + 4, 0),
+               mk(1, 3'b010, BASE + 24, d)};
+      run_prog();
+      t_ld += n_flush_busy;
+    end
+    check(t_ld > 0, "flush during a read: never had a read in flight at a flush");
+
+    // 4. Bypass a late store to another word, and to other bytes of the same word
+    defaults();
+    do_reset();
+    prog = '{mk(0, 3'b010, BASE + 12, 15, 32'h11111111), mk(1, 3'b010, BASE + 4, 0),
+             mk(0, 3'b000, BASE + 20, 15, 32'h22), mk(1, 3'b001, BASE + 22, 0)};
+    run_prog();
+    check(n_flush == 0, $sformatf("no overlap: %0d flushes, expected 0", n_flush));
+    check(n_reads == 2, $sformatf("no overlap: %0d reads, expected 2 (both loads went ahead)", n_reads));
+
+    // 5. An unknown older sw, hidden by a younger known sw: forward, no flush
+    defaults();
+    do_reset();
+    prog = '{mk(0, 3'b010, BASE + 8, 20, 32'haaaaaaaa), mk(0, 3'b010, BASE + 8, 0, 32'hbbbbbbbb),
+             mk(1, 3'b010, BASE + 8, 3)};
+    run_prog();
+    check(n_flush == 0, $sformatf("hidden store: %0d flushes, expected 0", n_flush));
+
+    // 6. Every load size at every offset, on bytes with the top bit set
+    defaults();
+    do_reset();
+    for (int i = 0; i < 4; i++) begin
+      mem[i]  = 8'h80 | 8'(i);
+      gold[i] = mem[i];
+    end
+    prog.delete();
+    for (int j = 0; j < 2; j++) for (int off = 0; off < 4; off++)
+      prog.push_back(mk(1, j == 0 ? 3'b000 : 3'b100, BASE + off, 0));
+    for (int off = 0; off < 4; off += 2) begin
+      prog.push_back(mk(1, 3'b001, BASE + off, 0));
+      prog.push_back(mk(1, 3'b101, BASE + off, 0));
+    end
+    prog.push_back(mk(1, 3'b010, BASE, 0));
+    run_prog();
+    check(n_ld == 13, $sformatf("load sizes: %0d loads committed", n_ld));
+
+    // 7. Full store queue: nine slow stores, then a load
+    defaults();
+    do_reset();
+    prog.delete();
+    for (int i = 0; i < 9; i++) prog.push_back(mk(0, 3'b010, BASE + 4 * (i % WORDS), 40, i));
+    prog.push_back(mk(1, 3'b010, BASE + 28, 0));
+    repeat (15) cycle();
+    t_st = 0;
+    foreach (fl[i]) if (!fl[i].o.ld) t_st++;
+    check(t_st == SQ_DEPTH && !alloc_ready, $sformatf("full: %0d stores in, alloc_ready %0d", t_st, alloc_ready));
+    // Probe for one cycle with everything else held off
+    @(negedge clk);
+    alloc_valid    = 1'b0;
+    in_valid       = 1'b0;
+    commit_store   = 1'b0;
+    commit_load    = 1'b0;
+    out_ready      = 1'b0;
+    dmem_req_ready = 1'b0;
+    dmem_resp      = '0;
+    alloc_uop      = mk_uop(mk(0, 3'b010, BASE, 0), 0);
+    #1 check(!alloc_ready, "full store queue: a store must be refused");
+    alloc_uop      = mk_uop(mk(1, 3'b010, BASE, 0), 0);
+    #1 check(alloc_ready, "full store queue: a load must still be accepted");
+    run_prog();
+
+    // 8. Random programs: all the checks above, every cycle
+    defaults();
+    p_disp   = 70;
+    p_commit = 70;
+    p_out    = 70;
+    p_dready = 70;
+    lat_min  = 1;
+    lat_max  = 5;
+    for (int r = 0; r < 2; r++) begin
+      do_reset();
+      prog.delete();
+      for (int i = 0; i < 3000; i++) prog.push_back(rand_op());
+      run_prog(200000);
+      $display("random %0d: %0d loads, %0d stores committed, %0d memory reads, %0d flushes (%0d with a read in flight)",
+               r, n_ld, n_st, n_reads, n_flush, n_flush_busy);
+      check(n_flush > 20 && n_flush_busy > 0, "random: too few flushes to mean anything");
+    end
+
+    if (errors == 0) begin
+      $display("PASS (%0d checks)", checks);
+      $finish;
+    end else begin
+      $fatal(1, "%0d failure(s) in %0d checks", errors, checks);
+    end
+  end
+
+endmodule
