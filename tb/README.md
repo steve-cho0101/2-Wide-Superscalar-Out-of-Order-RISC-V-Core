@@ -24,6 +24,7 @@ make check TEST=smoke     # a program on the core vs. the reference model
 | [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 5155 |
 | [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 5038 |
 | [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5252 |
+| [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (without checkpoints) | 5063 |
 | [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv) | |
 
 ### decode_tb: is every instruction understood correctly?
@@ -111,6 +112,22 @@ its tag (carried in `pc`), slot, store flag and done bit.
    head's.
 6. 5000 random cycles of allocates, completions, stores and branches.
 
+### rename_tb: register renaming (step-3 half, no checkpoints)
+
+Every cycle is checked against a model: a RAT, busy bits, a queue for the free
+list, and the in-flight instructions in order, whose `prd_old` is freed at commit.
+It also fails if a register is handed out while still in use.
+
+1. A dependency chain: the consumer reads the producer's new register, not ready yet.
+2. `add x3, x3, x3`: the sources read x3's old register.
+3. Busy bypass: a source on the CDB in the same cycle comes out ready; a CDB
+   packet with `writes_rd = 0` (a branch or store) wakes nothing.
+4. x0 always maps to p0, is always ready, and takes no register.
+5. Dispatch stalled: nothing changes, and the same register is offered again.
+6. Free list empty: instructions that write a register stall, others pass, and
+   a register freed by a commit is usable the next cycle.
+7. 5000 random cycles with out-of-order completion and in-order commit.
+
 ### mem_model_tb: memory model
 
 At latency 1 and 5: read data arrives exactly `LATENCY` cycles after the
@@ -130,6 +147,8 @@ fails. For example:
   ignored (6, all caught)
 - ROB: no lap-bit fix for a wrapped branch, a store committing early, `done`
   not cleared on reuse (8, all caught)
+- Rename: no busy bypass, state changing while stalled, a branch's CDB packet
+  waking a register (9, all caught)
 
 When a bug slipped through, the testbench was fixed before the block was trusted.
 
