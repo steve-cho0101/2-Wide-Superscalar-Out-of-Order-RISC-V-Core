@@ -16,6 +16,31 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-18: Free list recovers from a misprediction by restoring only its head
+
+Context: On a misprediction, every physical register handed out after the
+branch must go back to the free list, in one cycle.
+Options: (a) save the head pointer at each branch and restore it; (b) save a
+copy of the whole free list (32 x 6 bits) per checkpoint; (c) walk the ROB
+and free the wrong-path registers one per cycle.
+Decision: (a): 6 bits per checkpoint. The free list is a FIFO: rename takes
+from the head, commit adds at the tail, and taking a register does not erase
+its slot. Restoring the head therefore puts every register taken since the
+branch back, in the same order. This is safe because:
+1. The tail is never restored, and does not need to be. Only instructions older
+   than every unresolved branch commit, so every register freed since the
+   checkpoint was freed correctly. Wrong-path instructions never commit, so
+   they never free anything.
+2. The tail cannot overwrite the slots being restored. Those slots, together
+   with the free ones, hold at most NUM_PREGS - NUM_AREGS = 32 different
+   registers (the other 32 always hold the committed state), which is exactly
+   the depth of the FIFO, so the tail never wraps onto them.
+The checkpoint saves the head as it is *after* the branch's own allocation:
+a jalr writes rd and takes a checkpoint in the same cycle, and its register
+must stay allocated when its own misprediction is undone.
+Result: free_list_tb checks restores against a queue model, including nested
+checkpoints, a jalr, and a restore in the same cycle as a free (5155 checks).
+
 ## 2026-12-18: Register file bypasses the CDB value to its read ports
 
 Context: The PRF is written at the clock edge, but read combinationally during

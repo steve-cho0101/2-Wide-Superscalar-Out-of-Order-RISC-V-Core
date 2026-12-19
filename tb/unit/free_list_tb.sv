@@ -1,0 +1,290 @@
+// free_list_tb.sv
+// Unit test for the free list. Run with: make unit UNIT=free_list
+//
+// Every cycle goes through step(), which drives the inputs, updates a model of
+// the free list, and checks can_alloc / alloc_preg against it. The model is a
+// plain queue plus a log of allocations, not a circular buffer, so it does not
+// share the DUT's pointer arithmetic. It also flags any register handed out
+// while still in use.
+//
+//   1. After reset: p32..p63 in order, then empty
+//   2. Freed registers come back in the order they were freed
+//   3. Allocate and free in the same cycle (with entries, and when empty)
+//   4. Checkpoint restore returns the wrong-path registers, in order
+//   5. A jalr that saves and allocates in one cycle keeps its own register
+//   6. Nested checkpoints; restore wins over an allocate; restore with a free
+//   7. 5000 random cycles of allocates, frees, saves, releases and restores
+//
+// Frees follow the rule the real core obeys: only instructions older than
+// every unresolved branch commit, so only registers allocated before the
+// oldest live checkpoint (or at reset) are freed, and never more of them than
+// were allocated before that checkpoint.
+
+module free_list_tb;
+  import core_pkg::*;
+
+  logic clk, rst;
+  initial begin
+    clk = 1'b0;
+    forever #5 clk = ~clk;
+  end
+
+  logic     alloc, can_alloc, free_valid, ckpt_save, ckpt_restore;
+  preg_t    alloc_preg, free_preg;
+  ckpt_id_t ckpt_save_id, ckpt_restore_id;
+
+  free_list dut (
+    .clk             (clk),
+    .rst             (rst),
+    .alloc           (alloc),
+    .alloc_preg      (alloc_preg),
+    .can_alloc       (can_alloc),
+    .free_valid      (free_valid),
+    .free_preg       (free_preg),
+    .ckpt_save       (ckpt_save),
+    .ckpt_save_id    (ckpt_save_id),
+    .ckpt_restore    (ckpt_restore),
+    .ckpt_restore_id (ckpt_restore_id)
+  );
+
+  int errors = 0;
+  int checks = 0;
+
+  task automatic fail(string msg);
+    $display("FAIL %s", msg);
+    errors++;
+  endtask
+
+  // ---- Model ----------------------------------------------------------------
+  int q [$];                      // free registers, next to hand out first
+  int alloc_log [$];              // allocations still standing, oldest first
+  int frees;                      // registers freed since reset
+  bit in_use [NUM_PREGS];
+  int reg_seq [NUM_PREGS];        // position in alloc_log when allocated (-1: at reset)
+  bit live [NUM_CKPTS];           // checkpoint slot holds an unresolved branch
+  int ck_seq [NUM_CKPTS];         // alloc_log size when it was saved
+  int ck_order [NUM_CKPTS];       // save order, to find younger checkpoints
+  int save_count;
+
+  function automatic void model_reset();
+    q.delete();
+    alloc_log.delete();
+    frees      = 0;
+    save_count = 0;
+    for (int p = 0; p < NUM_PREGS; p++) begin
+      in_use[p]  = (p < NUM_AREGS);
+      reg_seq[p] = -1;
+      if (p >= NUM_AREGS) q.push_back(p);
+    end
+    for (int k = 0; k < NUM_CKPTS; k++) live[k] = 1'b0;
+  endfunction
+
+  // Allocations older than the oldest unresolved branch
+  function automatic int oldest_live_seq();
+    int s = alloc_log.size();
+    for (int k = 0; k < NUM_CKPTS; k++)
+      if (live[k] && ck_seq[k] < s) s = ck_seq[k];
+    return s;
+  endfunction
+
+  // A register a committing instruction could free right now
+  function automatic bit can_free(int p);
+    return p != 0 && in_use[p] && reg_seq[p] < oldest_live_seq()
+           && frees < oldest_live_seq();
+  endfunction
+
+  // ---- One cycle --------------------------------------------------------------
+  int got_preg;                   // alloc_preg seen in the last step()
+  bit had_free;
+  bit got_valid;                  // the last step() actually allocated
+
+  task automatic step(bit a, bit f = 0, int fr = 0,
+                      bit s = 0, int sid = 0, bit r = 0, int rid = 0);
+    @(negedge clk);
+
+    // Outputs show the state before this cycle's edge
+    checks++;
+    if (can_alloc !== (q.size() > 0))
+      fail($sformatf("can_alloc=%0d, model has %0d free", can_alloc, q.size()));
+    else if (q.size() > 0 && alloc_preg !== preg_t'(q[0]))
+      fail($sformatf("alloc_preg=p%0d, expected p%0d", alloc_preg, q[0]));
+    got_preg = int'(alloc_preg);
+
+    alloc           = a;
+    free_valid      = f;
+    free_preg       = preg_t'(fr);
+    ckpt_save       = s;
+    ckpt_save_id    = ckpt_id_t'(sid);
+    ckpt_restore    = r;
+    ckpt_restore_id = ckpt_id_t'(rid);
+
+    // What the next rising edge does. An allocate sees the list as it was
+    // before this edge: a register freed in the same cycle is not yet available.
+    had_free = (q.size() > 0);
+    if (f) begin
+      if (!can_free(fr)) fail($sformatf("testbench bug: p%0d cannot be freed now", fr));
+      in_use[fr] = 1'b0;
+      frees++;
+      q.push_back(fr);
+    end
+    got_valid = a && had_free && !r;
+    if (r) begin                                    // restore wins over an allocate
+      for (int i = alloc_log.size() - 1; i >= ck_seq[rid]; i--) begin
+        in_use[alloc_log[i]] = 1'b0;
+        q.push_front(alloc_log[i]);
+      end
+      while (alloc_log.size() > ck_seq[rid]) void'(alloc_log.pop_back());
+      for (int k = 0; k < NUM_CKPTS; k++)            // it and every younger one are gone
+        if (k != rid && live[k] && ck_order[k] > ck_order[rid]) live[k] = 1'b0;
+      live[rid] = 1'b0;
+    end else if (a && had_free) begin
+      int p = q.pop_front();
+      if (in_use[p]) fail($sformatf("p%0d handed out while still in use", p));
+      in_use[p]  = 1'b1;
+      reg_seq[p] = alloc_log.size();
+      alloc_log.push_back(p);
+    end
+    if (s) begin                                    // after this cycle's allocation
+      live[sid]     = 1'b1;
+      ck_seq[sid]   = alloc_log.size();
+      ck_order[sid] = save_count++;
+    end
+  endtask
+
+  task automatic expect_got(int expected, string what);
+    checks++;
+    if (!got_valid) fail($sformatf("%s: nothing was allocated (testbench ran the list empty)", what));
+    else if (got_preg != expected) fail($sformatf("%s: got p%0d, expected p%0d", what, got_preg, expected));
+  endtask
+
+  int n_alloc, n_free, n_save, n_restore, n_empty;   // random section: what it exercised
+  int jalr_reg;
+  int wrong [4];
+  int r_fr, r_k;
+  int cands [$];
+
+  initial begin
+    rst = 1'b1;
+    {alloc, free_valid, ckpt_save, ckpt_restore} = '0;
+    free_preg = '0;  ckpt_save_id = '0;  ckpt_restore_id = '0;
+    model_reset();
+    repeat (2) @(negedge clk);
+    rst = 1'b0;
+
+    // ---- 1. After reset ---------------------------------------------------------
+    for (int i = 0; i < NUM_PREGS - NUM_AREGS; i++) begin
+      step(1);
+      expect_got(NUM_AREGS + i, "after reset");
+    end
+    step(0);
+    checks++;
+    if (can_alloc) fail("should be empty after handing out 32");
+    step(1);                                        // allocate while empty: nothing happens
+
+    // ---- 2. Free order ----------------------------------------------------------
+    step(0, 1, 40);
+    step(0, 1, 33);
+    step(0, 1, 50);
+    step(1);  expect_got(40, "free order 1");
+    step(1);  expect_got(33, "free order 2");
+    step(1);  expect_got(50, "free order 3");
+
+    // ---- 3. Allocate and free in the same cycle -----------------------------------
+    step(1, 1, 45);                                 // empty: the free lands, no allocate
+    step(1);  expect_got(45, "free while empty");
+    step(0, 1, 46);
+    step(0, 1, 47);
+    step(1, 1, 48);  expect_got(46, "alloc+free 1");
+    step(1);         expect_got(47, "alloc+free 2");
+    step(1);         expect_got(48, "alloc+free 3");
+    for (int p = 1; p < 25; p++) step(0, 1, p);     // refill: enough for sections 4-6
+
+    // ---- 4. Checkpoint restore -----------------------------------------------------
+    step(0, 0, 0, 1, 0);                            // branch: save slot 0
+    for (int i = 0; i < 3; i++) begin step(1); wrong[i] = got_preg; end
+    step(0, 0, 0, 0, 0, 1, 0);                      // mispredict: restore slot 0
+    for (int i = 0; i < 3; i++) begin step(1); expect_got(wrong[i], "restore returns wrong-path regs"); end
+
+    // ---- 5. jalr: save and allocate together ------------------------------------------
+    step(1, 0, 0, 1, 1);  jalr_reg = got_preg;      // jalr takes a register and a checkpoint
+    step(1);              wrong[0] = got_preg;
+    step(1);              wrong[1] = got_preg;
+    step(0, 0, 0, 0, 0, 1, 1);
+    step(1);
+    checks++;
+    if (got_preg == jalr_reg) fail("jalr's own register was handed out again");
+    expect_got(wrong[0], "jalr restore");
+
+    // ---- 6. Nested, restore vs allocate, restore with a free -------------------------
+    step(0, 0, 0, 1, 2);                            // branch A
+    step(1);  wrong[0] = got_preg;
+    step(1);  wrong[1] = got_preg;
+    step(0, 0, 0, 1, 3);                            // branch B, younger
+    step(1);  wrong[2] = got_preg;
+    step(1);  wrong[3] = got_preg;
+    step(0, 0, 0, 0, 0, 1, 2);                      // A mispredicted: B goes too
+    for (int i = 0; i < 4; i++) begin step(1); expect_got(wrong[i], "nested restore"); end
+
+    step(0, 0, 0, 1, 0);
+    step(1);  wrong[0] = got_preg;
+    step(1, 0, 0, 0, 0, 1, 0);                      // allocate and restore together
+    step(1);  expect_got(wrong[0], "restore wins over allocate");
+
+    step(0, 0, 0, 1, 1);
+    step(1);  wrong[0] = got_preg;
+    cands.delete();
+    for (int p = 1; p < NUM_PREGS; p++) if (can_free(p)) cands.push_back(p);
+    r_fr = cands[0];
+    step(0, 1, r_fr, 0, 0, 1, 1);                   // restore and free together
+    step(1);  expect_got(wrong[0], "restore with free: restored reg first");
+
+    // ---- 7. Random --------------------------------------------------------------------
+    for (int cyc = 0; cyc < 5000 && errors < 10; cyc++) begin
+      bit a, f, s, r;
+      int sid, rid;
+      a = 1'($urandom_range(0, 1));
+      f = 0;  s = 0;  r = 0;  sid = 0;  rid = 0;  r_fr = 0;
+
+      // Resolve a branch: mispredict (restore) or correct (just release the slot)
+      r_k = $urandom_range(0, NUM_CKPTS - 1);
+      if (live[r_k] && $urandom_range(0, 5) == 0) begin
+        if ($urandom_range(0, 1) == 1) begin r = 1; rid = r_k; end
+        else live[r_k] = 1'b0;
+      end
+
+      // Save a new checkpoint into a free slot
+      if (!r && $urandom_range(0, 4) == 0) begin
+        r_k = $urandom_range(0, NUM_CKPTS - 1);
+        if (!live[r_k]) begin s = 1; sid = r_k; end
+      end
+
+      // Commit: free an old register
+      if ($urandom_range(0, 1) == 1) begin
+        cands.delete();
+        for (int p = 1; p < NUM_PREGS; p++) if (can_free(p)) cands.push_back(p);
+        if (cands.size() > 0) begin
+          f = 1;
+          r_fr = cands[$urandom_range(0, cands.size() - 1)];
+        end
+      end
+
+      step(a, f, r_fr, s, sid, r, rid);
+      n_alloc   += int'(got_valid);
+      n_free    += int'(f);
+      n_save    += int'(s);
+      n_restore += int'(r);
+      n_empty   += int'(!had_free);
+    end
+    step(0);
+
+    if (errors == 0) begin
+      $display("random: %0d allocates, %0d frees, %0d saves, %0d restores, %0d cycles empty",
+               n_alloc, n_free, n_save, n_restore, n_empty);
+      $display("PASS (%0d checks)", checks);
+      $finish;
+    end else begin
+      $fatal(1, "%0d failure(s) in %0d checks", errors, checks);
+    end
+  end
+
+endmodule

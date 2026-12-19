@@ -2,12 +2,6 @@
 // FIFO of free physical registers. Starts holding registers NUM_AREGS..NUM_PREGS-1
 // (registers 0..31 hold the initial architectural state).
 //
-// TODO
-//   [ ] circular buffer with head (allocate) and tail (free) pointers
-//   [ ] can_alloc = not empty
-//   [ ] checkpoints: save the head pointer; restore it on a misprediction.
-//       Restoring the head is enough because registers freed after the checkpoint
-//       were added at the tail. Write down why this is safe in docs/design-log.md.
 
 module free_list
   import core_pkg::*;
@@ -28,8 +22,46 @@ module free_list
   input  ckpt_id_t ckpt_restore_id
 );
 
-  // TODO: replace these placeholders.
-  assign alloc_preg = '0;
-  assign can_alloc  = 1'b0;
+  // At most NUM_PREGS - NUM_AREGS registers are ever free or in flight: the
+  // other NUM_AREGS always hold the committed state. So this never overflows.
+  localparam int DEPTH = NUM_PREGS - NUM_AREGS;   // 32
+  localparam int PTR_W = $clog2(DEPTH);           // 5
+
+  // Pointers carry one extra bit that counts laps, to tell full from empty:
+  //   same lap, same slot           -> empty
+  //   tail one lap ahead, same slot -> full
+  preg_t          slots [DEPTH];
+  logic [PTR_W:0] head;                         // next register to hand out
+  logic [PTR_W:0] tail;                         // where the next freed register goes
+  logic [PTR_W:0] saved_head [NUM_CKPTS];       // head at each unresolved branch
+  logic           do_alloc;
+
+  assign can_alloc  = (head != tail);
+  assign alloc_preg = slots[head[PTR_W-1:0]];   // visible before rename commits to taking it
+  assign do_alloc   = alloc && can_alloc;
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      for (int i = 0; i < DEPTH; i++)
+        slots[i] <= preg_t'(NUM_AREGS + i);       // p32..p63 start free
+      head <= '0;
+      tail <= {1'b1, PTR_W'(0)};                  // one lap ahead: full
+    end else begin
+      // Free (commit): append at the tail
+      if (free_valid) begin
+        slots[tail[PTR_W-1:0]] <= free_preg;
+        tail <= tail + 1'b1;
+      end
+
+      // Allocate (rename) or restore (misprediction). A restore wins: whatever
+      // is being renamed in that cycle is on the wrong path.
+      if (ckpt_restore) head <= saved_head[ckpt_restore_id];
+      else if (do_alloc) head <= head + 1'b1;
+
+      // Checkpoint: the head after this cycle's allocation, because a jalr
+      // that takes a checkpoint also allocates its own prd, and that one is kept.
+      if (ckpt_save) saved_head[ckpt_save_id] <= do_alloc ? head + 1'b1 : head;
+    end
+  end
 
 endmodule
