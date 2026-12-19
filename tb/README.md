@@ -23,6 +23,7 @@ make check TEST=smoke     # a program on the core vs. the reference model
 | [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2054 |
 | [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
 | [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 5155 |
+| [mul_tb](unit/mul_tb.sv) | [mul](../rtl/execute/mul.sv) | 24797 |
 | [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 5038 |
 | [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5252 |
 | [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (without checkpoints) | 5063 |
@@ -108,6 +109,23 @@ registers from instructions older than every unresolved branch are freed.
    own register.
 6. Nested checkpoints, restore beating an allocate, restore together with a free.
 7. 5000 random cycles of allocates, frees, saves, releases and restores.
+
+### mul_tb: the pipelined multiplier
+
+Every cycle is checked against a model: the multiplies in flight, in order,
+each with the stage it is in and its expected result, computed with 64-bit
+arithmetic per variant (not the 33-bit trick the design uses). A result must
+come out exactly when it reaches stage 3, once, in order, with its value, `prd`,
+`writes_rd` and `rob_idx`; `in_ready` must equal `!out_valid || out_ready`; a
+result the CDB does not take must stay unchanged.
+
+1. `mul`, `mulh`, `mulhsu`, `mulhu` on every pair of edge operands: 0, 1, -1,
+   2^31 - 1, -2^31, -2^31 + 1 and a few others (400 multiplies).
+2. Back to back: one result per cycle, each 3 cycles after it went in.
+3. CDB stall with the pipeline full: it holds, refuses input, loses nothing.
+4. Flush with the pipeline full, and with an input in the same cycle: nothing
+   comes out afterwards.
+5. 5000 random cycles of input, CDB stalls and flushes, then a reset mid-work.
 
 ### cdb_arbiter_tb: one result per cycle, fairly
 
@@ -226,6 +244,9 @@ fails. For example:
   leaving at its CDB packet instead of at commit (15, 14 caught; the one left,
   "no drain when the store queue is full", cannot matter with one read in
   flight)
+- Multiplier: `mulhsu` with the wrong operand signed, `mulhu` taking the low
+  half, no sign extension, input taken during a CDB stall, a flush that keeps a
+  stage, only two stages (11, all caught)
 - Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not
   measured from the ROB head, a uop dropped while its unit is busy (9, all caught)
 

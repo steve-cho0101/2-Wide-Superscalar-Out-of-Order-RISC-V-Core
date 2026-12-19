@@ -16,6 +16,22 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-19: Multiplier is a 3-stage pipeline
+
+Context: RV32M needs mul, mulh, mulhsu and mulhu. A 32 x 32 multiply is too
+slow for one cycle at a useful clock, and programs (sum.c) multiply in loops.
+Options: (a) one cycle: simplest, but the multiply sets the clock period;
+(b) a pipeline of 2-4 stages: one multiply per cycle, a few cycles of latency;
+(c) iterative (shift-and-add): small, but about 32 cycles each.
+Decision: (b), 3 stages: register the operands, multiply, select the half.
+Each operand is extended to 33 bits (sign for a signed operand, zero for an
+unsigned one), so all four variants are one signed 33 x 33 multiply. With the
+operands and the product both registered, the multiply has a full stage to
+itself, which an FPGA's DSP blocks or a synthesis tool can retime. The whole
+pipeline stalls while its result waits for the CDB.
+Result: sum.c and isa_edge's multiply cases match the reference model. The
+depth is worth revisiting at step 11, once Yosys reports timing.
+
 ## 2026-12-19: Speculative load bypassing, with a flush from the load at commit
 
 Context: A load whose older stores have unknown addresses either waits for all
