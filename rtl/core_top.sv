@@ -16,18 +16,15 @@ module core_top
   input  logic          clk,
   input  logic          rst,
 
-  // Instruction memory
-  output logic          imem_req,
-  output word_t         imem_addr,
-  input  word_t         imem_rdata,
+  // Instruction memory (or I-cache)
+  output mem_req_t      imem_req,
+  input  logic          imem_req_ready,
+  input  mem_resp_t     imem_resp,
 
-  // Data memory
-  output logic          dmem_req,
-  output logic          dmem_we,
-  output logic [3:0]    dmem_be,
-  output word_t         dmem_addr,
-  output word_t         dmem_wdata,
-  input  word_t         dmem_rdata,
+  // Data memory (or D-cache)
+  output mem_req_t      dmem_req,
+  input  logic          dmem_req_ready,
+  input  mem_resp_t     dmem_resp,
 
   // One retired instruction per cycle, for verification
   output commit_trace_t trace
@@ -95,8 +92,8 @@ module core_top
     .redirect_valid (mispredict),
     .redirect_pc    (br.target),
     .imem_req       (imem_req),
-    .imem_addr      (imem_addr),
-    .imem_rdata     (imem_rdata),
+    .imem_req_ready (imem_req_ready),
+    .imem_resp      (imem_resp),
     .bp_pc          (bp_pc),
     .bp_taken       (bp_taken),
     .bp_target      (bp_target),
@@ -257,11 +254,8 @@ module core_top
     .commit_store_data  (commit_store_data),
     .br                 (br),
     .dmem_req           (dmem_req),
-    .dmem_we            (dmem_we),
-    .dmem_be            (dmem_be),
-    .dmem_addr          (dmem_addr),
-    .dmem_wdata         (dmem_wdata),
-    .dmem_rdata         (dmem_rdata)
+    .dmem_req_ready     (dmem_req_ready),
+    .dmem_resp          (dmem_resp)
   );
 
   cdb_arbiter u_cdb_arb (

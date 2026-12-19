@@ -33,6 +33,7 @@ package core_pkg;
   localparam logic [31:0] RESET_PC    = 32'h0000_0000;
   localparam int          RAM_BYTES   = 64 * 1024;      // code + data, at 0x0
   localparam logic [31:0] TOHOST_ADDR = 32'h1000_0000;  // store here ends the test
+  localparam int          MEM_LATENCY = 1;              // default cycles from request to read data
 
   // ---------------------------------------------------------------------------
   // Basic types
@@ -128,6 +129,28 @@ package core_pkg;
     word_t    target;        // correct next PC
     logic     is_cond;       // conditional branch (updates the BHT)
   } br_resolve_t;
+
+  // ---------------------------------------------------------------------------
+  // Memory interface (core <-> caches <-> memory)
+  //
+  // A request is accepted on a cycle where req.valid && req_ready. Every read
+  // gets exactly one response, resp.valid with the data, some cycles later;
+  // responses come back in the order the reads were accepted. Writes get no
+  // response. The number of cycles is not fixed: it depends on MEM_LATENCY now,
+  // and on hit or miss once caches exist.
+  // ---------------------------------------------------------------------------
+  typedef struct packed {
+    logic       valid;
+    word_t      addr;      // byte address; the low two bits are ignored
+    logic       we;        // 1 = write
+    logic [3:0] be;        // byte enables for writes
+    word_t      wdata;
+  } mem_req_t;
+
+  typedef struct packed {
+    logic  valid;
+    word_t rdata;          // the whole aligned word; the requester selects bytes
+  } mem_resp_t;
 
   // One retired instruction, for verification against the reference model.
   typedef struct packed {

@@ -2,7 +2,8 @@
 #
 #   make lint                 Verilator lint of the RTL
 #   make sw                   build every program in sw/tests/
-#   make sim  TEST=smoke      run one program on the core (WAVE=1 for wave.vcd)
+#   make sim  TEST=smoke      run one program on the core (WAVE=1 for wave.vcd,
+#                             MEM_LATENCY=30 for slow memory)
 #   make iss  TEST=smoke      run one program on the reference model
 #   make check TEST=smoke     both, then compare the commit traces
 #   make test                 check every program
@@ -12,6 +13,7 @@
 TEST       ?= smoke
 UNIT       ?= alu
 MAX_CYCLES ?= 100000
+MEM_LATENCY ?= 1
 
 RISCV_PREFIX ?= riscv64-unknown-elf-
 CC      := $(RISCV_PREFIX)gcc
@@ -45,12 +47,14 @@ all: lint
 lint:
 	$(VERILATOR) --lint-only $(VERILATOR_FLAGS) --top-module soc_top $(RTL)
 
-SIM_BIN := $(BUILD)/sim/obj_dir/Vtb_top
+# One simulator build per memory latency (it is a compile-time parameter)
+SIM_DIR := $(BUILD)/sim/lat$(MEM_LATENCY)
+SIM_BIN := $(SIM_DIR)/Vtb_top
 
 $(SIM_BIN): $(RTL) tb/tb_top.sv
 	@mkdir -p $(BUILD)/sim
 	$(VERILATOR) --binary $(VERILATOR_FLAGS) --trace-vcd --top-module tb_top \
-	  --Mdir $(BUILD)/sim/obj_dir -o Vtb_top $(RTL) tb/tb_top.sv
+	  -GMEM_LAT=$(MEM_LATENCY) --Mdir $(SIM_DIR) -o Vtb_top $(RTL) tb/tb_top.sv
 
 sim: $(SIM_BIN) $(BUILD)/sw/$(TEST).hex
 	$(SIM_BIN) +HEX=$(BUILD)/sw/$(TEST).hex +TRACE=$(BUILD)/sim/$(TEST).trace \

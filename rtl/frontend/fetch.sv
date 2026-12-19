@@ -1,14 +1,22 @@
 // fetch.sv
-// Holds the PC, reads one instruction per cycle from instruction memory and
+// Holds the PC, requests instructions from memory (or the I-cache, later) and
 // follows the branch predictor.
+//
+// Memory answers a variable number of cycles after a request (see mem_req_t in
+// core_pkg), so fetch must not assume the instruction arrives the next cycle.
 //
 // TODO
 //   [ ] PC register, reset to RESET_PC
-//   [ ] request imem_addr each cycle; data returns one cycle later
+//   [ ] send a request for the PC when imem_req_ready; advance the PC when it is accepted
 //   [ ] next PC = redirect_pc if redirect_valid, else bp_target if bp_taken, else pc + 4
-//   [ ] hold the PC and the returned instruction when out_ready is low
-//   [ ] drop the instruction in flight when a redirect arrives
-//   [ ] attach the prediction (pred_taken, pred_target) to the packet
+//   [ ] remember the PC (and prediction) of each request in flight, in order, so each
+//       response can be matched to its PC (a small FIFO)
+//   [ ] limit requests in flight to what that FIFO can hold
+//   [ ] redirect: responses for requests sent before the redirect are wrong-path and
+//       must be dropped (e.g. count them, or tag requests with an epoch bit)
+//   [ ] hold a response that arrives while out_ready is low (or stop requesting early
+//       enough that this cannot happen)
+//   [ ] start with one request in flight at a time; allow more once it works
 
 module fetch
   import core_pkg::*;
@@ -20,10 +28,10 @@ module fetch
   input  logic        redirect_valid,
   input  word_t       redirect_pc,
 
-  // Instruction memory, synchronous read (1-cycle latency)
-  output logic        imem_req,
-  output word_t       imem_addr,
-  input  word_t       imem_rdata,
+  // Instruction memory (or I-cache): request / response
+  output mem_req_t    imem_req,
+  input  logic        imem_req_ready,
+  input  mem_resp_t   imem_resp,
 
   // Branch predictor lookup for the PC being fetched
   output word_t       bp_pc,
@@ -37,8 +45,7 @@ module fetch
 );
 
   // TODO: replace these placeholders with the fetch logic.
-  assign imem_req  = 1'b0;
-  assign imem_addr = RESET_PC;
+  assign imem_req  = '0;
   assign bp_pc     = RESET_PC;
   assign out_valid = 1'b0;
   assign out       = '0;

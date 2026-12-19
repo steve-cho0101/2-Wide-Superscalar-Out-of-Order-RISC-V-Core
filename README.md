@@ -27,7 +27,9 @@ data bus. The reorder buffer retires them in program order. A mispredicted branc
 | Issue | Unified 16-entry issue queue, oldest-ready-first, one uop per unit per cycle |
 | Units | ALU (+ branches), pipelined multiplier, iterative divider, load/store |
 | Branches | Bimodal predictor, BTB, return address stack; 4 checkpoints, 1-cycle recovery |
-| Memory | 8-entry load queue, 8-entry store queue, store-to-load forwarding |
+| Load/store | 8-entry load queue, 8-entry store queue, store-to-load forwarding |
+| Memory | Request/response interface with variable latency; main memory latency is a parameter |
+| Caches | I-cache and D-cache planned; non-blocking D-cache as a stretch goal |
 
 Details: [docs/spec.md](docs/spec.md). Decisions and their reasons:
 [docs/design-log.md](docs/design-log.md).
@@ -44,7 +46,7 @@ rtl/
   execute/           ALU, multiplier, divider, CDB arbiter
   memory/            load/store queue
   commit/            reorder buffer, physical register file
-  soc/               core + RAM + test exit address
+  soc/               core + memory model (configurable latency) + test exit address
 tb/
   tb_top.sv          runs a program, writes the commit trace
   unit/              unit testbenches
@@ -66,6 +68,7 @@ Requires Verilator 5, a RISC-V GCC (`riscv64-unknown-elf-gcc`) and Python 3.
 make lint               # lint the RTL
 make sw                 # build the test programs
 make sim   TEST=smoke   # run a program on the core (add WAVE=1 for wave.vcd)
+make check TEST=sum MEM_LATENCY=30   # same, with 30-cycle memory
 make iss   TEST=smoke   # run it on the reference model
 make check TEST=smoke   # both, then compare the traces
 make test               # check every program

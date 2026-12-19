@@ -9,11 +9,17 @@
 //   +MAX_CYCLES=<n>     give up after n cycles (default 100000)
 //   +WAVE               dump waves to wave.vcd
 //
+// Parameter
+//   MEM_LAT             memory latency in cycles (make sim MEM_LATENCY=30)
+//
 // Trace line format (scripts/iss.py writes the same):
 //   <pc> <insn>[ x<rd>=<value>][ mem[<addr>]=<data>]
 
-module tb_top;
+module tb_top
   import core_pkg::*;
+#(
+  parameter int MEM_LAT = core_pkg::MEM_LATENCY
+);
 
   logic          clk;
   logic          rst;
@@ -26,7 +32,7 @@ module tb_top;
     forever #5 clk = ~clk;
   end
 
-  soc_top dut (
+  soc_top #(.MEM_LAT(MEM_LAT)) dut (
     .clk       (clk),
     .rst       (rst),
     .halt      (halt),
@@ -58,7 +64,7 @@ module tb_top;
       $dumpvars(0, tb_top);
     end
 
-    $readmemh(hex_file, dut.u_ram.mem);
+    $readmemh(hex_file, dut.u_mem.mem);
 
     repeat (5) @(posedge clk);
     rst <= 1'b0;
@@ -81,8 +87,8 @@ module tb_top;
       end
 
       if (halt) begin
-        $display("cycles=%0d retired=%0d IPC=%0.3f", cycles, retired,
-                 cycles == 0 ? 0.0 : real'(retired) / real'(cycles));
+        $display("cycles=%0d retired=%0d IPC=%0.3f (memory latency %0d)", cycles, retired,
+                 cycles == 0 ? 0.0 : real'(retired) / real'(cycles), MEM_LAT);
         if (trace_fd != 0) $fclose(trace_fd);
         if (exit_code == 0) begin
           $display("PASS");
