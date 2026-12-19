@@ -2,13 +2,13 @@
 // Integer ALU. Also resolves branches and jumps.
 //
 // TODO
-//   [ ] operand a = pc if uop.d.op1_is_pc else rs1_val; b = imm if op2_is_imm else rs2_val
-//   [ ] all alu_op_t operations (shift amount is b[4:0])
-//   [ ] branches: evaluate the funct3 condition; result goes to br, not to a register
-//   [ ] jal/jalr: result = pc + 4; target = pc + imm, or (rs1 + imm) & ~1 for jalr
-//   [ ] mispredict = actual direction or target differs from uop.d.pred_taken / pred_target
-//   [ ] output register so the result waits for its CDB slot (out_ready)
-//   [ ] drop a result that is under a mispredicted branch (uop.br_mask)
+//   [x] operand a = pc if uop.d.op1_is_pc else rs1_val; b = imm if op2_is_imm else rs2_val
+//   [x] all alu_op_t operations (shift amount is b[4:0])
+//   [x] branches: evaluate the funct3 condition; result goes to br, not to a register
+//   [x] jal/jalr: result = pc + 4; target = pc + imm, or (rs1 + imm) & ~1 for jalr
+//   [x] mispredict = actual direction or target differs from uop.d.pred_taken / pred_target
+//   [x] output register so the result waits for its CDB slot (out_ready)
+//   [ ] drop a result that is under a mispredicted branch (uop.br_mask)  -- roadmap step 6
 
 module alu
   import core_pkg::*;
@@ -30,10 +30,105 @@ module alu
   input  br_resolve_t br_in       // same signal fed back, to kill own speculative work
 );
 
-  // TODO: replace these placeholders.
-  assign in_ready  = 1'b0;
-  assign out_valid = 1'b0;
-  assign out       = '0;
-  assign br_out    = '0;
+  // ---- 1. Arithmetic ------------------------------------------------------
+  word_t a, b, result;
+  word_t link;                    // pc + 4: return address of jal/jalr
+
+  always_comb begin
+    a    = uop.d.op1_is_pc  ? uop.d.pc  : rs1_val;
+    b    = uop.d.op2_is_imm ? uop.d.imm : rs2_val;
+    link = uop.d.pc + 32'd4;
+
+    result = '0;
+    unique case (alu_op_t'(uop.d.op))
+      ALU_ADD:    result = a + b;
+      ALU_SUB:    result = a - b;
+      ALU_SLL:    result = a << b[4:0];
+      ALU_SLT:    result = {31'b0, $signed(a) < $signed(b)};
+      ALU_SLTU:   result = {31'b0, a < b};
+      ALU_XOR:    result = a ^ b;
+      ALU_SRL:    result = a >> b[4:0];
+      ALU_SRA:    result = $signed(a) >>> b[4:0];
+      ALU_OR:     result = a | b;
+      ALU_AND:    result = a & b;
+      ALU_PASS_B: result = b;
+    endcase
+
+    if (uop.d.is_jal || uop.d.is_jalr) result = link;   // rd gets the return address
+  end
+
+  // ---- 2. Branches and jumps ----------------------------------------------
+  logic  is_ctrl;                 // any branch or jump
+  logic  taken;
+  word_t target, actual_next, predicted_next;
+  logic  mispredict;
+
+  always_comb begin
+    is_ctrl = uop.d.is_branch || uop.d.is_jal || uop.d.is_jalr;
+
+    target = uop.d.is_jalr ? ((rs1_val + uop.d.imm) & ~32'd1)   // JALR: register + offset
+                           : (uop.d.pc + uop.d.imm);            // JAL and branches: PC-relative
+
+    taken = 1'b0;
+    if (uop.d.is_jal || uop.d.is_jalr)
+      taken = 1'b1;                                             // jumps always go
+    else if (uop.d.is_branch)
+      unique case (uop.d.funct3)
+        3'b000:  taken = (rs1_val == rs2_val);                    // BEQ
+        3'b001:  taken = (rs1_val != rs2_val);                    // BNE
+        3'b100:  taken = ($signed(rs1_val) <  $signed(rs2_val));  // BLT
+        3'b101:  taken = ($signed(rs1_val) >= $signed(rs2_val));  // BGE
+        3'b110:  taken = (rs1_val <  rs2_val);                    // BLTU
+        3'b111:  taken = (rs1_val >= rs2_val);                    // BGEU
+        default: taken = 1'b0;    // 010/011: the decoder already marks these illegal
+      endcase
+
+    actual_next    = taken ? target : link;
+    predicted_next = uop.d.pred_taken ? uop.d.pred_target : link;
+    mispredict     = (actual_next != predicted_next);
+  end
+
+  // ---- 3. Output register and handshake -----------------------------------
+  logic accept;                   // a uop enters this cycle
+  cdb_t res_q;                    // the result waiting for its CDB slot
+  logic res_valid_q;
+
+  assign in_ready = !res_valid_q || out_ready;   // empty, or emptying this cycle
+  assign accept   = in_valid && in_ready;
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      res_valid_q  <= 1'b0;
+      br_out.valid <= 1'b0;
+    end else begin
+      // Result register
+      if (accept) begin
+        res_valid_q <= 1'b1;
+        res_q       <= '{valid:     1'b1,      // unused: out.valid comes from res_valid_q
+                         prd:       uop.prd,
+                         writes_rd: uop.d.writes_rd,
+                         rob_idx:   uop.rob_idx,
+                         value:     result};
+      end else if (out_ready) begin              // the CDB took ours, nothing new came in
+        res_valid_q <= 1'b0;
+      end
+
+      // Branch outcome: a one-cycle pulse, not held back by the CDB
+      br_out.valid      <= accept && is_ctrl;
+      br_out.mispredict <= mispredict;
+      br_out.taken      <= taken;
+      br_out.target     <= actual_next;          // the correct next PC (fetch redirects here)
+      br_out.pc         <= uop.d.pc;
+      br_out.rob_idx    <= uop.rob_idx;
+      br_out.ckpt_id    <= uop.ckpt_id;
+      br_out.is_cond    <= uop.d.is_branch;      // only conditional branches train the BHT
+    end
+  end
+
+  assign out_valid = res_valid_q;
+  always_comb begin
+    out       = res_q;
+    out.valid = res_valid_q;
+  end
 
 endmodule

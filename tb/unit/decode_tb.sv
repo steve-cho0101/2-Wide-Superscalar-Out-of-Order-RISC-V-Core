@@ -109,18 +109,31 @@ module decode_tb;
     check("srli",    32'h00315093, FU_ALU, ALU_SRL,    1, 0, 1, 0, 1, 32'd3,        0);
     check("slli",    32'h00711093, FU_ALU, ALU_SLL,    1, 0, 1, 0, 1, 32'd7,        0);
     check("addi x0", 32'h00108013, FU_ALU, ALU_ADD,    1, 0, 0, 0, 1, 32'd1,        0);
+    check("andi",    32'h80017093, FU_ALU, ALU_AND,    1, 0, 1, 0, 1, 32'hFFFFF800, 0);
+    check("ori",     32'h12316093, FU_ALU, ALU_OR,     1, 0, 1, 0, 1, 32'h00000123, 0);
+    check("lui x0",  32'h00001037, FU_ALU, ALU_PASS_B, 0, 0, 0, 0, 1, 32'h00001000, 0);
 
     // 3. Register-register
     check("add",     32'h005201b3, FU_ALU, ALU_ADD,    1, 1, 1, 0, 0, 32'd0,        0);
     check("sub",     32'h405201b3, FU_ALU, ALU_SUB,    1, 1, 1, 0, 0, 32'd0,        0);
     check("sra",     32'h405251b3, FU_ALU, ALU_SRA,    1, 1, 1, 0, 0, 32'd0,        0);
     check("sltu",    32'h005231b3, FU_ALU, ALU_SLTU,   1, 1, 1, 0, 0, 32'd0,        0);
+    check("sll",     32'h005211b3, FU_ALU, ALU_SLL,    1, 1, 1, 0, 0, 32'd0,        0);
+    check("slt",     32'h005221b3, FU_ALU, ALU_SLT,    1, 1, 1, 0, 0, 32'd0,        0);
+    check("xor",     32'h005241b3, FU_ALU, ALU_XOR,    1, 1, 1, 0, 0, 32'd0,        0);
+    check("srl",     32'h005251b3, FU_ALU, ALU_SRL,    1, 1, 1, 0, 0, 32'd0,        0);
+    check("or",      32'h005261b3, FU_ALU, ALU_OR,     1, 1, 1, 0, 0, 32'd0,        0);
+    check("and",     32'h005271b3, FU_ALU, ALU_AND,    1, 1, 1, 0, 0, 32'd0,        0);
 
     // 6. Multiply / divide
     check("mul",     32'h025201b3, FU_MUL, ANY_OP,     1, 1, 1, 0, 0, 32'd0,        0);
     check("mulhu",   32'h025231b3, FU_MUL, ANY_OP,     1, 1, 1, 0, 0, 32'd0,        0);
     check("div",     32'h025241b3, FU_DIV, ANY_OP,     1, 1, 1, 0, 0, 32'd0,        0);
     check("remu",    32'h025271b3, FU_DIV, ANY_OP,     1, 1, 1, 0, 0, 32'd0,        0);
+    check("mulh",    32'h025211b3, FU_MUL, ANY_OP,     1, 1, 1, 0, 0, 32'd0,        0);
+    check("mulhsu",  32'h025221b3, FU_MUL, ANY_OP,     1, 1, 1, 0, 0, 32'd0,        0);
+    check("divu",    32'h025251b3, FU_DIV, ANY_OP,     1, 1, 1, 0, 0, 32'd0,        0);
+    check("rem",     32'h025261b3, FU_DIV, ANY_OP,     1, 1, 1, 0, 0, 32'd0,        0);
 
     // 4. Jumps and branches
     check("jal +2k", 32'h001000ef, FU_ALU, ANY_OP,     0, 0, 1, 1, 0, 32'd2048,     F_JAL);
@@ -128,12 +141,24 @@ module decode_tb;
     check("jalr",    32'hff0380e7, FU_ALU, ANY_OP,     1, 0, 1, 0, 1, 32'hFFFFFFF0, F_JALR);
     check("beq -8",  32'hfe208ce3, FU_ALU, ANY_OP,     1, 1, 0, 0, 0, 32'hFFFFFFF8, F_BRANCH);
     check("bgeu",    32'h7e20ffe3, FU_ALU, ANY_OP,     1, 1, 0, 0, 0, 32'd4094,     F_BRANCH);
+    check("bne +16", 32'h00209863, FU_ALU, ANY_OP,     1, 1, 0, 0, 0, 32'd16,       F_BRANCH);
+    check("blt -4k", 32'h8020c063, FU_ALU, ANY_OP,     1, 1, 0, 0, 0, 32'hFFFFF000, F_BRANCH);
+    check("bge +8",  32'h0020d463, FU_ALU, ANY_OP,     1, 1, 0, 0, 0, 32'd8,        F_BRANCH);
+    check("bltu +2", 32'h0020e163, FU_ALU, ANY_OP,     1, 1, 0, 0, 0, 32'd2,        F_BRANCH);
+    check("ret",     32'h00008067, FU_ALU, ANY_OP,     1, 0, 0, 0, 1, 32'd0,        F_JALR);
 
     // 5. Loads and stores
     check("lw",      32'hffc4a403, FU_LSU, ANY_OP,     1, 0, 1, 0, 1, 32'hFFFFFFFC, F_LOAD);
     check("lbu",     32'h7ff4c403, FU_LSU, ANY_OP,     1, 0, 1, 0, 1, 32'd2047,     F_LOAD);
     check("sw",      32'h80a5a023, FU_LSU, ANY_OP,     1, 1, 0, 0, 1, 32'hFFFFF800, F_STORE);
     check("sb",      32'h00a582a3, FU_LSU, ANY_OP,     1, 1, 0, 0, 1, 32'd5,        F_STORE);
+    check("lb",      32'hfff48403, FU_LSU, ANY_OP,     1, 0, 1, 0, 1, 32'hFFFFFFFF, F_LOAD);
+    check("lh",      32'h00249403, FU_LSU, ANY_OP,     1, 0, 1, 0, 1, 32'd2,        F_LOAD);
+    check("lhu",     32'h8004d403, FU_LSU, ANY_OP,     1, 0, 1, 0, 1, 32'hFFFFF800, F_LOAD);
+    check("sh",      32'h00a59323, FU_LSU, ANY_OP,     1, 1, 0, 0, 1, 32'd6,        F_STORE);
+
+    // Memory ordering: fence is a no-op
+    check("fence",   32'h0ff0000f, FU_ALU, ANY_OP,     0, 0, 0, 0, 0, 32'd0,        0);
 
     // 7. System
     check("ecall",   32'h00000073, FU_ALU, ANY_OP,     0, 0, 0, 0, 0, 32'd0,        F_HALT);
@@ -147,6 +172,7 @@ module decode_tb;
     check_illegal("ld (rv64)",  32'hffc4b403);   // load funct3 3
     check_illegal("sd (rv64)",  32'h80a5b023);   // store funct3 3
     check_illegal("jalr f3=1",  32'hff0390e7);
+    check_illegal("fence.i",    32'h0000100f);   // Zifencei: not supported
 
     if (errors == 0) begin
       $display("PASS (%0d checks)", checks);
