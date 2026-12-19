@@ -180,6 +180,12 @@ module decode
         if (out.funct3 > 3'd2) out.illegal = 1'b1;
       end
 
+      // ---- Memory ordering ----------------------------------------------------
+      7'h0F: begin                               // FENCE: a no-op on one core without caches.
+        out.fu = FU_ALU;                         // Flows through as an ALU op that writes nothing.
+        if (out.funct3 != 3'd0) out.illegal = 1'b1;   // FENCE.I (Zifencei) is not supported
+      end
+
       // ---- 7. System ------------------------------------------------------------
       7'h73: begin                               // ECALL (0x00000073) / EBREAK (0x00100073)
         out.fu = FU_ALU;

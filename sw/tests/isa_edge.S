@@ -10,6 +10,7 @@
 _start:
     li   s0, -1                 # 0xFFFFFFFF
     li   s1, 0x80000000         # most negative 32-bit value
+    fence                       # a no-op here; the core must run past it
 
     # --- Compares: signed vs unsigned -------------------------------------
     slti  t0, s0, 0;      CHECK(1,  t0, 1)            # -1 < 0 signed

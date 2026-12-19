@@ -237,6 +237,10 @@ class Machine:
             self.store(addr, size, value)
             mem_write = (addr, value)
 
+        # Memory ordering: FENCE is a no-op on one core without caches
+        elif opcode == 0x0F and funct3 == 0:
+            pass
+
         # 7. System
         elif opcode == 0x73 and funct3 == 0:   # ECALL / EBREAK: stop, exit code in a0
             raise Halt(self.x[10])
@@ -245,7 +249,7 @@ class Machine:
             raise unknown()
 
         # Valid opcode, but a funct3/funct7 combination none of the branches handled
-        if rd_val is None and mem_write is None and opcode not in (0x63,):
+        if rd_val is None and mem_write is None and opcode not in (0x63, 0x0F):
             raise unknown()
 
         line = f"{pc:08x} {insn:08x}"
