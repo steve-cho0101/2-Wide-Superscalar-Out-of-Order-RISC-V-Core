@@ -1,0 +1,147 @@
+# Testbenches
+
+Two levels of testing:
+
+- **Unit testbenches** (`tb/unit/<block>_tb.sv`) drive one block on its own and
+  check its outputs every cycle. Each block gets one before it is wired into the
+  core, so when a whole program fails, the bug is in the wiring, not inside a block.
+- **The system testbench** (`tb/tb_top.sv`) runs a whole program on the core and
+  writes a commit trace, which `make check` compares with the reference model
+  ([scripts/iss.py](../scripts/iss.py)). See [docs/spec.md](../docs/spec.md#verification).
+
+```
+make unit UNIT=rob        # one unit test: prints PASS (N checks), or a FAIL line per problem
+make check TEST=smoke     # a program on the core vs. the reference model
+```
+
+## Unit testbenches
+
+| Testbench | Block | Checks |
+|---|---|---|
+| [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
+| [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2054 |
+| [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
+| [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 5155 |
+| [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 5038 |
+| [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5252 |
+| [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv) | |
+
+### decode_tb: is every instruction understood correctly?
+
+Decode is combinational, so each check feeds one 32-bit instruction and
+compares the decoded fields: which unit, which operation, which registers it
+reads and writes, the assembled immediate, the instruction kind (branch, jal,
+jalr, load, store, halt), and the fields passed through unchanged.
+
+- Every RV32IM instruction, plus `fence` (a no-op), `ret` and `lui x0` (which
+  must not write a register).
+- Immediates at their extremes: negative offsets, `-2048`, `blt` by `-4096`.
+- Eight encodings that must be rejected as illegal (for example `ld`, a bad
+  `funct7`, `fence.i`), and an illegal instruction must write nothing.
+
+The encodings come from the GNU assembler, so the expected values do not
+depend on encoding by hand.
+
+### alu_tb: right answers, and handed off correctly
+
+1. Every operation with values chosen to break it: wraparound, shifts by 0, 31
+   and 33 (only the low 5 bits count), SRA of a negative number, SLT vs. SLTU on -1.
+2. Immediates and jumps: `addi` uses the immediate, not rs2; `lui`, `auipc`;
+   `jal`/`jalr` write `pc + 4`; `jalr` clears bit 0 of its target.
+3. All six branch conditions, taken and not taken, and every prediction outcome:
+   wrong direction either way, and right direction but wrong target.
+4. 2000 random operations against a model written differently from the ALU
+   (for example SRA through sign extension), so the two cannot share a bug.
+5. The handshake: back-to-back ops give one result per cycle in order; a result
+   held while the CDB is busy is not lost or changed, and nothing new gets in.
+
+Every operation also checks that the result carries its own `prd` and
+`rob_idx`, and that `br_out` lasts exactly one cycle.
+
+### prf_tb: physical register file
+
+1. Reset clears all 64 registers.
+2. A CDB write lands only when both `valid` and `writes_rd` are set.
+3. p0 stays 0, even when the CDB names it, and is never bypassed.
+4. Every register through every port; all 9 ports at once on different registers.
+5. Bypass: the register being written this cycle reads as the new value, on
+   that port only.
+6. 3000 random cycles against a copy of the registers kept in the testbench.
+
+### free_list_tb: free physical registers
+
+Every cycle is checked against a model built from a plain queue and a log of
+allocations (no pointer arithmetic), which also fails if a register is handed
+out while still in use. Frees follow the rule the real core obeys: only
+registers from instructions older than every unresolved branch are freed.
+
+1. After reset: p32-p63 in order, then empty.
+2. Freed registers come back in the order they were freed.
+3. Allocate and free in the same cycle; a register freed while the list is
+   empty is not available until the next cycle.
+4. A checkpoint restore returns the wrong-path registers, in order.
+5. A `jalr` that saves a checkpoint and allocates in the same cycle keeps its
+   own register.
+6. Nested checkpoints, restore beating an allocate, restore together with a free.
+7. 5000 random cycles of allocates, frees, saves, releases and restores.
+
+### cdb_arbiter_tb: one result per cycle, fairly
+
+1. No requests: no grant, `cdb.valid = 0`.
+2. A single requester always wins, and the CDB carries its exact packet.
+   `cdb.valid` must come from the grant, not from the packet.
+3. Everyone requesting every cycle: grants go 0, 1, 2, 3, 0, ...
+4. The rotation follows the last winner.
+5. 5000 random cycles where units hold a request until granted, as the real
+   units do. No request may wait more than 3 cycles.
+
+### rob_tb: reorder buffer
+
+Every cycle is checked against a model: a queue of entries, each remembering
+its tag (carried in `pc`), slot, store flag and done bit.
+
+1. After reset: empty, nothing commits.
+2. Fill all 32 entries; the 33rd allocation is refused.
+3. Completion out of order, commit strictly in order, stopping at the first
+   entry that is not done.
+4. A store at the head waits for `store_commit_ready`.
+5. Misprediction: a correct branch removes nothing; a wrong one drops every
+   younger entry and the next allocation reuses the slot after the branch;
+   recovery beats an allocation; a branch whose slot has wrapped below the
+   head's.
+6. 5000 random cycles of allocates, completions, stores and branches.
+
+### mem_model_tb: memory model
+
+At latency 1 and 5: read data arrives exactly `LATENCY` cycles after the
+request, back-to-back reads come back in order, byte-enable writes change only
+the selected bytes, a read after a write sees the new data, and reads outside
+memory return 0.
+
+## How the testbenches are checked
+
+A testbench that passes proves little on its own. Each one was checked by
+putting deliberate bugs into its block, one at a time, and confirming that it
+fails. For example:
+
+- ALU: SRA without `$signed`, signed BLTU, `jalr` keeping bit 0, `br_out`
+  lasting two cycles (10 bugs, all caught)
+- Free list: no lap bit, checkpoint ignoring the `jalr`'s allocation, restore
+  ignored (6, all caught)
+- ROB: no lap-bit fix for a wrapped branch, a store committing early, `done`
+  not cleared on reuse (8, all caught)
+
+When a bug slipped through, the testbench was fixed before the block was trusted.
+
+## Writing a new unit testbench
+
+- Name it `tb/unit/<block>_tb.sv` with module `<block>_tb`; run it with
+  `make unit UNIT=<block>`.
+- Change inputs on the falling edge and check outputs before the next rising
+  edge, so nothing races the block's registers.
+- Count checks, print `PASS (N checks)` and call `$finish`; on failure print a
+  `FAIL` line saying what was expected, and end with `$fatal`.
+- Prefer a model in the testbench plus a random run over hand-written cases
+  alone, and write the model differently from the design.
+- Then put a few deliberate bugs into the block and make sure each one fails.
+- When a bug is found later, add a check for it so it stays fixed.

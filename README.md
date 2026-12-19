@@ -49,6 +49,7 @@ rtl/
   commit/            reorder buffer, physical register file
   soc/               core + memory model (configurable latency) + test exit address
 tb/
+  README.md          what each testbench checks
   tb_top.sv          runs a program, writes the commit trace
   unit/              unit testbenches
 sw/
