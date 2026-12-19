@@ -261,6 +261,7 @@ module lsq_tb;
     word_t a;
     bit    reason;
     int    off;
+    word_t exp_data;
 
     @(negedge clk);
     cyc++;
@@ -368,9 +369,11 @@ module lsq_tb;
                         h.o.f3, h.o.addr, h.val, gold_load(h.o.addr, h.o.f3)));
         n_ld++;
       end else begin
-        check(commit_store_valid && commit_store_addr == h.o.addr && commit_store_data == h.o.data,
+        // The trace shows the bytes stored: the low 1, 2 or 4 bytes of the data
+        exp_data = (size_of(h.o.f3) == 4) ? h.o.data : h.o.data & ((32'd1 << (8 * size_of(h.o.f3))) - 1);
+        check(commit_store_valid && commit_store_addr == h.o.addr && commit_store_data == exp_data,
               $sformatf("commit_store: %0d %08x %08x, expected %08x %08x", commit_store_valid,
-                        commit_store_addr, commit_store_data, h.o.addr, h.o.data));
+                        commit_store_addr, commit_store_data, h.o.addr, exp_data));
         gold_store(h.o.addr, h.o.f3, h.o.data);
         s = '{seq: h.seq, addr: h.o.addr, f3: h.o.f3, data: h.o.data, exec_cyc: h.exec_cyc};
         wq.push_back(s);

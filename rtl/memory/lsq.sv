@@ -94,7 +94,7 @@ module lsq
     logic          addr_ok;     // executed: addr and data known
     logic          sent;        // its done packet has been on the CDB
     word_t         addr;
-    word_t         data;        // rs2, as is (for the trace)
+    word_t         data;        // rs2, as is
     logic [2:0]    funct3;      // sb / sh / sw
     rob_idx_t      rob_idx;
   } sq_entry_t;
@@ -196,7 +196,9 @@ module lsq
   assign store_commit_ready = 1'b1;
   assign commit_store_valid = commit_store;
   assign commit_store_addr  = sq_c.addr;
-  assign commit_store_data  = sq_c.data;
+  // For the trace: the bytes the store writes (sb: 8 bits, sh: 16), zero-extended
+  assign commit_store_data  = (sq_c.funct3[1:0] == 2'b00) ? {24'b0, sq_c.data[7:0]}  :
+                              (sq_c.funct3[1:0] == 2'b01) ? {16'b0, sq_c.data[15:0]} : sq_c.data;
   assign load_violation     = (lq_tl != lq_head) && lq[lq_head[LQ_W-1:0]].violated;
 
   // ---- Loads: the oldest load with an address checks older stores ------------------
