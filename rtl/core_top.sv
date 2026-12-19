@@ -91,6 +91,7 @@ module core_top
     .rst            (rst),
     .redirect_valid (mispredict),
     .redirect_pc    (br.target),
+    .resolve_valid  (br.valid),
     .imem_req       (imem_req),
     .imem_req_ready (imem_req_ready),
     .imem_resp      (imem_resp),

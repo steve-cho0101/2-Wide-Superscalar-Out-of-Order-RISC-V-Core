@@ -18,6 +18,7 @@ make check TEST=smoke     # a program on the core vs. the reference model
 
 | Testbench | Block | Checks |
 |---|---|---|
+| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (stop at every branch) | 18960 |
 | [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
 | [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2054 |
 | [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
@@ -27,6 +28,26 @@ make check TEST=smoke     # a program on the core vs. the reference model
 | [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (without checkpoints) | 5063 |
 | [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 25363 |
 | [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv) | |
+
+### fetch_tb: the right instructions, in order (step 3)
+
+The testbench plays memory (random latency, not always ready), the program
+(the instruction at each address is made from the address; some addresses hold
+a branch, `jal` or `jalr`) and the branch unit (it resolves each control
+instruction some cycles after decode takes it). Every cycle is checked against
+the correct path: each request is for the next correct address, none goes out
+past an unresolved control instruction or in the cycle the PC changes, only
+one is in flight, each packet has the right PC and instruction, a packet decode
+has not taken stays put, and fetch never goes 100 cycles without progress.
+
+1. Straight-line code: one instruction per cycle at latency 1, one per
+   `LATENCY` cycles above that.
+2. Decode stalled: exactly two requests go out (the queue's size), nothing is lost.
+3. A taken branch, a not-taken branch (resumes at pc + 4 with `redirect_valid = 0`),
+   `jal`, `jalr`, and a branch whose target is another branch.
+4. A redirect at every point of a request: before it, while it is in flight, the
+   cycle its answer arrives, with a full queue. The old answer is dropped.
+5. 5000 random cycles with a reset in the middle.
 
 ### decode_tb: is every instruction understood correctly?
 
@@ -167,10 +188,10 @@ fails. For example:
   not cleared on reuse (8, all caught)
 - Rename: no busy bypass, state changing while stalled, a branch's CDB packet
   waking a register (9, all caught)
+- Fetch: requesting past a branch, `jalr` not treated as a jump, wrong-path
+  answer not dropped, room check forgetting the request in flight (12, all caught)
 - Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not
   measured from the ROB head, a uop dropped while its unit is busy (9, all caught)
-
-When a bug slipped through, the testbench was fixed before the block was trusted.
 
 ## Writing a new unit testbench
 
