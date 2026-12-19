@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 700" width="820" height="700" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c62828"/>
+    </marker>
+    <style>
+      .box   { stroke-width: 1.5; rx: 6; }
+      .front { fill: #e3edf9; stroke: #4a6fa5; }
+      .ren   { fill: #ede7f6; stroke: #6a4fa5; }
+      .back  { fill: #fff3e0; stroke: #c77d1a; }
+      .exec  { fill: #e8f5e9; stroke: #3f8a4a; }
+      .mem   { fill: #eceff1; stroke: #78909c; }
+      .title { font-size: 14px; font-weight: bold; fill: #212121; text-anchor: middle; }
+      .sub   { font-size: 11px; fill: #424242; text-anchor: middle; }
+      .note  { font-size: 10.5px; fill: #455a64; }
+      .wire  { fill: none; stroke: #37474f; stroke-width: 1.5; marker-end: url(#arrow); }
+      .both  { marker-start: url(#arrow); }
+      .flush { fill: none; stroke: #c62828; stroke-width: 1.5; stroke-dasharray: 6 4; marker-end: url(#arrow-red); }
+      .red   { font-size: 10.5px; fill: #c62828; }
+    </style>
+  </defs>
+
+  <rect width="820" height="700" fill="#ffffff"/>
+
+  <!-- ===================== Front end ===================== -->
+  <rect class="box front" x="40"  y="40" width="190" height="56"/>
+  <text class="title" x="135" y="63">Branch predictor</text>
+  <text class="sub"   x="135" y="81">BHT · BTB · RAS</text>
+
+  <rect class="box front" x="290" y="40" width="200" height="56"/>
+  <text class="title" x="390" y="63">Fetch</text>
+  <text class="sub"   x="390" y="81">PC, next-PC select</text>
+
+  <rect class="box mem" x="560" y="40" width="200" height="56"/>
+  <text class="title" x="660" y="63">RAM · instruction port</text>
+  <text class="sub"   x="660" y="81">64 KiB, 1-cycle read</text>
+
+  <rect class="box front" x="290" y="136" width="200" height="48"/>
+  <text class="title" x="390" y="157">Decode</text>
+  <text class="sub"   x="390" y="174">RV32IM → decoded_t</text>
+
+  <!-- ===================== Rename ===================== -->
+  <rect class="box ren" x="290" y="224" width="200" height="64"/>
+  <text class="title" x="390" y="245">Rename</text>
+  <text class="sub"   x="390" y="262">RAT · busy table · free list</text>
+  <text class="sub"   x="390" y="277">4 branch checkpoints</text>
+
+  <!-- ===================== Back end ===================== -->
+  <rect class="box back" x="40" y="348" width="190" height="64"/>
+  <text class="title" x="135" y="369">Reorder buffer</text>
+  <text class="sub"   x="135" y="386">32 entries</text>
+  <text class="sub"   x="135" y="401">in-order commit</text>
+
+  <rect class="box back" x="290" y="348" width="200" height="64"/>
+  <text class="title" x="390" y="369">Issue queue</text>
+  <text class="sub"   x="390" y="386">16 entries, unified</text>
+  <text class="sub"   x="390" y="401">oldest ready first</text>
+
+  <rect class="box back" x="560" y="348" width="200" height="64"/>
+  <text class="title" x="660" y="369">Load/store queue</text>
+  <text class="sub"   x="660" y="386">8 loads + 8 stores</text>
+  <text class="sub"   x="660" y="401">store-to-load forwarding</text>
+
+  <rect class="box exec" x="290" y="452" width="200" height="48"/>
+  <text class="title" x="390" y="473">Physical register file</text>
+  <text class="sub"   x="390" y="490">64 × 32-bit</text>
+
+  <rect class="box mem" x="560" y="452" width="200" height="48"/>
+  <text class="title" x="660" y="473">RAM · data port</text>
+  <text class="sub"   x="660" y="490">stores written after commit</text>
+
+  <!-- Execution units -->
+  <rect class="box exec" x="290" y="540" width="60" height="52"/>
+  <text class="title" x="320" y="562">ALU</text>
+  <text class="sub"   x="320" y="579">+ branch</text>
+
+  <rect class="box exec" x="360" y="540" width="60" height="52"/>
+  <text class="title" x="390" y="562">MUL</text>
+  <text class="sub"   x="390" y="579">3-stage</text>
+
+  <rect class="box exec" x="430" y="540" width="60" height="52"/>
+  <text class="title" x="460" y="562">DIV</text>
+  <text class="sub"   x="460" y="579">iterative</text>
+
+  <!-- Common data bus -->
+  <rect x="40" y="634" width="750" height="12" rx="3" fill="#455a64"/>
+  <text class="title" x="415" y="668">Common data bus · 1 result per cycle</text>
+  <text class="sub"   x="415" y="686">writes the PRF · wakes the issue queue · clears busy bits · marks the ROB entry done</text>
+
+  <!-- ===================== Wires ===================== -->
+  <!-- predictor <-> fetch <-> instruction RAM -->
+  <path class="wire both" d="M232,68 H288"/>
+  <path class="wire both" d="M492,68 H558"/>
+
+  <!-- fetch -> decode -> rename -->
+  <path class="wire" d="M390,96 V134"/>
+  <path class="wire" d="M390,184 V222"/>
+
+  <!-- dispatch: rename -> ROB, issue queue, LSQ -->
+  <path fill="none" stroke="#37474f" stroke-width="1.5" d="M390,288 V318 M135,318 H660"/>
+  <path class="wire" d="M135,318 V346"/>
+  <path class="wire" d="M390,318 V346"/>
+  <path class="wire" d="M660,318 V346"/>
+  <text class="note" x="398" y="307">dispatch</text>
+
+  <!-- issue: issue queue -> PRF read -> units -->
+  <path class="wire" d="M390,412 V450"/>
+  <text class="note" x="398" y="428">issue</text>
+  <path class="wire" d="M320,500 V538"/>
+  <path class="wire" d="M390,500 V538"/>
+  <path class="wire" d="M460,500 V538"/>
+
+  <!-- load/store operands: PRF -> LSQ -->
+  <path class="wire" d="M490,476 H530 V380 H558"/>
+
+  <!-- LSQ <-> data RAM -->
+  <path class="wire both" d="M660,414 V450"/>
+
+  <!-- results onto the CDB -->
+  <path class="wire" d="M320,592 V632"/>
+  <path class="wire" d="M390,592 V632"/>
+  <path class="wire" d="M460,592 V632"/>
+  <path class="wire" d="M760,380 H780 V632"/>
+  <text class="note" x="774" y="560" text-anchor="end">load data</text>
+
+  <!-- CDB -> ROB: completion -->
+  <path class="wire" d="M135,634 V414"/>
+  <text class="note" x="141" y="610">mark done</text>
+
+  <!-- commit: ROB -> free list, ROB -> store queue -->
+  <path class="wire" d="M200,348 V272 H288"/>
+  <text class="note" x="206" y="302">commit: free old reg</text>
+  <path class="wire" d="M200,412 V436 H545 V400 H558"/>
+  <text class="note" x="206" y="431">commit store</text>
+
+  <!-- branch resolution from the ALU -->
+  <path class="flush" d="M290,566 H15 V20 H390 V38"/>
+  <path class="flush" d="M15,256 H288"/>
+  <text class="red" x="146" y="560">branch resolved in the ALU</text>
+  <text class="red" x="30" y="15">mispredict: redirect fetch</text>
+  <text class="red" x="24" y="250">restore checkpoint, kill younger uops</text>
+</svg>

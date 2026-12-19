@@ -11,6 +11,13 @@ are in place; the blocks in `rtl/` are being implemented. See the roadmap in
 
 ## Design
 
+![Block diagram of the processor](docs/block-diagram.svg)
+
+Instructions are fetched, decoded and renamed in order, wait in the issue queue until
+their operands are ready, execute out of order, and broadcast results on the common
+data bus. The reorder buffer retires them in program order. A mispredicted branch
+(red) redirects fetch and restores the rename checkpoint taken at that branch.
+
 | Item | Choice |
 |---|---|
 | ISA | RV32IM |
@@ -48,7 +55,7 @@ scripts/
   iss.py             reference model (in-order RV32IM simulator)
   compare_trace.py   compares core and reference traces
   bin2hex.py         program image for $readmemh
-docs/                spec, design log
+docs/                spec, design log, ISA reference, block diagram
 ```
 
 ## Running
