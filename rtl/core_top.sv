@@ -164,6 +164,7 @@ module core_top
     .in          (disp_uop),
     .cdb         (cdb),
     .br          (br),
+    .rob_head    (rob_head),
     .fu_ready    (fu_ready),
     .issue_valid (issue_valid),
     .issue_uop   (issue_uop)

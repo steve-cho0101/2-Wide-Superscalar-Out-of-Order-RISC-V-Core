@@ -25,6 +25,7 @@ make check TEST=smoke     # a program on the core vs. the reference model
 | [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 5038 |
 | [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5252 |
 | [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (without checkpoints) | 5063 |
+| [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 25363 |
 | [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv) | |
 
 ### decode_tb: is every instruction understood correctly?
@@ -128,6 +129,23 @@ It also fails if a register is handed out while still in use.
    a register freed by a commit is usable the next cycle.
 7. 5000 random cycles with out-of-order completion and in-order commit.
 
+### issue_queue_tb: wakeup and select
+
+Every cycle is checked against a model: the uops in the queue with their
+sequence number (program order), unit, sources and ready bits. Each uop's
+sequence number travels in its `pc`, so the test knows exactly which uop issued.
+
+1. After reset: empty, accepting, nothing issued.
+2. A uop that is ready on insert issues the next cycle.
+3. Wakeup: a waiting uop issues in the same cycle its source is broadcast, and
+   stays (and stays ready) while its unit is busy; a packet with
+   `writes_rd = 0` wakes nothing.
+4. Oldest first rather than lowest entry first, including across the ROB
+   wrap-around (head at 28: ROB index 30 before 1).
+5. At most one uop per unit per cycle; different units issue together.
+6. Full: 16 uops, then inserts are refused, then it drains.
+7. 5000 random cycles with a moving ROB head, busy units and random broadcasts.
+
 ### mem_model_tb: memory model
 
 At latency 1 and 5: read data arrives exactly `LATENCY` cycles after the
@@ -149,6 +167,8 @@ fails. For example:
   not cleared on reuse (8, all caught)
 - Rename: no busy bypass, state changing while stalled, a branch's CDB packet
   waking a register (9, all caught)
+- Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not
+  measured from the ROB head, a uop dropped while its unit is busy (9, all caught)
 
 When a bug slipped through, the testbench was fixed before the block was trusted.
 
