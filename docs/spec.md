@@ -31,7 +31,7 @@ All in `rtl/core_pkg.sv`.
 |---|---|---|
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
-| Issue queue | 16 entries, unified **(open)** | Its select logic is the critical path (see [Synthesis](#synthesis)): a tree select fixes most of it before splitting is needed |
+| Issue queue | 16 entries, unified | Oldest-ready select as a tree, 60 gate levels (see [Synthesis](#synthesis)); splitting per unit not needed for timing |
 | Load / store queue | 8 + 8 | Committed stores stay in the store queue until they drain to memory; up to 8 loads reading memory at once (the slot is the read's id) |
 | Branch checkpoints | 4 | Rename stalls when all are in use |
 | Branch predictor | TAGE (default), bimodal, or none | `PRED=2/1/0`; compared in [Branch prediction](#branch-prediction) |
@@ -333,7 +333,7 @@ Each block on its own (default parameters):
 | bpred (TAGE) | 3584 | 81348 | 14923 | 46 |
 | decode |  | 204 | 0 | 10 |
 | rename (with free list, 4 checkpoints) |  | 5406 | 1474 | 16 |
-| issue_queue (16) |  | 31387 | 3840 | 256 |
+| issue_queue (16) |  | 21062 | 3840 | 60 |
 | prf (64 x 32, 9 read ports) |  | 32210 | 2048 | 8 |
 | alu |  | 2403 | 155 | 24 |
 | mul |  | 7776 | 203 | 38 |
@@ -342,15 +342,15 @@ Each block on its own (default parameters):
 | cdb_arbiter |  | 486 | 2 | 19 |
 | rob (32) | 8672 | 550 | 113 | 10 |
 | perf_counters |  | 2439 | 801 | 10 |
-| **core_top** (all of the above) | 12256 | 161074 | 23943 | 338 |
+| **core_top** (all of the above) | 12256 | 152324 | 23943 | 140 |
 
 Configurations:
 
 | Block | SRAM bits | Cells | Flip-flops | Longest path (gates) |
 |---|---:|---:|---:|---:|
-| core_top, no prediction | 7648 | 76501 | 8190 | 332 |
-| core_top, bimodal | 12256 | 81612 | 9596 | 342 |
-| core_top, TAGE | 12256 | 161074 | 23943 | 338 |
+| core_top, no prediction | 7648 | 69186 | 8190 | 138 |
+| core_top, bimodal | 12256 | 75067 | 9596 | 141 |
+| core_top, TAGE | 12256 | 152324 | 23943 | 140 |
 | icache (4 KiB) | 37888 | 2319 | 392 | 13 |
 | dcache (4 KiB), 1 MSHR | 37888 | 7114 | 1440 | 27 |
 | dcache (4 KiB), 2 MSHRs | 37888 | 8752 | 1956 | 43 |
@@ -358,27 +358,28 @@ Configurations:
 
 What this shows:
 
-- **The critical path is one cycle from the LSQ to the ALU**, 338 gate levels:
-  the LSQ picks a finished load to send (about 35 levels), the CDB arbiter
+- **The critical path is one cycle from the LSQ to the ALU**, 140 gate levels:
+  the LSQ picks a finished load to send (about 30 levels), the CDB arbiter
   grants it (about 25), the issue queue wakes up on it and selects (about
-  240), the register file reads it through the CDB bypass (about 10), and the
+  45), the register file reads it through the CDB bypass (about 10), and the
   ALU computes a branch target and compares it with the prediction (about
   25), into `br_out`. Results, wakeup, select, register read and execute are
-  all in one cycle.
-- **The issue queue's select is most of it.** It looks at the 16 entries one
-  after another (a `for` loop, each step comparing with the oldest so far
-  through a 16-to-1 mux): 16 steps of about 15 levels. A tree (pairs of
-  entries, then pairs of winners: 4 rounds) gives the same choice. Tried on
-  a copy (it passes issue_queue_tb unchanged): the issue queue goes from 256
-  to 60 levels and from 31K to 21K cells, and the core's critical path from
-  338 to 137 levels. Not adopted yet.
-- **TAGE is half the core**: 81K of 161K cells, 15K flip-flops for its
+  all in one cycle; no one block dominates any more. Shortening it further
+  means a pipeline stage (between select and register read, say), which
+  costs IPC: a dependent uop could no longer issue right after its producer.
+- **It used to be 338 levels, 240 of them the issue queue's select**, which
+  looked at the 16 entries one after another (a `for` loop, each step
+  comparing with the oldest so far through a 16-to-1 mux). The select is now
+  a tree (pairs of entries, then pairs of winners: 4 rounds), which picks the
+  same entry: every `make perf` number stayed the same to the cycle. The issue
+  queue went from 256 to 60 levels and from 31K to 21K cells.
+- **TAGE is half the core**: 81K of 152K cells, 15K flip-flops for its
   tables, which have too many read ports for SRAM as written. Bimodal costs
-  5K cells over no prediction; TAGE about 80K more. An SRAM TAGE would need
+  6K cells over no prediction; TAGE about 77K more. An SRAM TAGE would need
   one read port per table: lookup and update at different times, or banked.
 - **The register file** is the next biggest (32K cells): 9 read ports of 64
   registers each. Its CDB bypass costs no measurable area, and 1 level in the
-  register file alone; with the tree select, 5 of the core's 137 levels.
+  register file alone; about 5 levels of the core's critical path.
 - **MSHRs**: 1 to 4 MSHRs adds 4.3K cells to the D-cache (+61% of its logic)
   and its longest path goes from 27 to 43 levels (the lookup compares the
   request with every MSHR). Still far below the core's critical path.

@@ -16,6 +16,28 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-20: Issue queue select as a tree
+
+Context: Synthesis (step 11) put the core's critical path at 338 gate levels,
+240 of them the issue queue's select: a `for` loop over the 16 entries, each
+step comparing an entry's age with the oldest ready one so far, so the 16
+steps chain one after another. The spec had left the unified queue open,
+to be split per unit if select limited timing.
+Options: (a) split the queue per unit (smaller selects, but entries can no
+longer go to whichever unit's queue has room); (b) an age matrix (one bit per
+pair of entries: which is older; select is then a wide AND, but the matrix
+must be updated on insert); (c) the same comparisons as a tree.
+Decision: (c). Entries meet in pairs and the older ready one goes on, for
+log2(16) = 4 rounds, each round side by side. Ages in flight are all
+different, so it picks exactly the chain's entry, and nothing else in the
+core changes. IQ_DEPTH must now be a power of two.
+Result: the issue queue went from 256 to 60 levels and from 31K to 21K cells;
+the core's critical path from 338 to 140 levels, now spread over the LSQ,
+CDB arbiter, wakeup and select, register read and ALU. Every `make perf`
+number is the same to the cycle (25 configurations), issue_queue_tb passes
+unchanged, 240 random programs pass, and 7 planted bugs in the tree are all
+caught by issue_queue_tb.
+
 ## 2026-12-20: Synthesis with Yosys to generic gates; SRAM as a what-if
 
 Context: Step 11: what do the IPC features cost in area and timing? Yosys
@@ -39,7 +61,7 @@ check: 338 levels, about 240 of them the issue queue's select, which walks
 its 16 entries one after another. A tree select (4 rounds of pairwise
 "older ready entry wins"), tried on a copy, passes issue_queue_tb and cuts
 the issue queue to 60 levels and 21K cells (from 256 and 31K), and the core to
-137 levels. TAGE is half the core (81K of 161K cells): its tables have 8-9
+137 levels (adopted: see the next entry). TAGE is half the core (81K of 161K cells): its tables have 8-9
 read ports as written, so they stay flip-flops. 1 to 4 D-cache MSHRs adds 4.3K
 cells and 16 levels to the D-cache. The multiplier stage (38 levels) and the
 PRF bypass (no area, 5 levels on the critical path) are cheap.

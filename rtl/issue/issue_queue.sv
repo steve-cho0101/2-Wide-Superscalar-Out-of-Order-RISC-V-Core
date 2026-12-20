@@ -9,6 +9,8 @@
 //   [x] select: for each unit, the oldest ready entry whose unit has fu_ready set
 //       (age by ROB index relative to the ROB head, or an age matrix)
 //       -> ROB index relative to the ROB head
+//   [x] select as a tree (log2(IQ_DEPTH) rounds), not a chain over the entries:
+//       the chain was most of the core's critical path (see the design log)
 //   [x] misprediction: drop entries younger than the branch (by ROB index);
 //       a correct prediction needs nothing
 //   [x] in_ready = at least one free entry
@@ -40,6 +42,8 @@ module issue_queue
 );
 
   localparam int IQ_W = $clog2(IQ_DEPTH);      // 4 bits for 16 entries
+
+  initial if ((1 << IQ_W) != IQ_DEPTH) $fatal(1, "issue_queue: IQ_DEPTH must be a power of two (the select tree)");
 
   // Not a FIFO: uops leave in any order, so a new one goes into any free entry.
   logic            valid [IQ_DEPTH];
@@ -82,18 +86,44 @@ module issue_queue
   // ---- Select: oldest ready entry for each unit ---------------------------------------
   // Age is the ROB index minus the ROB head, in ROB_W bits, so it wraps like the ROB:
   // with the head at 28, ROB index 1 has age 5 and is younger than index 30 (age 2).
+  //
+  // A tournament: entries 0 and 1, 2 and 3, ... meet in pairs, and the older of
+  // the ready ones goes on; then the winners meet in pairs, and so on, for
+  // log2(IQ_DEPTH) rounds. Every match in a round happens side by side, so the
+  // depth is 4 compare-and-mux steps for 16 entries, where walking the entries
+  // one after another took 16. Ages in flight are all different (different ROB
+  // indices), so the winner is the same as the chain's.
+  logic            t_v   [IQ_W+1][IQ_DEPTH];     // round r, match n: a ready entry won
+  rob_idx_t        t_age [IQ_W+1][IQ_DEPTH];     // ... its age
+  logic [IQ_W-1:0] t_idx [IQ_W+1][IQ_DEPTH];     // ... and which entry it is
+
   always_comb begin
     for (int i = 0; i < IQ_DEPTH; i++) age[i] = ent[i].rob_idx - rob_head;
 
     for (int f = 0; f < NUM_FUS; f++) begin
-      issue_valid[f] = 1'b0;
-      pick[f]        = '0;
-      for (int i = 0; i < IQ_DEPTH; i++)
-        if (valid[i] && rdy1[i] && rdy2[i] && ent[i].d.fu == fu_t'(f)
-            && (!issue_valid[f] || age[i] < age[pick[f]])) begin
-          issue_valid[f] = 1'b1;
-          pick[f]        = IQ_W'(i);
-        end
+      // Round 0: every entry stands alone
+      for (int i = 0; i < IQ_DEPTH; i++) begin
+        t_v  [0][i] = valid[i] && rdy1[i] && rdy2[i] && ent[i].d.fu == fu_t'(f);
+        t_age[0][i] = age[i];
+        t_idx[0][i] = IQ_W'(i);
+      end
+      // Rounds 1..IQ_W: match n of round r is between matches 2n and 2n+1 of round r-1
+      for (int r = 1; r <= IQ_W; r++)
+        for (int n = 0; n < IQ_DEPTH; n++)
+          if (n < (IQ_DEPTH >> r)) begin
+            logic right;                          // the odd side wins
+            right = t_v[r-1][2*n+1] &&
+                    (!t_v[r-1][2*n] || t_age[r-1][2*n+1] < t_age[r-1][2*n]);
+            t_v  [r][n] = t_v[r-1][2*n] || t_v[r-1][2*n+1];
+            t_age[r][n] = right ? t_age[r-1][2*n+1] : t_age[r-1][2*n];
+            t_idx[r][n] = right ? t_idx[r-1][2*n+1] : t_idx[r-1][2*n];
+          end else begin                          // no match here: unused
+            t_v  [r][n] = 1'b0;
+            t_age[r][n] = '0;
+            t_idx[r][n] = '0;
+          end
+      issue_valid[f] = t_v  [IQ_W][0];
+      pick[f]        = t_idx[IQ_W][0];
       issue_uop[f]            = ent[pick[f]];
       issue_uop[f].prs1_ready = 1'b1;           // true by the time it issues
       issue_uop[f].prs2_ready = 1'b1;

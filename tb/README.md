@@ -529,7 +529,10 @@ fails. For example:
 - Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not
   measured from the ROB head, a uop dropped while its unit is busy (9, all caught).
   Mispredictions: no kill, older uops killed, no wrap, entry 0 never
-  killed (4, all caught)
+  killed (4, all caught). The select as a tree: the younger entry winning a
+  match, the odd side winning only when the even one is not ready, a
+  non-ready entry winning, the winner's ready bit or age not carried up, one
+  round short, ages not measured from the ROB head (7, all caught)
 
 ## Writing a new unit testbench
 
