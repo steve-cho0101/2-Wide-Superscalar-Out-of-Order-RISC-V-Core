@@ -43,6 +43,7 @@ Details: [docs/spec.md](docs/spec.md). Decisions and their reasons:
 rtl/
   core_pkg.sv        parameters and types shared by every block
   core_top.sv        connects the blocks
+  perf_counters.sv   where the cycles go: commit and dispatch slots by cause
   frontend/          fetch, decode, branch predictor, return address stack
   rename/            rename (RAT, busy table, checkpoints), free list
   issue/             issue queue
@@ -52,7 +53,7 @@ rtl/
   soc/               core + memory model (configurable latency) + test exit address
 tb/
   README.md          what each testbench checks
-  tb_top.sv          runs a program, writes the commit trace
+  tb_top.sv          runs a program, writes the commit trace, prints the counters
   unit/              unit testbenches
 sw/
   common/            linker script, C startup
@@ -60,6 +61,7 @@ sw/
 scripts/
   iss.py             reference model (in-order RV32IM simulator)
   compare_trace.py   compares core and reference traces
+  perf_table.py      IPC and stall tables over programs, latencies, predictors
   bin2hex.py         program image for $readmemh
 docs/                spec, design log, ISA reference, block diagram
 ```
@@ -77,7 +79,11 @@ make iss   TEST=smoke   # run it on the reference model
 make check TEST=smoke   # both, then compare the traces
 make test               # check every program
 make unit  UNIT=alu     # unit test
+make perf               # IPC and stall tables (latency 1 and 5, every predictor)
 ```
+
+Each run ends with the performance counters: IPC, mispredictions, and where
+the commit and dispatch slots went (see [Performance](docs/spec.md#performance)).
 
 Every retired instruction is written as one trace line:
 `<pc> <insn> [x<rd>=<value>] [mem[<addr>]=<data>]`. The core is correct on a

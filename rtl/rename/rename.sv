@@ -63,7 +63,11 @@ module rename
   input  preg_t       commit_prd,
 
   // Drop everything not committed (a load-ordering violation at the ROB head)
-  input  logic        flush
+  input  logic        flush,
+
+  // Why the instruction offered is held (for the performance counters)
+  output logic        stall_preg,  // it writes rd and no register is free
+  output logic        stall_ckpt   // a branch or jump, and no checkpoint is free
 );
 
   preg_t rat  [NUM_AREGS];        // x0..x31 -> physical register holding its newest value
@@ -101,6 +105,8 @@ module rename
   assign is_ctrl    = in.is_branch || in.is_jal || in.is_jalr;
   assign do_ckpt    = fire && is_ctrl;
   assign recover    = br.valid && br.mispredict;
+  assign stall_preg = in_valid && in.writes_rd && !fl_can_alloc;
+  assign stall_ckpt = in_valid && is_ctrl && !ckpt_free;
 
   always_comb begin
     ckpt_free = 1'b0;

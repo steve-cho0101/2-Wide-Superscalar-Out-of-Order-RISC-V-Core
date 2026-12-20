@@ -78,6 +78,7 @@ module core_top
   logic [SQ_W-1:0] sq_tail;
   logic       lsq_alloc_ready;
   logic       iq_in_ready;
+  logic       stall_preg, stall_ckpt;
 
   // issue -> units (indexed by fu_t)
   logic [NUM_FUS-1:0] fu_ready, issue_valid;
@@ -184,7 +185,9 @@ module core_top
     .commit_free_preg  (commit_uop.prd_old),
     .commit_rd         (commit_uop.d.rd),
     .commit_prd        (commit_uop.prd),
-    .flush             (flush)
+    .flush             (flush),
+    .stall_preg        (stall_preg),
+    .stall_ckpt        (stall_ckpt)
   );
 
   // ---------------------------------------------------------------------------
@@ -355,6 +358,38 @@ module core_top
   // The oldest load is always the LSQ's oldest, so its violation bit applies
   assign flush     = commit_valid && commit_uop.d.is_load && load_violation;
   assign commit_ok = commit_valid && !flush;
+
+  // ---------------------------------------------------------------------------
+  // Performance counters (read by tb_top)
+  // ---------------------------------------------------------------------------
+  // The ROB is empty when head and tail meet and it is not full
+  logic           rob_empty;
+  logic [ROB_W:0] rob_count;
+  perf_t          perf;
+  assign rob_empty = (rob_head == rob_tail) && rob_alloc_ready;
+  assign rob_count = (rob_head == rob_tail) ? (rob_alloc_ready ? '0 : (ROB_W+1)'(ROB_DEPTH))
+                                            : {1'b0, rob_idx_t'(rob_tail - rob_head)};
+
+  perf_counters u_perf (
+    .clk               (clk),
+    .rst               (rst),
+    .disp_fire         (disp_fire),
+    .recover           (mispredict || flush),
+    .r_valid           (r_valid),
+    .r_is_load         (r_uop.d.is_load),
+    .rob_ready         (rob_alloc_ready),
+    .iq_ready          (iq_in_ready),
+    .d_valid           (d_valid),
+    .stall_preg        (stall_preg),
+    .stall_ckpt        (stall_ckpt),
+    .rob_empty         (rob_empty),
+    .rob_count         (rob_count),
+    .commit_ok         (commit_ok),
+    .flush             (flush),
+    .head              (commit_uop),
+    .commit_mispredict (commit_br_mispredict),
+    .perf              (perf)
+  );
 
   always_comb begin
     trace           = '0;

@@ -42,6 +42,10 @@ Besides the trace comparison, [tb_top](tb_top.sv) checks every cycle that:
 - with the ROB empty, the free list has nothing handed out and no checkpoint
   is taken (nothing leaked by a flush or a misprediction)
 
+and at the end that the performance counters agree with it: as many commits
+counted as lines in the trace, and the commit-slot and dispatch-slot buckets
+each adding up to the cycle count.
+
 With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
 PRED=1`). About 10 flushes and many mispredictions per program. The first seed
@@ -59,7 +63,7 @@ input or between stages fails 20 of 20 (only through the CDB check); not
 killing its stalled last stage fails 4 of 20. A dropped load read not ignored
 fails 0 of 20 at latency 1 and 5: the answer always arrives before the
 refetched code can reuse the load's slot. It matters once caches give loads
-and fetches different latencies, and belongs in lsq_tb.
+and fetches different latencies; lsq_tb test 8 catches it.
 
 ## Unit testbenches
 
@@ -298,7 +302,9 @@ mispredicted), which the predictor trains on.
 Every cycle is checked against a model: a RAT, a retirement RAT, busy bits, a
 queue for the free list, the four checkpoints, and the in-flight instructions
 in order, whose `prd_old` is freed at commit. It also fails if a register is
-handed out while still in use. The testbench plays the ROB: each instruction
+handed out while still in use, and checks the two stall outputs (no free
+register, no free checkpoint) that the performance counters use. The
+testbench plays the ROB: each instruction
 gets the next ROB index, `rob_head` is the oldest in flight, and branches
 resolve in any order. On a misprediction the model drops every younger
 instruction, puts its registers back at the front of the free list, and

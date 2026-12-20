@@ -16,6 +16,31 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-19: Performance counters count slots, not events
+
+Context: Step 8 asks for stalls by cause. Counting events (cycles the ROB is
+full, cycles the issue queue is full, ...) double-counts: in one cycle the
+ROB can be full, the issue queue full and the head waiting on a load, and
+the counts no longer say what to fix.
+Options: (a) one counter per event, overlapping; (b) give each cycle exactly
+one cause, top-down style, from one point in the pipeline; (c) the same from
+two points.
+Decision: (c). The commit slot (what the ROB head is waiting for) says which
+instructions are slow; the dispatch slot (which resource is out, taken from
+the back of the pipeline first: ROB, issue queue, load/store queue, then
+rename's free register or checkpoint) says what ran out. Each set adds up to
+the cycle count, which tb_top checks, so a cause cannot be lost or counted
+twice. Rename got two outputs (no free register, no free checkpoint): the
+only causes core_top could not see. The counters are in the RTL rather than
+in the testbench, so they can be read through CSRs later and counted in
+synthesis. The cycle count now ends when the store to TOHOST commits (it used
+to end at halt, a few cycles later), so committed instructions match the
+trace exactly; IPC moved by less than 0.5%.
+Result: at latency 1 the core commits 90 to 99.5% of cycles on the branchy
+programs; `isa_edge` runs out of checkpoints behind its divides (31% of
+dispatch slots); at latency 5 fetch leaves 78% of dispatch slots empty. See
+spec.md, Performance.
+
 ## 2026-12-19: TAGE for branch direction, trained at commit
 
 Context: A 2-bit counter per branch learns only each branch's usual

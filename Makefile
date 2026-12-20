@@ -10,6 +10,8 @@
 #   make test                 check every program
 #   make check TEST=rand_7    a random program (scripts/gen_random.py, seed 7)
 #   make random N=100         random programs with seeds START..START+N-1 (START=1)
+#   make perf                 IPC and stall tables for every program, latency 1 and 5,
+#                             each predictor (scripts/perf_table.py)
 #   make unit UNIT=alu        run tb/unit/alu_tb.sv
 #   make clean
 
@@ -43,7 +45,7 @@ TESTS  := $(sort $(basename $(notdir $(wildcard sw/tests/*.S sw/tests/*.c))))
 CFLAGS := -march=rv32im_zicsr -mabi=ilp32 -O2 -nostdlib -nostartfiles -ffreestanding \
           -mno-relax -T sw/common/link.ld
 
-.PHONY: all lint sw sim iss check test random unit clean
+.PHONY: all lint sw sim iss check test random perf unit clean
 .SECONDARY:
 
 all: lint
@@ -118,6 +120,9 @@ test:
 
 random:
 	$(PYTHON) scripts/run_random.py --start $(START) --count $(N) --latency $(MEM_LATENCY) --pred $(PRED)
+
+perf:
+	$(PYTHON) scripts/perf_table.py
 
 clean:
 	rm -rf $(BUILD) wave.vcd

@@ -195,4 +195,32 @@ package core_pkg;
     word_t mem_wdata;
   } commit_trace_t;
 
+  // Performance counters (perf_counters.sv). Each cycle goes into exactly one
+  // c_* bucket (what the commit slot did) and one d_* bucket (what the
+  // dispatch slot did), so each set adds up to cycles.
+  typedef logic [31:0] count_t;
+  typedef struct packed {
+    count_t cycles;
+    // Events
+    count_t loads, stores;        // committed
+    count_t branches;             // committed branches and jumps
+    count_t mispredicts;          // ... that had been mispredicted
+    count_t flushes;              // load-ordering violations
+    count_t rob_occ;              // sum over cycles of entries in the ROB
+    // Commit slot
+    count_t c_commit;             // an instruction committed
+    count_t c_flush;              // the head is a violated load: flushed
+    count_t c_empty;              // the ROB is empty
+    count_t c_load, c_store;      // the head is waiting: for a load's value,
+    count_t c_mul, c_div, c_alu;  // a store's address, or a result
+    // Dispatch slot
+    count_t d_disp;               // an instruction went into the ROB (right path or not)
+    count_t d_recover;            // a misprediction or flush this cycle
+    count_t d_rob, d_iq;          // the ROB, the issue queue,
+    count_t d_lq, d_sq;           // the load queue or the store queue is full
+    count_t d_preg, d_ckpt;       // rename: no free register, no free checkpoint
+    count_t d_refill;             // nothing to dispatch since a redirect
+    count_t d_fetch;              // nothing to dispatch otherwise (instruction memory)
+  } perf_t;
+
 endpackage

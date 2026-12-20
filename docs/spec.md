@@ -119,16 +119,85 @@ With more requests in flight (or caches), the next PC must be chosen before the
 instruction arrives: that needs a BTB lookup by PC for every taken
 control instruction, and then the history only knows the branches the BTB knows.
 
-Results at memory latency 1 (mispredictions per 1000 instructions, and IPC):
+Results at memory latency 1 (mispredictions per 1000 instructions, and IPC;
+`make perf`):
 
 | Program | None | Bimodal | TAGE |
 |---|---|---|---|
-| `sum` | 220.5 / 0.507 | 13.6 / 0.930 | 13.6 / 0.930 |
+| `sum` | 220.5 / 0.509 | 13.6 / 0.934 | 13.6 / 0.934 |
 | `bp_patterns` (loop exits, repeating and correlated branches) | 163.0 / 0.605 | 65.5 / 0.792 | 1.2 / 0.995 |
-| `bp_sort` (insertion sort, binary search, recursive calls) | 150.2 / 0.589 | 27.8 / 0.861 | 17.3 / 0.905 |
+| `bp_sort` (insertion sort, binary search, recursive calls) | 150.2 / 0.589 | 27.8 / 0.862 | 17.3 / 0.905 |
 
 At latency 5, fetch limits IPC to about 0.2 whatever the predictor (one request
 in flight, five cycles each): `bp_patterns` goes 0.172 / 0.188 / 0.200.
+
+## Performance
+
+`rtl/perf_counters.sv` counts, every cycle, what the commit slot did and what
+the dispatch slot did (one instruction each per cycle), so each set of
+counters adds up to the cycle count:
+
+- **Commit slot**: an instruction committed; a flush; the ROB was empty; or the
+  head was not done yet, by kind: load, store (waiting for its address),
+  multiply, divide, other (ALU). This says which instructions are slow.
+- **Dispatch slot**: an instruction went into the ROB (right path or not); a
+  misprediction or flush cycle; nothing to dispatch since a redirect (refill);
+  nothing to dispatch otherwise (fetch: waiting for instruction memory); or
+  the instruction was held, by the first full resource from the back: ROB,
+  issue queue, load or store queue, then rename (no free register, no free
+  checkpoint). This says which resource runs out.
+
+They also count loads, stores, branches, mispredictions, flushes and ROB
+occupancy. tb_top prints them as they were when the program's store to TOHOST
+committed (so the cycle count ends there, and the committed count equals the
+trace), checks that both sets add up to the cycles, and prints a `PERF` line
+that `scripts/perf_table.py` (`make perf`) collects into the tables below.
+
+IPC:
+
+| Program | Instructions | lat 1, none | lat 1, bimodal | lat 1, TAGE | lat 5, none | lat 5, bimodal | lat 5, TAGE |
+|---|---|---|---|---|---|---|---|
+| `sum` | 440 | 0.509 | 0.934 | 0.934 | 0.163 | 0.197 | 0.197 |
+| `bp_patterns` | 13836 | 0.605 | 0.792 | 0.995 | 0.172 | 0.188 | 0.200 |
+| `bp_sort` | 14997 | 0.589 | 0.862 | 0.905 | 0.174 | 0.194 | 0.196 |
+| `isa_edge` | 168 | 0.404 | 0.403 | 0.403 | 0.194 | 0.197 | 0.197 |
+| `mem_order` | 116 | 0.425 | 0.487 | 0.487 | 0.183 | 0.194 | 0.194 |
+
+Where the cycles go with TAGE at latency 1 (% of cycles; blank is zero):
+
+| Program | commit | ROB empty | head: load | store | mul | div | alu | flush |
+|---|---|---|---|---|---|---|---|---|
+| `sum` | 93.4 | 1.9 | 1.3 |  | 1.3 |  | 2.1 |  |
+| `bp_patterns` | 99.5 | 0.2 | 0.0 |  |  |  | 0.2 |  |
+| `bp_sort` | 90.5 | 2.2 | 3.9 | 1.0 | 0.0 |  | 2.3 |  |
+| `isa_edge` | 40.3 | 0.7 | 2.2 |  | 0.5 | 55.9 | 0.5 |  |
+| `mem_order` | 48.7 | 17.2 | 23.5 | 3.8 |  |  | 1.7 | 5.0 |
+
+| Program | dispatch | recovery | refill | fetch | ROB full | no checkpoint |
+|---|---|---|---|---|---|---|
+| `sum` | 95.8 | 1.3 | 2.5 | 0.4 |  |  |
+| `bp_patterns` | 99.6 | 0.1 | 0.2 | 0.0 |  |  |
+| `bp_sort` | 95.2 | 1.6 | 3.2 | 0.0 |  |  |
+| `isa_edge` | 48.0 | 0.2 | 0.5 | 0.5 | 20.1 | 30.7 |
+| `mem_order` | 80.3 | 6.3 | 12.6 | 0.8 |  |  |
+
+(The issue queue, load queue, store queue and free list never filled; their
+columns are left out.)
+
+What this shows:
+
+- At latency 1 the core is near its limit of one instruction per cycle; what
+  is lost goes mostly to mispredictions (recovery plus refill: 4.8% of
+  `bp_sort`'s cycles) and to loads at the ROB head.
+- `isa_edge` waits on the divider for 56% of its cycles. Behind a chain of
+  divides, the four checkpoints run out before the ROB does (31% of dispatch
+  slots): more checkpoints would let more instructions in, but they would
+  only wait for the same divides.
+- At latency 5 about 78% of dispatch slots find nothing to dispatch: fetch
+  has one request in flight, so it delivers one instruction every five
+  cycles. The ROB holds about one instruction, and the head waits for its own
+  execution (25 to 40% "alu" at the commit slot). This is what an I-cache and
+  more fetches in flight (roadmap step 9) are for.
 
 ## Recovery
 
@@ -173,8 +242,9 @@ and an IPC comparison with the conservative version.
    (ALU, divider, free list, LSQ).
 4. **Programs**: hand-written assembly for specific hazards, C programs for
    coverage, then randomly generated programs (`scripts/gen_random.py`; `make random N=100`).
-5. **Performance counters**: cycles, retired, mispredictions, CDB conflicts, stalls
-   by cause. Report IPC per program.
+5. **Performance counters**: where each cycle's commit and dispatch slot went,
+   plus mispredictions and flushes; IPC tables with `make perf` (see
+   [Performance](#performance)).
 
 ## Roadmap
 
@@ -189,7 +259,7 @@ and an IPC comparison with the conservative version.
   - [x] B2. TAGE
   - [x] C. Measure: mispredictions and IPC for none / bimodal / TAGE (see [Branch prediction](#branch-prediction))
 - [x] 7. Multiplier and divider (done before step 6: `sum` and `isa_edge` need them)
-- [ ] 8. Random-program tests; performance counters and IPC table
+- [x] 8. Random-program tests; performance counters and IPC table
 - [ ] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
 - [ ] 10. Non-blocking D-cache (MSHRs) (stretch)
 - [ ] 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost

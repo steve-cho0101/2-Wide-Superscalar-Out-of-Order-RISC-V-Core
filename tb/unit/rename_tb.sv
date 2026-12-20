@@ -3,10 +3,11 @@
 // make unit UNIT=rename
 //
 // Every cycle goes through step(), which drives the inputs and checks the
-// handshake and every renamed field against a model: a RAT, a retirement RAT,
-// busy bits, a queue for the free list, the checkpoints, and the in-flight
-// instructions in program order (commit frees their prd_old). The model also
-// fails if a register is handed out while still in use.
+// handshake, the stall reasons and every renamed field against a model: a
+// RAT, a retirement RAT, busy bits, a queue for the free list, the
+// checkpoints, and the in-flight instructions in program order (commit frees
+// their prd_old). The model also fails if a register is handed out while
+// still in use.
 //
 // It plays the ROB too: each instruction gets the next ROB index (rob_tail),
 // rob_head is the oldest in flight, and at most ROB_DEPTH are in flight.
@@ -55,6 +56,7 @@ module rename_tb;
   areg_t       commit_rd;
   preg_t       commit_prd;
   logic        flush;
+  logic        stall_preg, stall_ckpt;
 
   rename dut (
     .clk               (clk),
@@ -73,7 +75,9 @@ module rename_tb;
     .commit_free_preg  (commit_free_preg),
     .commit_rd         (commit_rd),
     .commit_prd        (commit_prd),
-    .flush             (flush)
+    .flush             (flush),
+    .stall_preg        (stall_preg),
+    .stall_ckpt        (stall_ckpt)
   );
 
   int errors = 0;
@@ -235,6 +239,10 @@ module rename_tb;
     checks++;
     if (out_valid !== (iv && go))  fail($sformatf("out_valid=%0d, expected %0d", out_valid, iv && go));
     if (in_ready  !== (ordy_e && go)) fail($sformatf("in_ready=%0d, expected %0d", in_ready, ordy_e && go));
+    if (stall_preg !== (iv && d.writes_rd && !had_free))
+      fail($sformatf("stall_preg=%0d, expected %0d", stall_preg, iv && d.writes_rd && !had_free));
+    if (stall_ckpt !== (iv && ctl && ckf < 0))
+      fail($sformatf("stall_ckpt=%0d, expected %0d", stall_ckpt, iv && ctl && ckf < 0));
     if (iv && go && ctl && out.ckpt_id !== ckpt_id_t'(ckf))
       fail($sformatf("checkpoint %0d, expected %0d (the lowest free)", out.ckpt_id, ckf));
     if (iv && go) begin
