@@ -68,16 +68,16 @@ and fetches different latencies, and belongs in lsq_tb.
 | [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (with prediction) | 25834 |
 | [bpred_tb](unit/bpred_tb.sv) | [bpred](../rtl/frontend/bpred.sv) (bimodal and TAGE) | 91599 |
 | [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
-| [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2054 |
+| [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2063 |
 | [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
 | [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 5155 |
-| [mul_tb](unit/mul_tb.sv) | [mul](../rtl/execute/mul.sv) | 24797 |
-| [div_tb](unit/div_tb.sv) | [div](../rtl/execute/div.sv) | 275515 |
+| [mul_tb](unit/mul_tb.sv) | [mul](../rtl/execute/mul.sv) | 24452 |
+| [div_tb](unit/div_tb.sv) | [div](../rtl/execute/div.sv) | 275653 |
 | [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 5038 |
 | [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5405 |
-| [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (without checkpoints) | 5063 |
-| [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 25363 |
-| [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 101742 |
+| [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (with checkpoints) | 20162 |
+| [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 25483 |
+| [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 108813 |
 | [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv) | |
 
 ### fetch_tb: the right instructions, in order
@@ -186,6 +186,12 @@ depend on encoding by hand.
    (for example SRA through sign extension), so the two cannot share a bug.
 5. The handshake: back-to-back ops give one result per cycle in order; a result
    held while the CDB is busy is not lost or changed, and nothing new gets in.
+6. Misprediction: a uop arriving as a branch mispredicts is dropped if it is
+   younger (by ROB index from the head, across the wrap from 31 to 0), and kept
+   if older or if the branch was predicted right; a dropped branch does not
+   resolve. Then with `br_out` fed back to `br_in`, as in the core: a
+   mispredicting branch followed at once by a younger uop (dropped) or an
+   older one (kept).
 
 Every operation also checks that the result carries its own `prd` and
 `rob_idx`, and that `br_out` lasts exactly one cycle.
@@ -232,7 +238,12 @@ result the CDB does not take must stay unchanged.
 3. CDB stall with the pipeline full: it holds, refuses input, loses nothing.
 4. Flush with the pipeline full, and with an input in the same cycle: nothing
    comes out afterwards.
-5. 5000 random cycles of input, CDB stalls and flushes, then a reset mid-work.
+5. Misprediction with the pipeline full: the branch before the first, second or
+   third multiply in flight, or after all of them (the older ones come out as
+   usual); with the last stage stalled; with an input in the same cycle; a
+   correct branch drops nothing; ROB indices wrapping from 31 to 0.
+6. 5000 random cycles of input, CDB stalls, flushes and branches, then a reset
+   mid-work.
 
 ### div_tb: the iterative divider
 
@@ -248,7 +259,10 @@ must be high only when idle or when the result leaves that cycle.
 2. Back to back: a new operation starts in the cycle the result leaves.
 3. CDB stall: the result waits and nothing new is taken.
 4. Flush while busy, while done, and in the cycle an operation is taken.
-5. 20000 random cycles with CDB stalls and flushes, 3000 more random
+5. Misprediction: a younger operation is dropped while busy, while done and
+   waiting, and in the cycle it is taken; an older one finishes; a result
+   leaving in that cycle still leaves; a correct branch drops nothing.
+6. 20000 random cycles with CDB stalls, flushes and branches, 3000 more random
    operations back to back, then a reset mid-operation.
 
 ### cdb_arbiter_tb: one result per cycle, fairly
@@ -279,11 +293,17 @@ mispredicted), which the predictor trains on.
    head's.
 6. 5000 random cycles of allocates, completions, stores and branches.
 
-### rename_tb: register renaming (step-3 half, no checkpoints)
+### rename_tb: register renaming and checkpoints
 
-Every cycle is checked against a model: a RAT, busy bits, a queue for the free
-list, and the in-flight instructions in order, whose `prd_old` is freed at commit.
-It also fails if a register is handed out while still in use.
+Every cycle is checked against a model: a RAT, a retirement RAT, busy bits, a
+queue for the free list, the four checkpoints, and the in-flight instructions
+in order, whose `prd_old` is freed at commit. It also fails if a register is
+handed out while still in use. The testbench plays the ROB: each instruction
+gets the next ROB index, `rob_head` is the oldest in flight, and branches
+resolve in any order. On a misprediction the model drops every younger
+instruction, puts its registers back at the front of the free list, and
+restores the RAT saved after the branch. As in the core, nothing is renamed in
+a mispredict or flush cycle.
 
 1. A dependency chain: the consumer reads the producer's new register, not ready yet.
 2. `add x3, x3, x3`: the sources read x3's old register.
@@ -293,7 +313,17 @@ It also fails if a register is handed out while still in use.
 5. Dispatch stalled: nothing changes, and the same register is offered again.
 6. Free list empty: instructions that write a register stall, others pass, and
    a register freed by a commit is usable the next cycle.
-7. 5000 random cycles with out-of-order completion and in-order commit.
+7. Misprediction: the RAT is as it was after the branch, and the wrong path's
+   registers are handed out again; after a `jal x1` mispredicts, x1 is the
+   jal's own register; a correct prediction changes nothing.
+8. Checkpoints, with ROB indices wrapping from 31 to 0: four in use, a fifth
+   branch stalls (also in the cycle one is released) while other instructions
+   pass; a misprediction frees its own checkpoint and the younger ones but not
+   the older one.
+9. Flush: the RAT comes from the retirement RAT, the free list restarts from
+   the last commit, nothing is busy, every checkpoint is free.
+10. 20000 random cycles with out-of-order completion and resolution, in-order
+    commit, branches, jumps, mispredictions (about 800) and flushes.
 
 ### issue_queue_tb: wakeup and select
 
@@ -310,15 +340,22 @@ sequence number travels in its `pc`, so the test knows exactly which uop issued.
    wrap-around (head at 28: ROB index 30 before 1).
 5. At most one uop per unit per cycle; different units issue together.
 6. Full: 16 uops, then inserts are refused, then it drains.
-7. 5000 random cycles with a moving ROB head, busy units and random broadcasts.
+7. Misprediction: the uops younger than the branch go (by ROB index from the
+   head, across the wrap), older ones stay and still issue; one issuing in that
+   very cycle still goes to its unit; a correct branch drops nothing.
+8. 5000 random cycles with a moving ROB head, busy units, random broadcasts
+   and branches.
 
-### lsq_tb: loads, stores, speculation and flushes
+### lsq_tb: loads, stores, speculation, flushes and mispredictions
 
 The testbench plays dispatch (a program of loads and stores), issue (each op
 executes some cycles after dispatch, in any order, so loads often run ahead of
 older stores), the ROB (commits the oldest op once its CDB packet is seen; a
-violated load at the head is flushed and the program dispatched again from it)
-and memory (random latency, not always ready). It keeps a golden memory, bytes
+violated load at the head is flushed and the program dispatched again from it),
+branches (now and then one between two ops in flight mispredicts: every op
+after it is dropped and dispatched again, sometimes replaced by other ops, as
+the right path differs from the wrong one) and memory (random latency, not
+always ready). It keeps a golden memory, bytes
 updated as stores commit, and checks:
 
 - every committed load has the golden value (a stale load that is not flushed fails)
@@ -329,6 +366,8 @@ updated as stores commit, and checks:
   stores send `writes_rd = 0`
 - `commit_store_addr` / `data`, `lq_tail` / `sq_tail`, at most one read in flight
 - a dispatch or execute in a flush cycle is ignored (driven on purpose)
+- after a misprediction, `lq_tail` / `sq_tail` are back at the first dropped
+  load / store, and no CDB packet comes for a dropped op
 - no deadlock: something commits at least every 300 cycles
 
 1. Forwarding from a store still in the store queue: no memory read.
@@ -340,7 +379,11 @@ updated as stores commit, and checks:
 5. An unknown older store hidden by a younger store that covers the load: no flush.
 6. `lb` / `lbu` / `lh` / `lhu` / `lw` at every offset, with the sign bits set.
 7. A full store queue refuses stores and still takes loads.
-8. Two random programs of 3000 ops (about 30 flushes each), with a reset between.
+8. A misprediction while a load's read is in flight (latency 7): the slot is
+   taken by a load from another address before the old answer arrives, which
+   must be dropped.
+9. Two random programs of 3000 ops (about 40 flushes and 110 mispredictions
+   each), with a reset between.
 
 ### mem_model_tb: memory model
 
@@ -356,28 +399,40 @@ putting deliberate bugs into its block, one at a time, and confirming that it
 fails. For example:
 
 - ALU: SRA without `$signed`, signed BLTU, `jalr` keeping bit 0, `br_out`
-  lasting two cycles (10 bugs, all caught)
+  lasting two cycles (10 bugs, all caught). Mispredictions: no input kill, a
+  dropped branch still resolving, older uops killed, no wrap (4, all caught)
 - Free list: no lap bit, checkpoint ignoring the `jalr`'s allocation, restore
   ignored (6, all caught)
 - ROB: no lap-bit fix for a wrapped branch, a store committing early, `done`
   not cleared on reuse (8, all caught)
 - Rename: no busy bypass, state changing while stalled, a branch's CDB packet
-  waking a register (9, all caught)
+  waking a register (9, all caught). Checkpoints: RAT or free-list head not
+  restored, younger checkpoints not freed, ages compared without the wrap, a
+  correct prediction not releasing, a jump's rd missing from the checkpoint, no
+  stall without a free checkpoint, a flush keeping checkpoints (13, all caught)
 - Fetch: requesting past a branch, `jalr` not treated as a jump, wrong-path
   answer not dropped, room check forgetting the request in flight (12, all caught)
 - LSQ: no forwarding, skipped stores not recorded, a violation without an
   overlap, completed stores not searched, a flushed read not dropped, a load
   leaving at its CDB packet instead of at commit (15, 14 caught; the one left,
   "no drain when the store queue is full", cannot matter with one read in
-  flight)
+  flight). Mispredictions: a tail not moved back, a dropped load's read (in
+  flight or sent that cycle) not ignored, ages compared without the wrap (6,
+  all caught)
 - Multiplier: `mulhsu` with the wrong operand signed, `mulhu` taking the low
   half, no sign extension, input taken during a CDB stall, a flush that keeps a
-  stage, only two stages (11, all caught)
+  stage, only two stages (11, all caught). Mispredictions: no kill at the
+  input, between stages, or in a stalled stage (6, all caught)
 - Divider: a divide by zero negated, the remainder taking the quotient's sign,
   `divu` done signed, 31 steps instead of 32, no extra compare bit, a result
-  leaving without the CDB, a flush ignored (12, all caught)
+  leaving without the CDB, a flush ignored (12, all caught). Mispredictions:
+  a younger operation not dropped while busy, while done, or when taken that
+  cycle; the kill checking the old operation instead of the one being taken
+  (4, all caught)
 - Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not
-  measured from the ROB head, a uop dropped while its unit is busy (9, all caught)
+  measured from the ROB head, a uop dropped while its unit is busy (9, all caught).
+  Mispredictions: no kill, older uops killed, no wrap, entry 0 never
+  killed (4, all caught)
 
 ## Writing a new unit testbench
 

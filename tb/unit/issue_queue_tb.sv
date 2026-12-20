@@ -14,7 +14,11 @@
 //   4. Oldest first, including across the ROB wrap-around, not lowest entry first
 //   5. At most one uop per unit per cycle; different units issue together
 //   6. Full: 16 uops, then inserts are refused
-//   7. 5000 random cycles
+//   7. Misprediction: the uops younger than the branch go (by ROB index from
+//      the head, across the wrap), older ones stay and still issue; one issuing
+//      in that very cycle still goes to its unit; a correct branch drops nothing.
+//      The next uop gets the ROB index after the branch, as in the core
+//   8. 5000 random cycles, with branches
 //
 // Inputs change on the falling edge; outputs are checked just after.
 
@@ -97,8 +101,11 @@ module issue_queue_tb;
   int got_seq [NUM_FUS];          // uop issued to each unit in the last step (-1: none)
   bit got_taken [NUM_FUS];        // ... and the unit took it
 
+  // brk:    a branch resolves, with sequence number brk (-1: none); bad: mispredicted
+  int n_killed;
+
   task automatic step(bit iv, uop_t u, logic [NUM_FUS-1:0] fr = '1,
-                      int cdb_p = -1, bit cdb_wr = 1);
+                      int cdb_p = -1, bit cdb_wr = 1, int brk = -1, bit bad = 1);
     bit cw, room;
     int best [NUM_FUS];
 
@@ -113,6 +120,12 @@ module issue_queue_tb;
       cdb.valid     = 1'b1;
       cdb.writes_rd = cdb_wr;
       cdb.prd       = preg_t'(cdb_p);
+    end
+    br = '0;
+    if (brk >= 0) begin
+      br.valid      = 1'b1;
+      br.mispredict = bad;
+      br.rob_idx    = rob_idx_t'(brk % ROB_DEPTH);
     end
     #1;
 
@@ -158,6 +171,15 @@ module issue_queue_tb;
         m_seq.delete(k);  m_fu.delete(k);  m_p1.delete(k);  m_p2.delete(k);
         m_r1.delete(k);   m_r2.delete(k);
       end
+    if (brk >= 0 && bad) begin                              // misprediction: younger ones go
+      for (int i = m_seq.size() - 1; i >= 0; i--)
+        if (m_seq[i] > brk) begin
+          m_seq.delete(i);  m_fu.delete(i);  m_p1.delete(i);  m_p2.delete(i);
+          m_r1.delete(i);   m_r2.delete(i);
+          n_killed++;
+        end
+      next_seq = brk + 1;                                   // the ROB tail moves back too
+    end
     if (iv && room) begin                                   // insert
       m_seq.push_back(int'(u.d.pc));
       m_fu.push_back(int'(u.d.fu));
@@ -291,12 +313,40 @@ module issue_queue_tb;
     checks++;
     if (m_seq.size() != 0) fail("full queue did not drain");
 
-    // ---- 7. Random -------------------------------------------------------------------------
+    // ---- 7. Misprediction ---------------------------------------------------------------
+    //    head at 26: six waiting uops with ROB indices 28..33 (33 wraps to 1)
+    do_reset();
+    head_seq = 26;  next_seq = 28;
+    for (int i = 0; i < 6; i++) insert(i % 2 == 0 ? ALU : MUL, 63, 0, 1, 1);
+    step(0, '0, ALL, -1, 1, 30);                          // the branch at 30 mispredicts
+    checks++;
+    if (m_seq.size() != 3) fail($sformatf("misprediction: %0d left, expected 3", m_seq.size()));
+    idle(ALL, 63);                                        // the three left wake and issue
+    for (int i = 0; i < 4; i++) idle();
+    checks++;
+    if (m_seq.size() != 0) fail("misprediction: the older uops did not all issue");
+    //    a younger uop issuing in the mispredict cycle still goes; the rest are dropped
+    s0 = next_seq;  insert(ALU, 1, 1, 1, 1, NONE);         // ready, ALU kept busy
+    s1 = next_seq;  insert(ALU, 1, 1, 1, 1, NONE);
+    step(0, '0, ALL, -1, 1, s0 - 1);                      // both younger; s0 issues as it resolves
+    expect_issue(ALU, s0, "younger uop issuing in the mispredict cycle");
+    idle();
+    expect_issue(ALU, -1, "the other younger uop was not dropped");
+    //    a correct prediction drops nothing
+    s0 = next_seq;  insert(ALU, 61, 0, 1, 1);
+    s1 = next_seq;  insert(ALU, 61, 0, 1, 1);
+    step(0, '0, ALL, -1, 1, s0 - 1, 0);
+    checks++;
+    if (m_seq.size() != 2) fail("correct prediction: something was dropped");
+    idle(ALL, 61);
+    repeat (3) idle();
+
+    // ---- 8. Random -------------------------------------------------------------------------
     do_reset();
     for (int cyc = 0; cyc < 5000 && errors < 10; cyc++) begin
       logic [NUM_FUS-1:0] fr;
-      int cp, oldest;
-      bit cwr, iv;
+      int cp, oldest, brk;
+      bit cwr, iv, bad;
 
       // The ROB head advances now and then, never past the oldest uop still queued
       oldest = next_seq;
@@ -319,11 +369,20 @@ module issue_queue_tb;
       // Like the ROB, never more than ROB_DEPTH uops in flight from the head
       iv = ($urandom_range(0, 2) != 0) && (next_seq - head_seq < ROB_DEPTH);
 
+      // Now and then a branch between the head and the newest uop resolves.
+      // Nothing is dispatched in a mispredict cycle (core_top holds it back).
+      brk = -1;
+      if (next_seq > head_seq && $urandom_range(0, 15) == 0) begin
+        brk = $urandom_range(head_seq, next_seq - 1);
+        bad = ($urandom_range(0, 3) != 0);
+        if (bad) iv = 1'b0;
+      end
+
       if (iv && m_seq.size() == IQ_DEPTH) n_full++;
       step(iv, mk(next_seq, $urandom_range(0, NUM_FUS - 1),
                   $urandom_range(1, 15), 1'($urandom_range(0, 2) == 0),
                   $urandom_range(1, 15), 1'($urandom_range(0, 2) == 0)),
-           fr, cp, cwr);
+           fr, cp, cwr, brk, bad);
       if (iv && m_seq.size() > 0 && m_seq[m_seq.size() - 1] == next_seq) next_seq++;
       for (int f = 0; f < NUM_FUS; f++) begin
         n_issue += int'(got_taken[f]);
@@ -332,8 +391,8 @@ module issue_queue_tb;
     end
 
     if (errors == 0) begin
-      $display("random: %0d issued, %0d offered to a busy unit, %0d inserts refused (full), %0d cycles with the ROB wrapped",
-               n_issue, n_busy, n_full, n_wrap);
+      $display("random: %0d issued, %0d offered to a busy unit, %0d inserts refused (full), %0d cycles with the ROB wrapped, %0d dropped by mispredictions",
+               n_issue, n_busy, n_full, n_wrap, n_killed);
       $display("PASS (%0d checks)", checks);
       $finish;
     end else begin

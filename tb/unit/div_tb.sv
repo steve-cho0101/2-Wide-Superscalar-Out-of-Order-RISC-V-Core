@@ -13,13 +13,20 @@
 //   - value, prd, writes_rd and rob_idx of each result
 //   - in_ready = idle, or done with the result leaving this cycle
 //   - a flush drops the operation, whether busy, done, or taken that cycle
+//   - a misprediction drops the operation if it is younger than the branch (by
+//     ROB index from rob_head), whether busy, done and waiting, or taken that
+//     cycle; an older one finishes; a result leaving that cycle still leaves
 //
 //   1. div, divu, rem, remu on every pair of edge operands: 0, 1, 2, -1,
 //      2^31 - 1, -2^31, -2^31 + 1, 7, -7 (divide by zero, overflow, signs)
 //   2. Back to back: a new operation starts in the cycle the result leaves
 //   3. CDB stall: the result waits, unchanged, and no new operation is taken
 //   4. Flush while busy, while done, and in the cycle an operation is taken
-//   5. 20000 random cycles: operands of every size, CDB stalls, flushes; then
+//   5. Misprediction: a younger operation dropped while busy, while done, and
+//      in the cycle it is taken; an older one finishes; a correct branch drops
+//      nothing
+//   6. 20000 random cycles: operands of every size, CDB stalls, flushes and
+//      branches; then
 //      3000 more random operations back to back, and a reset mid-operation
 //
 // Inputs change on the falling edge; outputs are checked just after, before
@@ -35,6 +42,8 @@ module div_tb;
   end
 
   logic  in_valid, in_ready, out_valid, out_ready, flush;
+  br_resolve_t br;
+  rob_idx_t    rob_head;
   uop_t  uop;
   word_t rs1_val, rs2_val;
   cdb_t  out;
@@ -50,8 +59,8 @@ module div_tb;
     .out_valid (out_valid),
     .out_ready (out_ready),
     .out       (out),
-    .br        ('0),
-    .rob_head  ('0),
+    .br        (br),
+    .rob_head  (rob_head),
     .flush     (flush)
   );
 
@@ -97,10 +106,11 @@ module div_tb;
   logic     m_wr;
   preg_t    m_prd;
   rob_idx_t m_rob;
+  int       m_t;                  // its tag (program order; rob_idx = tag mod 32)
   string    m_what;
   bit       held;                 // last cycle: out_valid and not taken
   cdb_t     held_out;
-  int       tag, n_out, n_stall, n_flushed;
+  int       tag, n_out, n_stall, n_flushed, n_killed;
 
   function automatic uop_t mk(logic [2:0] f3, bit wr);
     uop_t u;
@@ -114,10 +124,14 @@ module div_tb;
   endfunction
 
   // ---- One cycle ----------------------------------------------------------------------
-  // iv: offer an operation; ordy: the CDB takes a result; fl: flush
-  // Returns whether the divider took the operation.
+  // iv: offer an operation; ordy: the CDB takes a result; fl: flush;
+  // brk: a branch resolves at program position (tag) brk (-1: none); bad: mispredicted.
+  // Returns whether the divider took the operation (it may be dropped at once).
   task automatic step(output bit took, input bit iv = 0, logic [2:0] f3 = 3'b100,
-                      word_t a = 0, word_t b = 0, bit ordy = 1, bit fl = 0, bit wr = 1);
+                      word_t a = 0, word_t b = 0, bit ordy = 1, bit fl = 0, bit wr = 1,
+                      int brk = -1, bit bad = 1);
+    int    cur, new_t;
+    bit    leaving;
     string names [4];
     names = '{"div", "divu", "rem", "remu"};
 
@@ -131,6 +145,16 @@ module div_tb;
     out_ready = ordy;
     flush     = fl;
     if (m_state == M_BUSY && cyc >= m_due) m_state = M_DONE;
+    // The ROB head: the operation in the divider (or the next tag), or the
+    // branch if that is older (the head is never younger than a branch)
+    cur      = (m_state != M_IDLE) ? m_t : tag;
+    rob_head = rob_idx_t'((brk >= 0 && brk < cur) ? brk : cur);
+    br       = '0;
+    if (brk >= 0) begin
+      br.valid      = 1'b1;
+      br.mispredict = bad;
+      br.rob_idx    = rob_idx_t'(brk);
+    end
     #1;
 
     // Outputs against the model
@@ -151,16 +175,29 @@ module div_tb;
     took = iv && in_ready && !fl;
     held = out_valid && !ordy && !fl;
     held_out = out;
+    new_t = tag;
     if (fl) begin
       if (m_state != M_IDLE || (iv && in_ready)) n_flushed++;
       m_state = M_IDLE;
     end else begin
-      if (m_state == M_DONE && ordy) begin
+      leaving = (m_state == M_DONE && ordy);
+      if (leaving) begin
         m_state = M_IDLE;
         n_out++;
       end
-      if (took) begin
+      // Misprediction: an operation younger than the branch goes, unless it
+      // is leaving this cycle
+      if (brk >= 0 && bad && m_state != M_IDLE && m_t > brk) begin
+        m_state = M_IDLE;
+        held    = 1'b0;
+        n_killed++;
+      end
+      if (took && brk >= 0 && bad && new_t > brk) begin
+        n_killed++;
+        tag++;
+      end else if (took) begin
         m_state = M_BUSY;
+        m_t     = new_t;
         m_due   = cyc + LATENCY;
         m_value = model(f3, a, b);
         m_wr    = wr;
@@ -188,6 +225,8 @@ module div_tb;
     flush     = 1'b0;
     m_state   = M_IDLE;
     held      = 1'b0;
+    br        = '0;
+    rob_head  = '0;
     @(negedge clk);
     @(negedge clk);
     rst = 1'b0;
@@ -209,7 +248,7 @@ module div_tb;
 
   initial begin
     rst = 1'b1;
-    tag = 0;  n_out = 0;  n_stall = 0;  n_flushed = 0;
+    tag = 0;  n_out = 0;  n_stall = 0;  n_flushed = 0;  n_killed = 0;
     edge_v = '{32'h0, 32'h1, 32'h2, 32'hffff_ffff, 32'h7fff_ffff, 32'h8000_0000,
                32'h8000_0001, 32'h7, 32'hffff_fff9};
     do_reset();
@@ -255,10 +294,46 @@ module div_tb;
       while (m_state != M_IDLE) step(tk);
     end
 
-    // 5. Random: operands of every size, CDB stalls, flushes
-    for (int i = 0; i < 20000; i++)
+    // 5. Misprediction
+    //    busy and younger: dropped, nothing comes out
+    step(t, 1, 3'b100, 1000, 3);
+    repeat (10) step(t);
+    step(t, 0, 3'b100, 0, 0, 1, 0, 1, tag - 2);
+    check(m_state == M_IDLE, "testbench: should be dropped");
+    repeat (40) step(t);
+    //    busy and older: finishes
+    step(t, 1, 3'b101, 1000, 3);
+    repeat (10) step(t);
+    step(t, 0, 3'b100, 0, 0, 1, 0, 1, tag);
+    while (m_state != M_IDLE) step(t);
+    //    done, waiting for the CDB, younger: dropped
+    step(t, 1, 3'b110, 1000, 3);
+    while (m_state != M_DONE) step(t, 0, 3'b100, 0, 0, 0);
+    step(t, 0, 3'b100, 0, 0, 0, 0, 1, tag - 2);
+    repeat (5) step(t);
+    //    done and leaving as the branch resolves: still leaves
+    step(t, 1, 3'b110, 1000, 3);
+    while (m_state != M_DONE) step(t, 0, 3'b100, 0, 0, 0);
+    n0 = n_out;
+    step(t, 0, 3'b100, 0, 0, 1, 0, 1, tag - 2);
+    check(n_out == n0 + 1, "testbench: the leaving result should count");
+    //    taken in the mispredict cycle, younger: dropped
+    step(t, 1, 3'b111, 1000, 3, 1, 0, 1, tag - 1);
+    check(t && m_state == M_IDLE, "testbench: should be taken and dropped");
+    repeat (40) step(t);
+    //    a correct prediction drops nothing
+    step(t, 1, 3'b100, 1000, 3);
+    step(t, 0, 3'b100, 0, 0, 1, 0, 1, tag - 2, 0);
+    while (m_state != M_IDLE) step(t);
+
+    // 6. Random: operands of every size, CDB stalls, flushes and branches
+    for (int i = 0; i < 20000; i++) begin
+      int brk;
+      brk = ($urandom_range(0, 29) == 0) ? $urandom_range((m_state != M_IDLE) ? m_t - 1 : tag - 1, tag) : -1;
       step(t, $urandom_range(0, 3) != 0, 3'($urandom_range(4, 7)), rand_operand(), rand_operand(),
-           $urandom_range(0, 3) != 0, $urandom_range(0, 299) == 0, $urandom_range(0, 7) != 0);
+           $urandom_range(0, 3) != 0, $urandom_range(0, 299) == 0, $urandom_range(0, 7) != 0,
+           brk, $urandom_range(0, 3) != 0);
+    end
     while (m_state != M_IDLE) step(t);
 
     // More values: 3000 random operations, one after another
@@ -271,7 +346,8 @@ module div_tb;
     repeat (40) step(t);
 
     if (errors == 0) begin
-      $display("%0d results, %0d stall cycles, %0d dropped by flushes", n_out, n_stall, n_flushed);
+      $display("%0d results, %0d stall cycles, %0d dropped by flushes, %0d by mispredictions",
+               n_out, n_stall, n_flushed, n_killed);
       $display("PASS (%0d checks)", checks);
       $finish;
     end else begin

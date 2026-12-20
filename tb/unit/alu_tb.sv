@@ -6,6 +6,12 @@
 //   3. Every branch condition, taken and not taken, and every mispredict case
 //   4. 2000 random operations against a reference model
 //   5. Handshake: back-to-back issue, and a result held while the CDB is busy
+//   6. Misprediction (br_in): a uop arriving as a branch mispredicts is dropped
+//      if younger than the branch (by ROB index from rob_head, across the wrap
+//      from 31 to 0), and kept if older or if the branch was predicted right; a
+//      younger branch does not resolve. Then with br_out fed back to br_in, as
+//      in the core: a mispredicting branch followed at once by a younger uop
+//      (dropped) or an older one (kept)
 //
 // Inputs change on the falling edge and outputs are read on the falling edge,
 // so nothing races the DUT's rising-edge registers.
@@ -26,6 +32,9 @@ module alu_tb;
   word_t       rs1_val, rs2_val;
   cdb_t        out;
   br_resolve_t br;
+  br_resolve_t br_tb;        // br_in driven by the testbench ...
+  logic        fb;           // ... or br_out fed back, as in the core
+  rob_idx_t    head_tb;
 
   alu dut (
     .clk       (clk),
@@ -39,8 +48,8 @@ module alu_tb;
     .out_ready (out_ready),
     .out       (out),
     .br_out    (br),
-    .br_in     ('0),
-    .rob_head  ('0),
+    .br_in     (fb ? br : br_tb),
+    .rob_head  (head_tb),
     .flush     (1'b0)
   );
 
@@ -201,6 +210,9 @@ module alu_tb;
     uop       = '0;
     rs1_val   = '0;
     rs2_val   = '0;
+    br_tb     = '0;
+    fb        = 1'b0;
+    head_tb   = '0;
     repeat (2) @(negedge clk);
     if (out_valid || br.valid) fail("outputs valid during reset");
     rst = 1'b0;
@@ -353,6 +365,74 @@ module alu_tb;
     if (!(out_valid && out.value == 32'd7 && out.prd == 6'd61)) fail("busy CDB: result B missing or wrong");
     @(negedge clk);
     if (out_valid) fail("busy CDB: result B stayed after the CDB took it");
+
+    // ---- 6a. Misprediction from outside: head 28, branch at ROB index 30 --------
+    begin
+      typedef struct { int rob; bit bad; bit br; bit keep; string what; } kcase_t;
+      kcase_t cs [7];
+      cs = '{'{31, 1, 0, 0, "younger"},
+             '{1,  1, 0, 0, "younger, wrapped past 31"},
+             '{29, 1, 0, 1, "older"},
+             '{30, 1, 0, 1, "the branch's own index"},
+             '{31, 0, 0, 1, "younger, branch predicted right"},
+             '{2,  1, 1, 0, "a younger branch"},
+             '{29, 1, 1, 1, "an older branch"}};
+      head_tb = rob_idx_t'(28);
+      foreach (cs[k]) begin
+        checks++;
+        @(negedge clk);
+        uop = cs[k].br ? branch_uop(3'b000, 32'h40, 1'b0, '0)    // beq, taken, predicted not taken
+                       : alu_uop(ALU_ADD, 1'b0, '0);
+        uop.prd     = preg_t'(40 + k);
+        uop.rob_idx = rob_idx_t'(cs[k].rob);
+        rs1_val     = 32'd5;
+        rs2_val     = 32'd5;
+        in_valid    = 1'b1;
+        br_tb            = '0;
+        br_tb.valid      = 1'b1;
+        br_tb.mispredict = cs[k].bad;
+        br_tb.rob_idx    = rob_idx_t'(30);
+        @(negedge clk);
+        in_valid = 1'b0;
+        br_tb    = '0;
+        if (out_valid !== cs[k].keep)
+          fail($sformatf("misprediction, %s: result %s", cs[k].what, out_valid ? "kept" : "dropped"));
+        if (cs[k].br && br.valid !== cs[k].keep)
+          fail($sformatf("misprediction, %s: branch %s", cs[k].what, br.valid ? "resolved" : "not resolved"));
+        if (out_valid && out.prd != preg_t'(40 + k))
+          fail($sformatf("misprediction, %s: wrong result came out", cs[k].what));
+        @(negedge clk);
+      end
+    end
+
+    // ---- 6b. br_out fed back: a mispredicting branch, then at once another uop ---
+    fb      = 1'b1;
+    head_tb = '0;
+    for (int k = 0; k < 2; k++) begin
+      checks++;
+      @(negedge clk);
+      uop         = branch_uop(3'b000, 32'h40, 1'b0, '0);        // taken, predicted not taken
+      uop.rob_idx = rob_idx_t'(5);
+      uop.prd     = '0;
+      rs1_val     = 32'd1;
+      rs2_val     = 32'd1;
+      in_valid    = 1'b1;
+      @(negedge clk);                                            // the branch is resolving now
+      if (!(br.valid && br.mispredict)) fail("feedback: the branch did not mispredict");
+      uop         = alu_uop(ALU_ADD, 1'b0, '0);
+      uop.rob_idx = rob_idx_t'(k == 0 ? 6 : 3);                  // younger, then older
+      uop.prd     = preg_t'(55);
+      rs1_val     = 32'd2;
+      rs2_val     = 32'd3;
+      @(negedge clk);
+      in_valid = 1'b0;
+      if (k == 0 && (out_valid || br.valid))
+        fail("feedback: a uop younger than the mispredicted branch was not dropped");
+      if (k == 1 && !(out_valid && out.prd == preg_t'(55) && out.value == 32'd5))
+        fail("feedback: a uop older than the mispredicted branch was dropped");
+      @(negedge clk);
+    end
+    fb = 1'b0;
 
     if (errors == 0) begin
       $display("PASS (%0d checks)", checks);

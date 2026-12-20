@@ -12,13 +12,21 @@
 //   - in_ready = !out_valid || out_ready; never more than 3 in flight
 //   - a result the CDB does not take stays, unchanged, until it does
 //   - a flush drops everything in flight, including what goes in that cycle
+//   - a misprediction drops exactly the multiplies younger than the branch (by
+//     ROB index from rob_head), in every stage, stalled or not, and the one
+//     going in that cycle; older ones come out as usual. A correctly predicted
+//     branch drops nothing
 //
 //   1. Every variant on edge operands: 0, 1, -1, 2^31 - 1, -2^31, and others
 //   2. Latency and throughput: back to back, one result per cycle, each 3
 //      cycles after it went in
 //   3. CDB stall: the pipeline holds, refuses input, loses nothing
 //   4. Flush with the pipeline full, and in the same cycle as an input
-//   5. 5000 random cycles: random input, CDB stalls and flushes
+//   5. Misprediction with the pipeline full: the branch older than all, between
+//      them (the older ones survive), younger than all (nothing dropped); with
+//      the last stage stalled; with an input in the same cycle; a correct
+//      branch; ROB indices wrapping from 31 to 0
+//   6. 5000 random cycles: random input, CDB stalls, flushes, branches
 //
 // Inputs change on the falling edge; outputs are checked just after, before
 // the rising edge.
@@ -33,6 +41,8 @@ module mul_tb;
   end
 
   logic  in_valid, in_ready, out_valid, out_ready, flush;
+  br_resolve_t br;
+  rob_idx_t    rob_head;
   uop_t  uop;
   word_t rs1_val, rs2_val;
   cdb_t  out;
@@ -48,8 +58,8 @@ module mul_tb;
     .out_valid (out_valid),
     .out_ready (out_ready),
     .out       (out),
-    .br        ('0),
-    .rob_head  ('0),
+    .br        (br),
+    .rob_head  (rob_head),
     .flush     (flush)
   );
 
@@ -86,13 +96,14 @@ module mul_tb;
     preg_t    prd;
     rob_idx_t rob_idx;
     int       st;                 // the stage it is in (1-3)
+    int       t;                  // tag: program order (rob_idx = tag mod 32)
     string    what;
   } exp_t;
 
   exp_t  q [$];                   // in flight, oldest first
   bit    held;                    // last cycle: out_valid and not taken
   cdb_t  held_out;
-  int    n_out, n_flushed, n_stall, tag;
+  int    n_out, n_flushed, n_stall, n_killed, tag;
 
   function automatic uop_t mk(logic [2:0] f3, bit wr = 1);
     uop_t u;
@@ -106,10 +117,12 @@ module mul_tb;
   endfunction
 
   // ---- One cycle --------------------------------------------------------------------
-  // iv: offer a multiply (f3, a, b); ordy: the CDB takes a result; fl: flush
+  // iv: offer a multiply (f3, a, b); ordy: the CDB takes a result; fl: flush;
+  // brk: a branch resolves, at program position (tag) brk (-1: none); bad: it mispredicted.
   task automatic step(bit iv = 0, logic [2:0] f3 = 0, word_t a = 0, word_t b = 0,
-                      bit ordy = 1, bit fl = 0, bit wr = 1);
+                      bit ordy = 1, bit fl = 0, bit wr = 1, int brk = -1, bit bad = 1);
     exp_t e, x;
+    bit    kill_held;
     string names [4];
     names = '{"mul", "mulh", "mulhsu", "mulhu"};
 
@@ -121,6 +134,16 @@ module mul_tb;
     rs2_val   = b;
     out_ready = ordy;
     flush     = fl;
+    // The ROB head: the oldest in flight here, or the branch if that is older
+    // (in the core the head is never younger than an unresolved branch)
+    rob_head  = rob_idx_t'((brk >= 0 && brk < ((q.size() > 0) ? q[0].t : tag)) ? brk
+                           : ((q.size() > 0) ? q[0].t : tag));
+    br        = '0;
+    if (brk >= 0) begin
+      br.valid      = 1'b1;
+      br.mispredict = bad;
+      br.rob_idx    = rob_idx_t'(brk);
+    end
     #1;
 
     // Handshake rules
@@ -155,10 +178,23 @@ module mul_tb;
       e.prd       = uop.prd;
       e.rob_idx   = uop.rob_idx;
       e.st        = 1;                // in stage 1 from the next cycle
+      e.t         = tag;
       e.what      = $sformatf("%s(%08x, %08x)", names[f3[1:0]], a, b);
       q.push_back(e);
       tag++;
       check(q.size() <= 3, "more than 3 multiplies in flight");
+    end
+
+    // Misprediction: everything younger than the branch is gone (what the CDB
+    // took this cycle has already left)
+    kill_held = 1'b0;
+    if (brk >= 0 && bad && !fl) begin
+      if (out_valid && !out_ready && q.size() > 0 && q[0].t > brk) kill_held = 1'b1;
+      for (int i = q.size() - 1; i >= 0; i--)
+        if (q[i].t > brk) begin
+          q.delete(i);
+          n_killed++;
+        end
     end
 
     // Flush: everything in flight is gone, including this cycle's input
@@ -167,7 +203,7 @@ module mul_tb;
       q.delete();
     end
 
-    held     = out_valid && !out_ready && !fl;
+    held     = out_valid && !out_ready && !fl && !kill_held;
     held_out = out;
   endtask
 
@@ -187,6 +223,8 @@ module mul_tb;
     in_valid  = 1'b0;
     out_ready = 1'b0;
     flush     = 1'b0;
+    br        = '0;
+    rob_head  = '0;
     q.delete();
     held = 1'b0;
     @(negedge clk);
@@ -201,7 +239,7 @@ module mul_tb;
   initial begin
     rst = 1'b1;
     tag = 0;
-    n_out = 0;  n_flushed = 0;  n_stall = 0;
+    n_out = 0;  n_flushed = 0;  n_stall = 0;  n_killed = 0;
     do_reset();
 
     // 1. Every variant on edge operands, one at a time
@@ -244,12 +282,40 @@ module mul_tb;
     step(1, 3'b000, 7, 6, 1, 0, 0);
     drain();
 
-    // 5. Random: input, CDB stalls and flushes
-    for (int i = 0; i < 5000; i++)
+    // 5. Misprediction. Tags start just below 32 so the ROB indices wrap.
+    while (tag % 32 != 30) tag++;
+    for (int k = 0; k < 4; k++) begin              // branch before 1st, 2nd, 3rd, after all
+      int t0;
+      t0 = tag;
+      for (int i = 0; i < 3; i++) step(1, 3'b000, $urandom, $urandom);
+      n0 = n_out;
+      step(0, 0, 0, 0, 0, 0, 1, t0 - 1 + k);       // last stage stalled as it resolves
+      check(q.size() == k, $sformatf("branch after %0d of 3: %0d left, expected %0d", k, q.size(), k));
+      drain();
+      check(n_out - n0 == k, $sformatf("branch after %0d of 3: %0d came out", k, n_out - n0));
+    end
+    //    an input in the mispredict cycle, younger than the branch: dropped
+    step(1, 3'b001, $urandom, $urandom);
+    step(1, 3'b001, $urandom, $urandom, 1, 0, 1, tag - 1);
+    check(q.size() == 1, "input in the mispredict cycle: not dropped");
+    drain();
+    //    a correct prediction drops nothing
+    for (int i = 0; i < 3; i++) step(1, 3'b011, $urandom, $urandom);
+    step(0, 0, 0, 0, 0, 0, 1, tag - 3, 0);
+    check(q.size() == 3, "correct prediction: something was dropped");
+    drain();
+
+    // 6. Random: input, CDB stalls, flushes and branches
+    for (int i = 0; i < 5000; i++) begin
+      int oldest, brk;
+      oldest = (q.size() > 0) ? q[0].t : tag;
+      brk    = ($urandom_range(0, 19) == 0) ? $urandom_range(oldest - 1, tag) : -1;
       step($urandom_range(0, 3) != 0, 3'($urandom_range(0, 3)),
            ($urandom_range(0, 3) == 0) ? edge_v[$urandom_range(0, 9)] : $urandom,
            ($urandom_range(0, 3) == 0) ? edge_v[$urandom_range(0, 9)] : $urandom,
-           $urandom_range(0, 3) != 0, $urandom_range(0, 99) == 0, $urandom_range(0, 7) != 0);
+           $urandom_range(0, 3) != 0, $urandom_range(0, 99) == 0, $urandom_range(0, 7) != 0,
+           brk, $urandom_range(0, 3) != 0);
+    end
     drain();
 
     // Reset in the middle of work: nothing comes out afterwards
@@ -258,7 +324,8 @@ module mul_tb;
     repeat (5) step();
 
     if (errors == 0) begin
-      $display("%0d results, %0d stall cycles, %0d dropped by flushes", n_out, n_stall, n_flushed);
+      $display("%0d results, %0d stall cycles, %0d dropped by flushes, %0d by mispredictions",
+               n_out, n_stall, n_flushed, n_killed);
       $display("PASS (%0d checks)", checks);
       $finish;
     end else begin

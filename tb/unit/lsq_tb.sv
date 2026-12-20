@@ -9,6 +9,13 @@
 //   - the ROB: commits the oldest op once its CDB packet has been seen; when
 //     the oldest is a load and load_violation is set, it raises flush instead,
 //     and the program is dispatched again from that load
+//   - branches: now and then a branch between two ops in flight mispredicts
+//     (br, with rob_head). Every op after it is dropped and the program is
+//     dispatched again from there, sometimes with those ops replaced by others
+//     (the wrong path differs from the right one). Ops get every other ROB
+//     index, so a branch always has an index between two ops. Nothing is
+//     dispatched in a mispredict cycle (core_top holds it back), and nothing
+//     after the branch commits
 //   - memory: random latency, not always ready, answers reads in order
 //
 // Checked against a golden memory (bytes, updated as stores commit, in order):
@@ -22,6 +29,9 @@
 //     its prd / writes_rd; stores send writes_rd = 0
 //   - commit_store_addr / data, lq_tail / sq_tail, one read in flight at most
 //   - a flush ignores a dispatch or execute in the same cycle (driven on purpose)
+//   - after a misprediction: lq_tail / sq_tail are back at the first dropped
+//     load / store, no CDB packet comes for a dropped op, and a dropped load's
+//     read still in flight does not fill the slot's next load
 //   - nothing commits for 300 cycles while ops are waiting: deadlock
 //
 //   1. Forwarding: a load after a known store to its word reads no memory
@@ -32,7 +42,11 @@
 //   5. An unknown older store hidden by a younger store that covers the load
 //   6. lb / lbu / lh / lhu / lw at every offset, with sign bits set
 //   7. Full store queue: stores stall, loads still go in
-//   8. Random programs, 6000 ops, with a reset in the middle
+//   8. Misprediction while a load's read is in flight, with slow memory: the
+//      load's slot is reused by a load from another address before the old
+//      answer comes back
+//   9. Random programs, 6000 ops, with flushes and mispredictions, and a reset
+//      in the middle
 //
 // Inputs change on the falling edge; outputs are checked just after.
 
@@ -55,6 +69,8 @@ module lsq_tb;
   logic [SQ_W-1:0] sq_tail;
   mem_req_t        dmem_req;
   mem_resp_t       dmem_resp;
+  br_resolve_t     br;
+  rob_idx_t        rob_head;
 
   lsq dut (
     .clk                (clk),
@@ -80,8 +96,8 @@ module lsq_tb;
     .commit_store_data  (commit_store_data),
     .load_violation     (load_violation),
     .flush              (flush),
-    .br                 ('0),
-    .rob_head           ('0),
+    .br                 (br),
+    .rob_head           (rob_head),
     .dmem_req           (dmem_req),
     .dmem_req_ready     (dmem_req_ready),
     .dmem_resp          (dmem_resp)
@@ -199,10 +215,13 @@ module lsq_tb;
   int    mq_due  [$];
 
   int    cyc, seq_next, pi_next, lq_t, sq_t, idle;
-  int    n_ld, n_st, n_flush, n_flush_busy, n_reads;
+  int    n_ld, n_st, n_flush, n_flush_busy, n_reads, n_br, n_br_busy, n_killed;
 
   // ---- Knobs -------------------------------------------------------------------------------
   int p_disp, p_commit, p_out, p_dready, lat_min, lat_max;
+  int p_br;          // per mille of cycles with a mispredicted branch
+  int p_alter;       // % of dropped ops replaced by another op when dispatched again
+  int br_busy;       // mispredict (drop everything) this many times when a read is in flight
 
   task automatic defaults();
     p_disp   = 100;
@@ -211,6 +230,9 @@ module lsq_tb;
     p_dready = 100;
     lat_min  = 2;
     lat_max  = 2;
+    p_br     = 0;
+    p_alter  = 0;
+    br_busy  = 0;
   endtask
 
   task automatic do_reset();
@@ -221,6 +243,8 @@ module lsq_tb;
     commit_store   = 1'b0;
     commit_load    = 1'b0;
     flush          = 1'b0;
+    br             = '0;
+    rob_head       = '0;
     out_ready      = 1'b0;
     dmem_req_ready = 1'b0;
     dmem_resp      = '0;
@@ -228,6 +252,7 @@ module lsq_tb;
     mq_addr.delete();  mq_due.delete();
     pi_next = 0;  lq_t = 0;  sq_t = 0;  idle = 0;
     n_ld = 0;  n_st = 0;  n_flush = 0;  n_flush_busy = 0;  n_reads = 0;
+    n_br = 0;  n_br_busy = 0;  n_killed = 0;
     foreach (gold[i]) gold[i] = mem[i];   // stores not yet in memory are lost on reset
     @(negedge clk);
     @(negedge clk);
@@ -254,8 +279,8 @@ module lsq_tb;
 
   // ---- One cycle -----------------------------------------------------------------------------
   task automatic cycle();
-    bit    do_flush, do_commit, disp, exec_now;
-    int    e, k, exec_seq, cand [$];
+    bit    do_flush, do_commit, disp, exec_now, bad;
+    int    e, k, exec_seq, cand [$], cut, bseq, kc;
     op_t   o;
     fl_t   f, h;
     st_t   s;
@@ -279,13 +304,41 @@ module lsq_tb;
 
     // ROB: flush on a violated load at the head, else commit the head if done
     do_flush  = (fl.size() > 0) && fl[0].o.ld && fl[0].got && load_violation;
-    do_commit = !do_flush && (fl.size() > 0) && fl[0].got && ($urandom_range(0, 99) < p_commit);
+
+    // A branch: mispredicted after the first `cut` ops in flight (never with a flush)
+    cut = -1;
+    if (!do_flush && fl.size() > 0) begin
+      if (br_busy > 0 && dut.ld_busy) begin
+        cut = 0;                                  // drop everything, the load in flight too
+        br_busy--;
+        n_br_busy++;
+      end else if ($urandom_range(0, 999) < p_br) begin
+        cut = $urandom_range(0, fl.size());
+      end
+    end
+    bad  = (cut >= 0);
+    bseq = !bad ? 0 : (cut < fl.size()) ? fl[cut].seq - 1 : seq_next - 1;
+    br   = '0;
+    if (bad) begin
+      br.valid      = 1'b1;
+      br.mispredict = 1'b1;
+      br.rob_idx    = rob_idx_t'(bseq);
+    end else if (fl.size() > 1 && $urandom_range(0, 49) == 0) begin
+      br.valid      = 1'b1;                       // a correct branch: changes nothing
+      br.rob_idx    = rob_idx_t'(fl[0].seq + 1);
+    end
+    // The ROB head: the oldest op, or the branch if that is older
+    rob_head = rob_idx_t'((bad && cut == 0) ? bseq : (fl.size() > 0) ? fl[0].seq : seq_next);
+
+    // Commit the head if done (not if it is after a mispredicted branch)
+    do_commit = !do_flush && !(bad && cut == 0) && (fl.size() > 0) && fl[0].got &&
+                ($urandom_range(0, 99) < p_commit);
     flush        = do_flush;
     commit_store = do_commit && !fl[0].o.ld;
     commit_load  = do_commit && fl[0].o.ld;
 
     // Dispatch the next op (in a flush cycle: a junk one, which must be ignored)
-    disp        = (pi_next < prog.size()) && ($urandom_range(0, 99) < p_disp);
+    disp        = (pi_next < prog.size()) && ($urandom_range(0, 99) < p_disp) && !bad;
     alloc_valid = disp || (do_flush && $urandom_range(0, 1) == 1);
     o           = (pi_next < prog.size()) ? prog[pi_next] : rand_op();
     alloc_uop   = mk_uop(o, seq_next);
@@ -409,6 +462,36 @@ module lsq_tb;
       idle = 0;
     end
 
+    // ---- Misprediction: drop every op after the branch, dispatch again from there
+    if (bad) begin
+      kc = -1;
+      foreach (fl[i]) if (kc < 0 && fl[i].seq > bseq) kc = i;
+      if (kc >= 0) begin
+        for (int i = kc; i < fl.size(); i++) if (fl[i].o.ld) begin
+          lq_t = int'(fl[i].u.lq_idx);            // the first dropped load's slot
+          break;
+        end
+        for (int i = kc; i < fl.size(); i++) if (!fl[i].o.ld) begin
+          sq_t = int'(fl[i].u.sq_idx);
+          break;
+        end
+        pi_next = fl[kc].pi;
+        // The right path is not the wrong one: replace some dropped ops
+        for (int i = kc; i < fl.size(); i++)
+          if ($urandom_range(0, 99) < p_alter) begin
+            op_t r;
+            do r = rand_op(); while (r.ld != fl[i].o.ld);
+            if (r.ld) r.delay = 0;
+            prog[fl[i].pi] = r;
+          end
+        n_killed += fl.size() - kc;
+        while (fl.size() > kc) void'(fl.pop_back());
+      end
+      seq_next = bseq + 1;                        // the ROB tail moves back: indices are reused
+      n_br++;
+      idle = 0;
+    end
+
     // ---- Dispatch
     if (disp && !do_flush && alloc_ready) begin
       if (o.ld) check(int'(lq_tail) == lq_t, $sformatf("lq_tail %0d, expected %0d", lq_tail, lq_t));
@@ -427,7 +510,7 @@ module lsq_tb;
       f.ready_at = cyc + 1 + o.delay;
       fl.push_back(f);
       pi_next++;
-      seq_next++;
+      seq_next += 2;                              // every other ROB index: room for branches
     end
     if (disp && !do_flush && !alloc_ready) begin
       // Only a full queue of its own kind may refuse it
@@ -591,7 +674,21 @@ module lsq_tb;
     #1 check(alloc_ready, "full store queue: a load must still be accepted");
     run_prog();
 
-    // 8. Random programs: all the checks above, every cycle
+    // 8. Misprediction with a load's read in flight (memory latency 7): every op
+    //    is dropped, and dispatched again as loads from other addresses, which
+    //    take the dropped load's slot before its answer comes back
+    defaults();
+    lat_min = 7;
+    lat_max = 7;
+    p_alter = 100;
+    br_busy = 3;
+    do_reset();
+    prog.delete();
+    for (int i = 0; i < 12; i++) prog.push_back(mk(1, 3'b010, BASE + 4 * (i % WORDS), 0));
+    run_prog();
+    check(n_br_busy == 3, $sformatf("misprediction during a read: happened %0d times, expected 3", n_br_busy));
+
+    // 9. Random programs: all the checks above, every cycle
     defaults();
     p_disp   = 70;
     p_commit = 70;
@@ -599,14 +696,17 @@ module lsq_tb;
     p_dready = 70;
     lat_min  = 1;
     lat_max  = 5;
+    p_br     = 15;
+    p_alter  = 50;
     for (int r = 0; r < 2; r++) begin
       do_reset();
       prog.delete();
       for (int i = 0; i < 3000; i++) prog.push_back(rand_op());
       run_prog(200000);
-      $display("random %0d: %0d loads, %0d stores committed, %0d memory reads, %0d flushes (%0d with a read in flight)",
-               r, n_ld, n_st, n_reads, n_flush, n_flush_busy);
+      $display("random %0d: %0d loads, %0d stores committed, %0d memory reads, %0d flushes (%0d with a read in flight), %0d mispredictions (%0d ops dropped)",
+               r, n_ld, n_st, n_reads, n_flush, n_flush_busy, n_br, n_killed);
       check(n_flush > 20 && n_flush_busy > 0, "random: too few flushes to mean anything");
+      check(n_br > 20 && n_killed > 50, "random: too few mispredictions to mean anything");
     end
 
     if (errors == 0) begin
