@@ -48,10 +48,14 @@ each adding up to the cycle count.
 
 With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
-PRED=1`). With caches (`CACHES=1`), 230 pass: 100 at latency 3 with a 64-byte
-I-cache and 32-byte D-cache, 60 at latency 20 with 256 and 64 bytes, 40 at
-latency 1 with 4 KiB each, 30 at latency 5 with no prediction and 128 bytes
-each. The tiny caches miss on about a quarter of fetches and half of loads and
+PRED=1`). With caches (`CACHES=1`), 230 passed with the blocking D-cache: 100 at
+latency 3 with a 64-byte I-cache and 32-byte D-cache, 60 at latency 20 with
+256 and 64 bytes, 40 at latency 1 with 4 KiB each, 30 at latency 5 with no
+prediction and 128 bytes each. With the non-blocking one, 200 pass (other
+seeds): 80 at latency 3 with 64 and 32 bytes, 50 at latency 20 with 256 and
+64, 40 at latency 9 with a 128-byte D-cache and 2 MSHRs (`MSHRS=2`), 30 at
+latency 5 with no prediction, 128 bytes each and 1 MSHR; and 40 without
+caches at latency 6. The tiny caches miss on about a quarter of fetches and half of loads and
 stores, with over 100 writebacks per program. About 10 flushes and many
 mispredictions per program. The first seed
 found a real bug: the commit trace showed the whole `rs2` of an `sb` / `sh`
@@ -67,8 +71,9 @@ the mispredict cycle all fail 20 of 20. The multiplier not killing at its
 input or between stages fails 20 of 20 (only through the CDB check); not
 killing its stalled last stage fails 4 of 20. A dropped load read not ignored
 fails 0 of 20 at latency 1 and 5: the answer always arrives before the
-refetched code can reuse the load's slot. It matters once caches give loads
-and fetches different latencies; lsq_tb test 8 catches it.
+refetched code can reuse the load's slot. It mattered once caches gave loads
+and fetches different latencies (lsq_tb test 8 caught it); since step 10 a
+slot is not reused until its read is answered, so the flag is gone.
 
 ## Unit testbenches
 
@@ -368,8 +373,8 @@ violated load at the head is flushed and the program dispatched again from it),
 branches (now and then one between two ops in flight mispredicts: every op
 after it is dropped and dispatched again, sometimes replaced by other ops, as
 the right path differs from the wrong one) and memory (random latency, not
-always ready). It keeps a golden memory, bytes
-updated as stores commit, and checks:
+always ready, several reads in flight, answered in any order by id). It
+keeps a golden memory, bytes updated as stores commit, and checks:
 
 - every committed load has the golden value (a stale load that is not flushed fails)
 - a flushed load had an older store to its bytes that executed after it
@@ -377,7 +382,10 @@ updated as stores commit, and checks:
   bytes, and memory equals the golden memory at the end
 - CDB packets: from a live op, once, after it executed, with its `prd`;
   stores send `writes_rd = 0`
-- `commit_store_addr` / `data`, `lq_tail` / `sq_tail`, at most one read in flight
+- `commit_store_addr` / `data`, `lq_tail` / `sq_tail`
+- each read's id is the slot of an executed load reading that address, with
+  no read of its own outstanding; a load is not given a slot whose read has
+  not been answered, and dispatch is refused only for a full queue or that
 - a dispatch or execute in a flush cycle is ignored (driven on purpose)
 - after a misprediction, `lq_tail` / `sq_tail` are back at the first dropped
   load / store, and no CDB packet comes for a dropped op
@@ -386,17 +394,20 @@ updated as stores commit, and checks:
 1. Forwarding from a store still in the store queue: no memory read.
 2. A load under a byte store waits until the store is in memory.
 3. A load that ran ahead of a store to its address: flushed, replayed, right
-   value. A flush while a younger load's read is in flight, with its slot
-   reused before the answer comes back: the answer is dropped.
+   value. A flush while a younger load's read is in flight: its slot waits
+   for the answer before a new load gets it.
 4. Running ahead of stores to another word, and to other bytes: no flush.
 5. An unknown older store hidden by a younger store that covers the load: no flush.
 6. `lb` / `lbu` / `lh` / `lhu` / `lw` at every offset, with the sign bits set.
 7. A full store queue refuses stores and still takes loads.
-8. A misprediction while a load's read is in flight (latency 7): the slot is
-   taken by a load from another address before the old answer arrives, which
-   must be dropped.
-9. Two random programs of 3000 ops (about 40 flushes and 110 mispredictions
-   each), with a reset between.
+8. A misprediction while a load's read is in flight (latency 7): the
+   replacement load, from another address, waits for the slot until the old
+   answer comes back. Then 8 independent loads at latency 10: 6 or more reads
+   in flight at once.
+9. Two random programs of 3000 ops (about 70 flushes and 110 mispredictions
+   each), with a reset between. Memory latency 1 to 8: up to 5 reads in
+   flight, about 330 answered out of order and 90 loads waiting for their
+   slot per program (121330 checks).
 
 ### icache_tb: instruction cache
 
@@ -415,29 +426,43 @@ goes to memory on a hit; outside the RAM reads 0; the counters.
 4. Outside the RAM.
 5. 30000 random cycles (about 1700 hits and 3800 misses).
 
-### dcache_tb: data cache
+### dcache_tb: data cache (non-blocking)
 
-Same setup, with the testbench playing the LSQ (reads and writes with any byte
-enables). The model also keeps two copies of memory: what the program has
-written (golden) and what main memory holds. Every read must return the golden
-value; a miss whose victim is dirty must write it back first, at the victim's
-address, with exactly the golden bytes of that line; a clean victim must not
-be written.
+Two caches run side by side, one with 4 MSHRs and one with 1, each with 8
+lines of 16 bytes over 1 KiB of addresses. The testbench plays the LSQ (reads
+with distinct ids, writes with any byte enables) and main memory (lines, in
+order, latency 1 to 12, not always ready). With answers out of order and
+several misses at once, it does not model the cache's state; it checks
+properties instead, against two copies of memory: what the program has
+written (golden) and what main memory holds.
 
-1. A read miss, then hits on every word of the line.
-2. Back-to-back hits: one answer per cycle.
-3. A write hit makes the line dirty; evicting it writes the merged line back.
-4. A clean line is evicted without a write.
-5. A write miss reads the line, merges its bytes, and is dirty.
-6. Byte enables: one byte, a halfword, the whole word.
-7. Uncached: TOHOST and beyond the RAM (a read answers 0, a write changes nothing).
-8. A request changed while the cache is busy.
-9. 30000 random cycles (about 1200 hits, 3600 misses, 1400 writebacks).
+- every read gets exactly one answer, with its id and the golden value from
+  when the read was taken (0 outside the RAM)
+- a write-back is line-aligned and holds exactly the golden bytes of its line
+  at that moment; a line read is line-aligned
+- at the end, after reading every word back: every read answered, and the
+  counters agree with memory (misses = line reads, write-backs), with some
+  joins
+
+1. A read miss, then a hit that answers the next cycle.
+2. Hit under miss: a hit answers while an older miss waits (out of order).
+3. Miss under miss: two misses at other indices go to memory at once (with
+   1 MSHR the second waits).
+4. Reads joining a missing line: one line read, all answered.
+5. A write to a missing line: merged when it arrives, then written back dirty.
+6. Index conflict: a miss to another line at the index of a pending miss waits.
+7. All MSHRs busy: another miss waits, a hit does not.
+8. A missing line with 4 reads waiting: a fifth read waits.
+9. A dirty line replaced, then missed again: memory has the written bytes.
+10. Uncached: TOHOST and beyond the RAM.
+11. 30000 random cycles, then every word read back (with 4 MSHRs: about
+    7200 misses with up to 4 line reads at once, 1100 joins, 3000
+    write-backs; 32128 checks for both caches).
 
 ### mem_model_tb: memory model
 
 At latency 1 and 5: read data arrives exactly `LATENCY` cycles after the
-request, back-to-back reads come back in order, byte-enable writes change only
+request, back-to-back reads come back in order with their ids, byte-enable writes change only
 the selected bytes, a read after a write sees the new data, and reads outside
 memory return 0.
 
@@ -472,7 +497,11 @@ fails. For example:
   "no drain when the store queue is full", cannot matter with one read in
   flight). Mispredictions: a tail not moved back, a dropped load's read (in
   flight or sent that cycle) not ignored, ages compared without the wrap (6,
-  all caught)
+  all caught). Several reads in flight: a slot reused while its read is out,
+  no id sent, the wrong slot freed by an answer, one read at a time (4, all
+  caught); "an answer for a dropped load not ignored" survived and cannot
+  differ, since a slot with its read out is never reused, so the check was
+  removed from the LSQ
 - Multiplier: `mulhsu` with the wrong operand signed, `mulhu` taking the low
   half, no sign extension, input taken during a CDB stall, a flush that keeps a
   stage, only two stages (11, all caught). Mispredictions: no kill at the
@@ -486,12 +515,15 @@ fails. For example:
 - I-cache: tag or valid bit not compared, a wrong tag written, the wrong word
   returned on a hit or a miss, a fill sent while memory is not ready or not
   line-aligned, ready while waiting, a miss never answering (10, all caught)
-- D-cache: clean lines written back, a write hit or write miss leaving the
-  line clean, tag or valid bit not compared, a wrong tag written, write-back to
-  the wrong address, a write miss dropping its bytes, byte enables ignored,
-  TOHOST cached, requests sent while memory is not ready, ready while finishing
-  a miss, the wrong word on a hit, misses not counted (16, 15 caught; the one
-  left, "dirty without valid", cannot differ: a line is never dirty and invalid)
+- D-cache (non-blocking): written bytes not merged at the fill, only the
+  first waiting read answered, the wrong word or id for a waiting read, the
+  index-conflict check removed, a second MSHR for a line already missing, no
+  limit on reads per MSHR, taking a request while a line arrives, a merged
+  line left clean, the victim not invalidated at allocation, a hit reading
+  word 0, a join counted as a miss, joins not counted (14, all caught). The
+  limit on reads waiting for an answer survived and cannot matter, since ids
+  in flight are distinct and the answer queue holds one per id, so it was
+  removed. (The blocking D-cache of step 9: 16, 15 caught.)
 - line_mem: words of a line reversed, the instruction port reading the data
   address, reads that also write (3, all caught)
 - Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not

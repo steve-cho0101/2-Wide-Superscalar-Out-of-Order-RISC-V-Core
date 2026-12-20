@@ -32,7 +32,7 @@ checkpoint taken at that branch.
 | Branches | TAGE (4 tagged tables over a bimodal base), BTB for `jalr`, return address stack; 4 checkpoints, 1-cycle recovery |
 | Load/store | 8-entry load queue, 8-entry store queue, store-to-load forwarding, speculative load bypassing |
 | Memory | Request/response interface with variable latency; main memory latency is a parameter |
-| Caches | 4 KiB I-cache and D-cache (direct-mapped, blocking, write-back D-cache) in front of a line-wide memory, `CACHES=1`; non-blocking D-cache as a stretch goal |
+| Caches | 4 KiB I-cache and D-cache (direct-mapped) in front of a line-wide memory, `CACHES=1`; the D-cache is write-back and non-blocking (4 MSHRs: hit under miss, miss under miss, answers out of order) |
 
 Details: [docs/spec.md](docs/spec.md). Decisions and their reasons:
 [docs/design-log.md](docs/design-log.md).

@@ -60,7 +60,8 @@ module icache
     WAIT           // waiting for it
   } state_t;
   state_t state;
-  word_t  pend_addr;                   // the request that missed
+  word_t   pend_addr;                  // the request that missed
+  mem_id_t pend_id;
 
   logic [IDX_W-1:0] idx, p_idx;
   logic [TAG_W-1:0] tag, p_tag;
@@ -91,6 +92,7 @@ module icache
     if (rst) begin
       state     <= IDLE;
       pend_addr <= '0;
+      pend_id   <= '0;
       resp      <= '0;
       stats     <= '0;
       for (int i = 0; i < LINES; i++) valid[i] <= 1'b0;
@@ -98,6 +100,7 @@ module icache
       resp.valid <= 1'b0;
       case (state)
         IDLE: if (accept) begin
+          resp.id <= req.id;
           if (!cached) begin
             resp.valid <= 1'b1;
             resp.rdata <= '0;
@@ -109,6 +112,7 @@ module icache
             end else begin
               stats.misses <= stats.misses + 1;
               pend_addr    <= req.addr;
+              pend_id      <= req.id;
               state        <= FILL;
             end
           end
@@ -122,6 +126,7 @@ module icache
           valid[p_idx] <= 1'b1;
           resp.valid   <= 1'b1;
           resp.rdata   <= m_resp.rdata[32*p_ws +: 32];
+          resp.id      <= pend_id;
           state        <= IDLE;
         end
 

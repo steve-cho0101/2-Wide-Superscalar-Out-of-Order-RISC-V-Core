@@ -3,7 +3,7 @@
 // and a data port, using the request/response interface in core_pkg.
 //
 // Each port accepts one request per cycle (req_ready is always 1) and returns
-// read data LATENCY cycles later, in order. With LATENCY = 1 it behaves like a
+// read data LATENCY cycles later, in order, with the read's id. With LATENCY = 1 it behaves like a
 // plain synchronous RAM. Raise LATENCY to model slow DRAM, which is what makes
 // the caches and out-of-order execution matter.
 //
@@ -70,8 +70,10 @@ module mem_model
     end else begin
       i_pipe[0].valid <= i_req.valid && !i_req.we;
       i_pipe[0].rdata <= i_in_ram ? mem[i_idx] : '0;
+      i_pipe[0].id    <= i_req.id;
       d_pipe[0].valid <= d_req.valid && !d_req.we;
       d_pipe[0].rdata <= d_in_ram ? mem[d_idx] : '0;
+      d_pipe[0].id    <= d_req.id;
       for (int k = 1; k < LATENCY; k++) begin
         i_pipe[k] <= i_pipe[k-1];
         d_pipe[k] <= d_pipe[k-1];

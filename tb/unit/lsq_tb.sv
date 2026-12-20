@@ -16,7 +16,8 @@
 //     index, so a branch always has an index between two ops. Nothing is
 //     dispatched in a mispredict cycle (core_top holds it back), and nothing
 //     after the branch commits
-//   - memory: random latency, not always ready, answers reads in order
+//   - memory: random latency, not always ready, several reads outstanding,
+//     answered in any order (each with its read's id)
 //
 // Checked against a golden memory (bytes, updated as stores commit, in order):
 //   - every committed load has the value the golden memory gives at that point
@@ -27,26 +28,30 @@
 //     and bytes; memory equals the golden memory once they have drained
 //   - each CDB packet belongs to a live op, comes once, after it executed, with
 //     its prd / writes_rd; stores send writes_rd = 0
-//   - commit_store_addr / data, lq_tail / sq_tail, one read in flight at most
+//   - commit_store_addr / data, lq_tail / sq_tail
+//   - each read's id is the slot of an executed load reading that address,
+//     with no read of its own outstanding; a load is not dispatched into a
+//     slot whose read has not answered, and dispatch is refused only for a full
+//     queue or that reason
 //   - a flush ignores a dispatch or execute in the same cycle (driven on purpose)
 //   - after a misprediction: lq_tail / sq_tail are back at the first dropped
 //     load / store, no CDB packet comes for a dropped op, and a dropped load's
-//     read still in flight does not fill the slot's next load
+//     read still in flight does not fill anything
 //   - nothing commits for 300 cycles while ops are waiting: deadlock
 //
 //   1. Forwarding: a load after a known store to its word reads no memory
 //   2. Partial match: a load under a byte store waits until it is in memory
 //   3. Bypass with a violation: flush, replay, right value; and a flush while a
-//      younger load's read is in flight, whose slot is reused before the answer
+//      younger load's read is in flight: its slot waits for the answer
 //   4. Bypass of a store to another word, and to other bytes: no flush
 //   5. An unknown older store hidden by a younger store that covers the load
 //   6. lb / lbu / lh / lhu / lw at every offset, with sign bits set
 //   7. Full store queue: stores stall, loads still go in
 //   8. Misprediction while a load's read is in flight, with slow memory: the
-//      load's slot is reused by a load from another address before the old
-//      answer comes back
-//   9. Random programs, 6000 ops, with flushes and mispredictions, and a reset
-//      in the middle
+//      replacement load waits for the slot until the old answer comes back
+//  8b. Independent loads with slow memory: 6 or more reads in flight at once
+//   9. Random programs, 6000 ops, with flushes and mispredictions, memory
+//      answering out of order, and a reset in the middle
 //
 // Inputs change on the falling edge; outputs are checked just after.
 
@@ -211,11 +216,13 @@ module lsq_tb;
   st_t   hist [$];                // committed stores, for the flush check
   int    write_cyc [int];         // seq -> cycle its write reached memory
 
-  word_t mq_addr [$];             // memory reads waiting for their answer
-  int    mq_due  [$];
+  word_t   mq_addr [$];           // memory reads waiting for their answer
+  int      mq_due  [$];
+  mem_id_t mq_id   [$];
 
   int    cyc, seq_next, pi_next, lq_t, sq_t, idle;
   int    n_ld, n_st, n_flush, n_flush_busy, n_reads, n_br, n_br_busy, n_killed;
+  int    n_slot_wait, max_reads, n_ooo;
 
   // ---- Knobs -------------------------------------------------------------------------------
   int p_disp, p_commit, p_out, p_dready, lat_min, lat_max;
@@ -249,10 +256,11 @@ module lsq_tb;
     dmem_req_ready = 1'b0;
     dmem_resp      = '0;
     fl.delete();  wq.delete();  hist.delete();  write_cyc.delete();
-    mq_addr.delete();  mq_due.delete();
+    mq_addr.delete();  mq_due.delete();  mq_id.delete();
     pi_next = 0;  lq_t = 0;  sq_t = 0;  idle = 0;
     n_ld = 0;  n_st = 0;  n_flush = 0;  n_flush_busy = 0;  n_reads = 0;
     n_br = 0;  n_br_busy = 0;  n_killed = 0;
+    n_slot_wait = 0;  max_reads = 0;  n_ooo = 0;
     foreach (gold[i]) gold[i] = mem[i];   // stores not yet in memory are lost on reset
     @(negedge clk);
     @(negedge clk);
@@ -292,14 +300,20 @@ module lsq_tb;
     @(negedge clk);
     cyc++;
 
-    // Memory: answer the oldest read when its time comes (garbage otherwise)
+    // Memory: answer one read whose time has come, any of them (garbage otherwise)
     dmem_resp.valid = 1'b0;
     dmem_resp.rdata = $urandom;
-    if (mq_addr.size() > 0 && mq_due[0] <= cyc) begin
-      a = mq_addr.pop_front();
-      void'(mq_due.pop_front());
+    dmem_resp.id    = mem_id_t'($urandom);
+    cand.delete();
+    foreach (mq_due[i]) if (mq_due[i] <= cyc) cand.push_back(i);
+    if (cand.size() > 0) begin
+      k = cand[$urandom_range(0, cand.size() - 1)];
+      if (k != 0) n_ooo++;                        // passes an older read
+      a = mq_addr[k];
       dmem_resp.valid = 1'b1;
+      dmem_resp.id    = mq_id[k];
       for (int i = 0; i < 4; i++) dmem_resp.rdata[8*i +: 8] = mem[{a[31:2], 2'b00} - BASE + i];
+      mq_addr.delete(k);  mq_due.delete(k);  mq_id.delete(k);
     end
 
     // ROB: flush on a violated load at the head, else commit the head if done
@@ -308,7 +322,7 @@ module lsq_tb;
     // A branch: mispredicted after the first `cut` ops in flight (never with a flush)
     cut = -1;
     if (!do_flush && fl.size() > 0) begin
-      if (br_busy > 0 && dut.ld_busy) begin
+      if (br_busy > 0 && mq_addr.size() > 0) begin
         cut = 0;                                  // drop everything, the load in flight too
         br_busy--;
         n_br_busy++;
@@ -387,9 +401,16 @@ module lsq_tb;
           write_cyc[s.seq] = cyc;
         end
       end else begin
-        check(mq_addr.size() == 0, "a second load read while one is in flight");
+        k = -1;
+        foreach (fl[i]) if (fl[i].o.ld && fl[i].u.lq_idx == dmem_req.id) k = i;
+        check(k >= 0 && fl[k].executed && fl[k].o.addr[31:2] == a[31:2],
+              $sformatf("read of %08x with id %0d: not the slot of an executed load reading it", a, dmem_req.id));
+        foreach (mq_id[i])
+          check(mq_id[i] != dmem_req.id, $sformatf("a second read for slot %0d before the first answered", dmem_req.id));
         mq_addr.push_back(a);
         mq_due.push_back(cyc + $urandom_range(lat_min, lat_max));
+        mq_id.push_back(dmem_req.id);
+        if (mq_addr.size() > max_reads) max_reads = mq_addr.size();
         n_reads++;
       end
     end
@@ -451,7 +472,7 @@ module lsq_tb;
       check(reason, $sformatf("load from %08x flushed, but no older store to its bytes executed after it",
                               h.o.addr));
       n_flush++;
-      if (dut.ld_busy) n_flush_busy++;
+      if (mq_addr.size() > 0) n_flush_busy++;
       lq_t = int'(h.u.lq_idx);
       foreach (fl[i]) if (!fl[i].o.ld) begin
         sq_t = int'(fl[i].u.sq_idx);              // the oldest flushed store's slot
@@ -495,6 +516,10 @@ module lsq_tb;
     // ---- Dispatch
     if (disp && !do_flush && alloc_ready) begin
       if (o.ld) check(int'(lq_tail) == lq_t, $sformatf("lq_tail %0d, expected %0d", lq_tail, lq_t));
+      if (o.ld) foreach (mq_id[i])
+        check(int'(mq_id[i]) != lq_t, $sformatf("a load given slot %0d while its old read is outstanding", lq_t));
+      if (o.ld) check(!(dmem_resp.valid && int'(dmem_resp.id) == lq_t),
+                      $sformatf("a load given slot %0d in the cycle its old read answers", lq_t));
       else      check(int'(sq_tail) == sq_t, $sformatf("sq_tail %0d, expected %0d", sq_tail, sq_t));
       if (o.ld) lq_t = (lq_t + 1) % LQ_DEPTH;
       else      sq_t = (sq_t + 1) % SQ_DEPTH;
@@ -513,11 +538,16 @@ module lsq_tb;
       seq_next += 2;                              // every other ROB index: room for branches
     end
     if (disp && !do_flush && !alloc_ready) begin
-      // Only a full queue of its own kind may refuse it
+      // Only a full queue of its own kind may refuse it, or for a load, a read
+      // still due to the slot it would get
+      bit slot_busy = 1'b0;
+      if (o.ld) foreach (mq_id[i]) if (int'(mq_id[i]) == lq_t) slot_busy = 1'b1;
+      if (o.ld && dmem_resp.valid && int'(dmem_resp.id) == lq_t) slot_busy = 1'b1;   // answered now: free next cycle
       k = 0;
       foreach (fl[i]) if (fl[i].o.ld == o.ld) k++;
       if (!o.ld) foreach (wq[i]) k++;             // completed stores still hold their slot
-      check(k >= (o.ld ? LQ_DEPTH : SQ_DEPTH) - 1,
+      if (slot_busy) n_slot_wait++;
+      check(slot_busy || k >= (o.ld ? LQ_DEPTH : SQ_DEPTH) - 1,
             $sformatf("alloc refused a %s with only %0d in its queue", o.ld ? "load" : "store", k));
     end
 
@@ -676,7 +706,7 @@ module lsq_tb;
 
     // 8. Misprediction with a load's read in flight (memory latency 7): every op
     //    is dropped, and dispatched again as loads from other addresses, which
-    //    take the dropped load's slot before its answer comes back
+    //    must wait for the dropped load's slot until its answer comes back
     defaults();
     lat_min = 7;
     lat_max = 7;
@@ -687,6 +717,17 @@ module lsq_tb;
     for (int i = 0; i < 12; i++) prog.push_back(mk(1, 3'b010, BASE + 4 * (i % WORDS), 0));
     run_prog();
     check(n_br_busy == 3, $sformatf("misprediction during a read: happened %0d times, expected 3", n_br_busy));
+    check(n_slot_wait > 0, "misprediction during a read: no load waited for its slot");
+
+    // 8b. Independent loads with slow memory (latency 10): their reads overlap
+    defaults();
+    lat_min = 10;
+    lat_max = 10;
+    do_reset();
+    prog.delete();
+    for (int i = 0; i < 8; i++) prog.push_back(mk(1, 3'b010, BASE + 4 * i, 0));
+    run_prog();
+    check(max_reads >= 6, $sformatf("independent loads: at most %0d reads in flight, expected 6 or more", max_reads));
 
     // 9. Random programs: all the checks above, every cycle
     defaults();
@@ -695,7 +736,7 @@ module lsq_tb;
     p_out    = 70;
     p_dready = 70;
     lat_min  = 1;
-    lat_max  = 5;
+    lat_max  = 8;
     p_br     = 15;
     p_alter  = 50;
     for (int r = 0; r < 2; r++) begin
@@ -703,8 +744,9 @@ module lsq_tb;
       prog.delete();
       for (int i = 0; i < 3000; i++) prog.push_back(rand_op());
       run_prog(200000);
-      $display("random %0d: %0d loads, %0d stores committed, %0d memory reads, %0d flushes (%0d with a read in flight), %0d mispredictions (%0d ops dropped)",
-               r, n_ld, n_st, n_reads, n_flush, n_flush_busy, n_br, n_killed);
+      $display("random %0d: %0d loads, %0d stores committed, %0d memory reads (up to %0d at once, %0d answered out of order), %0d flushes (%0d with a read in flight), %0d mispredictions (%0d ops dropped), %0d loads waited for their slot",
+               r, n_ld, n_st, n_reads, max_reads, n_ooo, n_flush, n_flush_busy, n_br, n_killed, n_slot_wait);
+      check(max_reads >= 3 && n_ooo > 50, "random: too few reads overlapping to mean anything");
       check(n_flush > 20 && n_flush_busy > 0, "random: too few flushes to mean anything");
       check(n_br > 20 && n_killed > 50, "random: too few mispredictions to mean anything");
     end

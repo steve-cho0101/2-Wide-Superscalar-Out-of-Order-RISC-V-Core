@@ -36,6 +36,14 @@
 // move back to the first one. (A surviving load only ever skipped older stores,
 // so none of its skipped bits name a dropped store.)
 //
+// Several loads can wait for memory at once. Each read carries its load-queue
+// slot as its id, and the answer (in any order) goes to that slot. A slot is
+// not handed out again while its read is outstanding (rd_out), so an answer
+// always belongs to the load that sent it, or to nobody: a load dropped by a
+// flush or a misprediction leaves its slot outside the queue, and what the
+// answer writes there is overwritten at the next dispatch. Dispatch of a load
+// into such a slot waits for the answer.
+//
 // TODO
 //   [x] allocate a load-queue or store-queue entry in program order; give out lq/sq indices
 //   [x] address = rs1 + imm; stores also capture rs2 (data)
@@ -44,11 +52,12 @@
 //   [x] speculative load bypassing past unknown store addresses; violation check at
 //       store completion; flush from the load at commit
 //   [x] lb/lbu/lh/lhu/lw: byte select and sign extension
-//   [x] one load read in flight; a flushed load's answer is dropped
+//   [x] several load reads in flight, answered in any order (id = slot); a dropped
+//       load's slot is not reused until its answer is back
 //   [x] one port: a load read first, a draining store when the store queue is full
 //   [x] completed store buffer: commit moves sq_cmt; stores drain from sq_head
 //   [x] drop entries younger than a mispredicted branch; move the tails back
-//   [ ] more than one load in flight; younger loads pass a blocked older one
+//   [ ] younger loads pass an older one that waits for a store
 //   [ ] a predictor so a load that keeps being flushed waits for its store
 
 module lsq
@@ -128,9 +137,7 @@ module lsq
   logic [SQ_W:0] sq_tl;
   logic [LQ_W:0] lq_head, lq_tl;   // oldest uncommitted load, next free
 
-  logic            ld_busy;        // a load read is in flight
-  logic            ld_drop;        // ... for a load that has been flushed
-  logic [LQ_W-1:0] ld_idx;         // ... for this entry
+  logic            rd_out [LQ_DEPTH];  // the slot's memory read has not answered yet
 
   // ---- Byte lanes -------------------------------------------------------------------
   // Bytes a 1/2/4-byte access touches within its word.
@@ -183,7 +190,8 @@ module lsq
   assign sq_full = (sq_tl[SQ_W] != sq_head[SQ_W]) && (sq_tl[SQ_W-1:0] == sq_head[SQ_W-1:0]);
 
   // From the uop, not alloc_valid: alloc_valid is computed from alloc_ready.
-  assign alloc_ready = alloc_uop.d.is_load ? !lq_full : !sq_full;
+  // A load also waits for an answer still due to the slot it would get.
+  assign alloc_ready = alloc_uop.d.is_load ? !lq_full && !rd_out[lq_tl[LQ_W-1:0]] : !sq_full;
   assign lq_tail     = lq_tl[LQ_W-1:0];
   assign sq_tail     = sq_tl[SQ_W-1:0];
 
@@ -267,15 +275,13 @@ module lsq
   end
 
   // ---- Memory port: a load read first, else drain a completed store ------------------
-  // A full store queue drains first, so loads cannot keep stores out forever.
-  // (With one read in flight this cannot happen yet: while a read is out, the
-  // port is free for stores. It matters once more reads can be in flight.)
-  logic ld_want, st_drain, ld_req_fire, st_fire, resp_now;
-  assign ld_want     = ld_mem && !ld_busy;
+  // A full store queue drains first, so a stream of loads cannot keep stores
+  // out forever.
+  logic ld_want, st_drain, ld_req_fire, st_fire;
+  assign ld_want     = ld_mem;
   assign st_drain    = (sq_head != sq_cmt) && (!ld_want || sq_full);
   assign ld_req_fire = ld_want && !st_drain && dmem_req_ready;
   assign st_fire     = st_drain && dmem_req_ready;
-  assign resp_now    = ld_busy && dmem_resp.valid;
 
   always_comb begin
     dmem_req = '0;
@@ -288,6 +294,7 @@ module lsq
     end else if (ld_want) begin
       dmem_req.valid = 1'b1;
       dmem_req.addr  = lq[ld_pick].addr;
+      dmem_req.id    = ld_pick;
     end
   end
 
@@ -371,15 +378,22 @@ module lsq
       sq_head <= '0;
       sq_cmt  <= '0;
       sq_tl   <= '0;
-      ld_busy <= 1'b0;
-      ld_drop <= 1'b0;
-      for (int i = 0; i < LQ_DEPTH; i++) lq[i] <= '0;
+      for (int i = 0; i < LQ_DEPTH; i++) lq[i]     <= '0;
+      for (int i = 0; i < LQ_DEPTH; i++) rd_out[i] <= 1'b0;
       for (int i = 0; i < SQ_DEPTH; i++) sq[i] <= '0;
     end else begin
       // The memory port runs on through a flush: a read already sent still
-      // answers (and is dropped), and completed stores keep draining.
-      ld_busy <= (ld_busy && !resp_now) || ld_req_fire;
-      if (resp_now) ld_drop <= 1'b0;
+      // answers, and completed stores keep draining.
+      if (ld_req_fire) rd_out[ld_pick] <= 1'b1;
+      if (dmem_resp.valid) begin
+        rd_out[dmem_resp.id] <= 1'b0;
+        // To the load that sent it. If that load has been dropped, its slot is
+        // outside the queue and nobody can have it until now (rd_out), so the
+        // write is harmless: dispatch rewrites the whole entry.
+        lq[dmem_resp.id].done  <= 1'b1;
+        lq[dmem_resp.id].value <= load_value(lq[dmem_resp.id].funct3, lq[dmem_resp.id].addr[1:0],
+                                             dmem_resp.rdata);
+      end
 
       if (st_fire) begin
         sq[sq_head[SQ_W-1:0]] <= '0;
@@ -390,7 +404,6 @@ module lsq
         // Everything not committed goes: all loads, the uncommitted stores
         lq_tl   <= lq_head;
         sq_tl   <= sq_cmt;
-        ld_drop <= (ld_busy && !resp_now) || ld_req_fire;
       end else begin
         // Dispatch
         if (alloc_valid && alloc_ready) begin
@@ -444,11 +457,6 @@ module lsq
         if (ld_req_fire) begin
           lq[ld_pick].issued  <= 1'b1;
           lq[ld_pick].skipped <= ld_skipped;
-          ld_idx              <= ld_pick;
-        end
-        if (resp_now && !ld_drop) begin
-          lq[ld_idx].done  <= 1'b1;
-          lq[ld_idx].value <= load_value(lq[ld_idx].funct3, lq[ld_idx].addr[1:0], dmem_resp.rdata);
         end
 
         // CDB
@@ -472,14 +480,10 @@ module lsq
 
         // Misprediction: drop the younger entries (dispatch is held back this
         // cycle, so these do not race an allocation). A read in flight for a
-        // dropped load, or sent this cycle, is ignored when it answers. Its slot
-        // may be reused before then; the answer is still matched by ld_drop.
+        // dropped load is ignored when it answers (see rd_out).
         if (recover) begin
           lq_tl <= lq_keep_tl;
           sq_tl <= sq_keep_tl;
-          if ((ld_busy && !resp_now && br_kills(br, rob_head, lq[ld_idx].rob_idx)) ||
-              (ld_req_fire && br_kills(br, rob_head, lq[ld_pick].rob_idx)))
-            ld_drop <= 1'b1;
         end
       end
     end

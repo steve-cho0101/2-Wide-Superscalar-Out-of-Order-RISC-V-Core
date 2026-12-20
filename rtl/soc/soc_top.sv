@@ -23,7 +23,8 @@ module soc_top
   parameter int PRED    = PRED_TAGE,     // branch predictor (core_pkg::PRED_*)
   parameter int CACHES   = 0,            // 1: I-cache and D-cache in front of memory
   parameter int IC_BYTES = ICACHE_BYTES,
-  parameter int DC_BYTES = DCACHE_BYTES
+  parameter int DC_BYTES = DCACHE_BYTES,
+  parameter int MSHRS    = DCACHE_MSHRS  // D-cache misses at once (1: about blocking)
 )(
   input  logic          clk,
   input  logic          rst,
@@ -68,7 +69,7 @@ module soc_top
       .stats       (ic_stats)
     );
 
-    dcache #(.BYTES(DC_BYTES)) u_dcache (
+    dcache #(.BYTES(DC_BYTES), .MSHRS(MSHRS)) u_dcache (
       .clk         (clk),
       .rst         (rst),
       .req         (dmem_req),

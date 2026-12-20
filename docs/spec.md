@@ -32,7 +32,7 @@ All in `rtl/core_pkg.sv`.
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
 | Issue queue | 16 entries, unified **(open)** | Split per unit if select logic limits timing |
-| Load / store queue | 8 + 8 | Committed stores stay in the store queue until they drain to memory |
+| Load / store queue | 8 + 8 | Committed stores stay in the store queue until they drain to memory; up to 8 loads reading memory at once (the slot is the read's id) |
 | Branch checkpoints | 4 | Rename stalls when all are in use |
 | Branch predictor | TAGE (default), bimodal, or none | `PRED=2/1/0`; compared in [Branch prediction](#branch-prediction) |
 | BHT | 256 × 2-bit | The bimodal predictor, and TAGE's base table |
@@ -46,7 +46,8 @@ All in `rtl/core_pkg.sv`.
 | Main memory | 64 KiB at 0x0, `MEM_LATENCY` cycles per read (default 1) | Simulation model: words without caches (`mem_model.sv`), 16-byte lines with them (`line_mem.sv`); one request per cycle per port |
 | Caches | off by default (`CACHES=1`) | Compared in [Performance](#performance) |
 | I-cache | 4 KiB, direct-mapped, 16-byte lines, blocking | `ICACHE=` bytes; a hit answers the next cycle |
-| D-cache | 4 KiB, direct-mapped, 16-byte lines, blocking, write-back, write-allocate | `DCACHE=` bytes; non-blocking is step 10 |
+| D-cache | 4 KiB, direct-mapped, 16-byte lines, non-blocking, write-back, write-allocate | `DCACHE=` bytes |
+| D-cache MSHRs | 4, up to 4 reads waiting on each | `MSHRS=` (a power of two; 1 handles one miss at a time) |
 
 ## Interfaces
 
@@ -72,13 +73,20 @@ transfer when both are high. A stage must not make `valid` depend on `ready`.
 Fetch and the LSQ talk to memory through the same request/response interface, so the
 caches can be inserted later without changing them:
 
-- A request (`mem_req_t`: address, write enable, byte enables, write data) is accepted
-  on a cycle where `req.valid && req_ready`.
-- Every read gets exactly one response (`mem_resp_t`) some cycles later. Responses come
-  back **in the order the reads were accepted**. Writes get no response.
+- A request (`mem_req_t`: address, write enable, byte enables, write data, id) is
+  accepted on a cycle where `req.valid && req_ready`. `req_ready` may depend on the
+  request (the D-cache takes a hit while it refuses a miss).
+- Every read gets exactly one response (`mem_resp_t`: data and the read's id) some
+  cycles later. Responses may come back **in any order**; the id says which read
+  it answers. A requester keeps the ids of its reads in flight distinct
+  (`MEM_ID_W` = 3 bits, so 8 at most). Writes get no response.
 - The number of cycles is **not fixed**: without caches it is `MEM_LATENCY`; with
   caches it is 1 on a hit and `MEM_LATENCY` plus a few cycles on a miss.
   Fetch and the LSQ must work for any latency.
+- Fetch has one read in flight and uses id 0. The LSQ sends a load's queue slot
+  as the id, and a slot is not given to a new load while its read is still out
+  (a flushed load's answer still arrives and is ignored).
+- `mem_model` and the I-cache answer in order; only the D-cache reorders.
 
 Test with slow memory from the start: `make check TEST=sum MEM_LATENCY=30` should pass,
 only with a lower IPC.
@@ -95,18 +103,36 @@ word interface either way: a hit simply answers the next cycle.
    `req_ready` goes low, the line is read, and the instruction comes back the
    cycle after it arrives. Nothing writes code (no self-modifying code; no
    `fence.i`), so the I-cache never sees stores.
-2. **D-cache** (`rtl/cache/dcache.sv`): direct-mapped, blocking, write-back,
-   write-allocate, a dirty bit per line. A miss first writes back a dirty
-   victim, then reads the line, then finishes: a read answers, a write merges
-   its bytes and leaves the line dirty. Addresses outside the RAM (TOHOST)
-   bypass it: a read answers 0, a write is dropped (soc_top sees it).
-3. **Next, non-blocking D-cache (step 10).** Miss status holding registers
-   (MSHRs) let several loads miss at once and hits be served while misses are
-   outstanding; the LSQ then needs more than one read in flight.
+2. **D-cache** (`rtl/cache/dcache.sv`): direct-mapped, non-blocking,
+   write-back, write-allocate, a dirty bit per line. Addresses outside the RAM
+   (TOHOST) bypass it: a read answers 0, a write is dropped (soc_top sees it).
+   - A miss takes an MSHR (miss status holding register, `MSHRS` of them) and
+     sends the line read. The victim is written back (if dirty) and
+     invalidated right then; its write-back goes to memory before the read, in
+     one queue, so a later miss to the victim reads what was written back.
+   - Meanwhile the cache keeps taking requests: hits are served (hit under
+     miss), a miss to another line takes another MSHR (miss under miss), and
+     an access to a line already on its way joins its MSHR: a read waits
+     there (up to `MSHR_TARGETS` = 4 per MSHR), a write's bytes are kept
+     there.
+   - When the line arrives, the kept bytes are merged into it, it is
+     installed (dirty if anything was merged), and every waiting read is
+     answered, one per cycle, through an answer queue. Answers go out by id,
+     so a hit answers before an older miss.
+   - `req_ready` is low for a miss when no MSHR is free or its index already
+     has one for another line; for a read when its MSHR has 4 reads waiting;
+     and in a cycle a line arrives.
+   - Reads waiting on a line see every write accepted before the line
+     arrives, even writes accepted after them. The LSQ never lets that
+     matter: stores reach the cache only after they commit (so no younger
+     load is waiting), and a load that read past an older store to the same
+     bytes is flushed anyway.
 
 A miss costs the memory latency plus two cycles (one to notice the miss, one
 to send the request), plus the latency again if a dirty line goes back first
-(no write buffer).
+(no write buffer). Several misses overlap: memory takes a request per cycle.
+With `MSHRS=1` the cache handles one miss at a time but still serves hits and
+joins meanwhile.
 
 ## Branch prediction
 
@@ -167,26 +193,47 @@ committed (so the cycle count ends there, and the committed count equals the
 trace), checks that both sets add up to the cycles, and prints a `PERF` line
 that `scripts/perf_table.py` (`make perf`) collects into the tables below.
 
-IPC with TAGE, by memory latency, without and with caches (4 KiB each):
+IPC with TAGE, by memory latency, without and with caches (4 KiB each, 4
+D-cache MSHRs):
 
 | Program | Instructions | lat 1 | lat 5 | lat 5, caches | lat 20 | lat 20, caches | lat 50 | lat 50, caches |
 |---|---|---|---|---|---|---|---|---|
-| `sum` | 440 | 0.934 | 0.197 | 0.837 | 0.049 | 0.618 | 0.020 | 0.369 |
+| `sum` | 440 | 0.934 | 0.197 | 0.837 | 0.049 | 0.651 | 0.020 | 0.451 |
 | `bp_patterns` | 13836 | 0.995 | 0.200 | 0.989 | 0.050 | 0.972 | 0.020 | 0.940 |
-| `bp_sort` | 14997 | 0.905 | 0.196 | 0.894 | 0.049 | 0.846 | 0.020 | 0.755 |
+| `bp_sort` | 14997 | 0.906 | 0.196 | 0.895 | 0.049 | 0.865 | 0.020 | 0.808 |
 | `isa_edge` | 168 | 0.403 | 0.197 | 0.309 | 0.049 | 0.156 | 0.020 | 0.071 |
-| `mem_order` | 116 | 0.487 | 0.194 | 0.387 | 0.049 | 0.227 | 0.019 | 0.125 |
+| `mem_order` | 116 | 0.487 | 0.194 | 0.388 | 0.049 | 0.228 | 0.019 | 0.125 |
+| `stream` | 28703 | 0.998 | 0.200 | 0.996 | 0.050 | 0.956 | 0.020 | 0.709 |
 
-Cache misses (the same at every latency, give or take wrong-path fetches);
-no line was ever written back, since every program's data fits:
+Cache misses (the same at every latency, give or take wrong-path accesses). A
+miss is a line read from memory; a join is an access to a line already on its
+way, which waits for it without a read of its own:
 
-| Program | I-cache accesses | I misses | D-cache accesses | D misses |
-|---|---|---|---|---|
-| `sum` | 462 | 10 (2.2%) | 97 | 9 (9.3%) |
-| `bp_patterns` | 13886 | 16 (0.1%) | 5 | 2 |
-| `bp_sort` | 16293 | 39 (0.2%) | 4213 | 40 (0.9%) |
-| `isa_edge` | 175 | 43 (24.6%) | 10 | 1 |
-| `mem_order` | 205 | 14 (6.8%) | 67 | 2 (3.0%) |
+| Program | I-cache accesses | I misses | D-cache accesses | D misses | D joins | write-backs |
+|---|---|---|---|---|---|---|
+| `sum` | 462 | 10 (2.2%) | 97 | 9 (9.3%) | 22 | 0 |
+| `bp_patterns` | 13886 | 16 (0.1%) | 5 | 2 | 0 | 0 |
+| `bp_sort` | 16268 | 39 (0.2%) | 4214 | 40 (0.9%) | 92 | 0 |
+| `isa_edge` | 175 | 43 (24.6%) | 10 | 1 | 1 | 0 |
+| `mem_order` | 205 | 14 (6.8%) | 66 | 2 (3.0%) | 0 | 0 |
+| `stream` | 28755 | 13 (0.0%) | 6657 | 2051 (30.8%) | 4600 | 1026 |
+
+`stream` walks an 8 KiB array (twice the D-cache) four times: the startup
+code zeroes it, `main` fills it, sums it, then sums one word per line. Each
+pass misses on all 512 lines; in the first three, the other three words of a
+line join its miss.
+
+D-cache MSHRs at latency 20 with caches: IPC, and % of cycles the ROB head is
+a load still waiting:
+
+| Program | IPC, 1 MSHR | 2 | 4 | load wait, 1 MSHR | 2 | 4 |
+|---|---|---|---|---|---|---|
+| `sum` | 0.648 | 0.651 | 0.651 | 0.9 | 0.9 | 0.9 |
+| `bp_patterns` | 0.972 | 0.972 | 0.972 | 0.0 | 0.0 | 0.0 |
+| `bp_sort` | 0.852 | 0.864 | 0.865 | 3.5 | 3.7 | 3.6 |
+| `isa_edge` | 0.156 | 0.156 | 0.156 | 1.7 | 1.7 | 1.7 |
+| `mem_order` | 0.228 | 0.228 | 0.228 | 21.8 | 17.9 | 17.9 |
+| `stream` | 0.620 | 0.874 | 0.956 | 27.2 | 11.7 | 3.4 |
 
 Where the cycles go with TAGE at latency 1 (% of cycles; blank is zero):
 
@@ -194,9 +241,10 @@ Where the cycles go with TAGE at latency 1 (% of cycles; blank is zero):
 |---|---|---|---|---|---|---|---|---|
 | `sum` | 93.4 | 1.9 | 1.3 |  | 1.3 |  | 2.1 |  |
 | `bp_patterns` | 99.5 | 0.2 | 0.0 |  |  |  | 0.2 |  |
-| `bp_sort` | 90.5 | 2.2 | 3.9 | 1.0 | 0.0 |  | 2.3 |  |
+| `bp_sort` | 90.6 | 2.2 | 3.6 | 1.0 | 0.0 |  | 2.5 |  |
 | `isa_edge` | 40.3 | 0.7 | 2.2 |  | 0.5 | 55.9 | 0.5 |  |
 | `mem_order` | 48.7 | 17.2 | 23.5 | 3.8 |  |  | 1.7 | 5.0 |
+| `stream` | 99.8 | 0.1 | 0.0 | 0.0 |  |  | 0.0 |  |
 
 | Program | dispatch | recovery | refill | fetch | ROB full | no checkpoint |
 |---|---|---|---|---|---|---|
@@ -205,19 +253,21 @@ Where the cycles go with TAGE at latency 1 (% of cycles; blank is zero):
 | `bp_sort` | 95.2 | 1.6 | 3.2 | 0.0 |  |  |
 | `isa_edge` | 48.0 | 0.2 | 0.5 | 0.5 | 20.1 | 30.7 |
 | `mem_order` | 80.3 | 6.3 | 12.6 | 0.8 |  |  |
+| `stream` | 99.9 | 0.0 | 0.1 | 0.0 |  |  |
 
 (The issue queue, load queue, store queue and free list never filled; their
 columns are left out.)
 
 At latency 20 with caches:
 
-| Program | commit | ROB empty | head: load | div | dispatch | refill | fetch | SQ full |
+| Program | commit | ROB empty | head: load | div | dispatch | refill | fetch | ROB full |
 |---|---|---|---|---|---|---|---|---|
-| `sum` | 61.8 | 32.3 | 0.8 |  | 63.1 | 10.0 | 21.1 | 5.1 |
+| `sum` | 65.1 | 29.9 | 0.9 |  | 66.4 | 10.5 | 22.2 |  |
 | `bp_patterns` | 97.2 | 2.4 | 0.0 |  | 97.3 | 0.9 | 1.6 |  |
-| `bp_sort` | 84.6 | 7.9 | 3.7 |  | 89.0 | 4.5 | 3.0 | 2.0 |
+| `bp_sort` | 86.5 | 6.4 | 3.6 |  | 90.8 | 4.6 | 3.1 |  |
 | `isa_edge` | 15.6 | 54.7 | 1.7 | 21.7 | 16.0 | 1.9 | 82.0 |  |
-| `mem_order` | 22.7 | 49.6 | 22.0 |  | 35.1 | 15.1 | 47.1 |  |
+| `mem_order` | 22.8 | 53.6 | 17.9 |  | 35.0 | 19.1 | 43.2 |  |
+| `stream` | 95.6 | 0.6 | 3.4 |  | 95.7 | 0.3 | 0.6 | 3.3 |
 
 What this shows:
 
@@ -233,19 +283,27 @@ What this shows:
   at 20, 0.02 at 50), and 92 to 95% of dispatch slots find nothing to
   dispatch at latency 20.
 - With caches, the two longer programs keep most of their latency-1 speed
-  even at latency 50 (`bp_patterns` 0.940, `bp_sort` 0.755): their code and
+  even at latency 50 (`bp_patterns` 0.940, `bp_sort` 0.808): their code and
   data fit, so they miss only the first time they touch a line.
 - The short programs (a few hundred instructions) gain less: they are mostly
   first-touch misses. `isa_edge` misses on a quarter of its fetches (it runs
   straight through its code once), and at latency 20 fetch still leaves 82%
   of its dispatch slots empty.
-- The store queue fills for the first time (`sum` 5.1%, `bp_sort` 2.0% of
-  dispatch slots): a store that misses waits for its whole line
-  (write-allocate) and the stores behind it wait too, since the cache blocks.
-  A non-blocking D-cache (step 10) or a write buffer would hide that.
-  (`mem_order`'s 22% waiting on loads is not the cache: it is the same at
-  latency 1 without caches: the program is built around loads that are
-  flushed and run again.)
+- Several MSHRs pay off when misses are independent: `stream` misses on 31%
+  of its accesses and still runs at 0.956 at latency 20 with 4 MSHRs, against
+  0.620 with one, because four line reads are in flight at once (load wait
+  27% → 3%). Even at latency 50 it keeps 0.709. Programs that rarely miss
+  barely change.
+- The non-blocking cache also helped with a single MSHR. With the blocking
+  cache (step 9), a store that missed held up the stores behind it and the
+  store queue filled (`sum` 5.1%, `bp_sort` 2.0% of dispatch slots at latency
+  20). Now a write to a missing line joins its MSHR, the store queue never
+  fills, and IPC at latency 20 went from 0.618 to 0.651 (`sum`) and from
+  0.846 to 0.865 (`bp_sort`); at latency 50 from 0.369 to 0.451 and from
+  0.755 to 0.808.
+- `mem_order`'s 18 to 22% waiting on loads is not the cache: it is the same
+  at latency 1 without caches. The program is built around loads that are
+  flushed and run again.
 
 ## Recovery
 
@@ -309,5 +367,5 @@ and an IPC comparison with the conservative version.
 - [x] 7. Multiplier and divider (done before step 6: `sum` and `isa_edge` need them)
 - [x] 8. Random-program tests; performance counters and IPC table
 - [x] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
-- [ ] 10. Non-blocking D-cache (MSHRs) (stretch)
+- [x] 10. Non-blocking D-cache (MSHRs) (stretch)
 - [ ] 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost

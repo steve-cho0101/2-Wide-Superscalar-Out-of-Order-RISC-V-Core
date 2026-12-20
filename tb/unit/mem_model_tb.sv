@@ -3,7 +3,8 @@
 //
 // Checks, at latency 1 and latency 5: read data arrives exactly LATENCY cycles
 // after the request, back-to-back reads come back in order, byte-enable writes
-// change only the selected bytes, and a read after a write sees the new data.
+// change only the selected bytes, a read after a write sees the new data, and
+// each answer carries its read's id.
 //
 // Then line_mem (the memory behind the caches), at latency 3: word k of a line
 // is the k-th word of the array the testbench loads, a written line reads back
@@ -92,7 +93,7 @@ module mem_model_tb;
 
   // Drive one request on both memories for one cycle.
   task automatic send(logic we, word_t addr, logic [3:0] be, word_t wdata);
-    req_a = '{valid: 1'b1, addr: addr, we: we, be: be, wdata: wdata};
+    req_a = '{valid: 1'b1, addr: addr, we: we, be: be, wdata: wdata, id: '0};
     req_b = req_a;
     @(posedge clk);
     #1;
@@ -115,7 +116,7 @@ module mem_model_tb;
         mem_req_t r;
         r = '0;
         if (sent < addrs.size()) begin
-          r = '{valid: 1'b1, addr: addrs[sent], we: 1'b0, be: 4'b0, wdata: '0};
+          r = '{valid: 1'b1, addr: addrs[sent], we: 1'b0, be: 4'b0, wdata: '0, id: mem_id_t'(sent + 3)};
           sent_at.push_back(cycle);
           sent++;
         end
@@ -130,6 +131,8 @@ module mem_model_tb;
             int waited = cycle - sent_at[got];
             if (waited != lat)
               begin $display("FAIL %s (latency %0d): read %0d answered after %0d cycles", name, lat, got, waited); errors++; end
+            if (resp.id !== mem_id_t'(got + 3))
+              begin $display("FAIL %s (latency %0d): read %0d came back with id %0d", name, lat, got, resp.id); errors++; end
             if (resp.rdata !== expected[got])
               begin $display("FAIL %s (latency %0d): read %0d got %08x, expected %08x", name, lat, got, resp.rdata, expected[got]); errors++; end
             got++;

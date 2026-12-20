@@ -16,6 +16,38 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-20: Non-blocking D-cache with MSHRs; memory reads carry an id
+
+Context: Step 10. The blocking D-cache stalls everything behind a miss, and
+the LSQ had one read in flight, so there was nothing to overlap anyway. With
+the blocking cache the store queue filled behind store misses.
+Options: (a) keep responses in order and only let hits pass misses inside the
+cache, holding their answers back; (b) give each read an id and let answers
+come back in any order; for writes to a missing line: (c) block them, or (d)
+keep their bytes in the MSHR and merge them when the line arrives.
+Decision: (b) and (d). `mem_req_t` / `mem_resp_t` got an id (`MEM_ID_W` = 3
+bits); the LSQ sends the load's queue slot and keeps up to 8 reads in flight;
+a slot is not reused while its read is out, so a flushed load's late answer
+cannot land on a new load (that rule replaced the old "drop the answer" flag).
+The D-cache has `MSHRS` = 4 MSHRs of up to 4 waiting reads each, one queue
+toward memory (the victim's write-back goes before the line read, so a later
+miss to the victim reads it back correctly), and an answer queue of 8 (one per
+id, so it cannot overflow). The victim is written back and invalidated when
+the MSHR is allocated, not when the line arrives, so nothing else needs the
+old line meanwhile. Merging writes at the fill means a waiting read sees
+writes accepted after it; the LSQ never lets that matter (stores reach the
+cache only after commit, and a load that read past an older store is
+flushed). Misses now count line reads only; accesses to a line already on its
+way count as joins. A new test, `stream`, walks an array twice the size of
+the D-cache so misses are frequent and independent.
+Result: `stream` at latency 20 runs at 0.620 IPC with 1 MSHR, 0.874 with 2 and
+0.956 with 4 (load wait at the ROB head 27% → 3%). The other programs barely
+miss and gain from the non-blocking writes rather than from extra MSHRs: the
+store queue no longer fills, and at latency 20 `sum` went from 0.618 to 0.651
+and `bp_sort` from 0.846 to 0.865 (at latency 50: 0.369 → 0.451, 0.755 →
+0.808). D-cache mutation testing: 14 bugs, all caught; the one survivor (a
+limit on reads waiting for an answer) was redundant and removed.
+
 ## 2026-12-19: Blocking direct-mapped caches, compared at the same memory latency
 
 Context: Step 9. Without caches, fetch (one request in flight) delivers one

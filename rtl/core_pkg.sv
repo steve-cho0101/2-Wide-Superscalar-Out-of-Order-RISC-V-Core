@@ -164,22 +164,32 @@ package core_pkg;
   // Memory interface (core <-> caches <-> memory)
   //
   // A request is accepted on a cycle where req.valid && req_ready. Every read
-  // gets exactly one response, resp.valid with the data, some cycles later;
-  // responses come back in the order the reads were accepted. Writes get no
-  // response. The number of cycles is not fixed: it is MEM_LATENCY without
-  // caches, and depends on hit or miss with them.
+  // gets exactly one response, resp.valid with the data, some cycles later,
+  // carrying the id the read was sent with. Responses may come back in any
+  // order (the non-blocking D-cache answers a hit while an older miss waits);
+  // the requester matches them by id. Writes get no response. The number of
+  // cycles is not fixed: it is MEM_LATENCY without caches, and depends on hit
+  // or miss with them. req_ready may depend on the request itself.
+  //
+  // The LSQ uses the load-queue slot as the id; fetch has one request in
+  // flight and sends 0.
   // ---------------------------------------------------------------------------
+  localparam int MEM_ID_W = LQ_W;
+  typedef logic [MEM_ID_W-1:0] mem_id_t;
+
   typedef struct packed {
     logic       valid;
     word_t      addr;      // byte address; the low two bits are ignored
     logic       we;        // 1 = write
     logic [3:0] be;        // byte enables for writes
     word_t      wdata;
+    mem_id_t    id;        // reads: returned with the response
   } mem_req_t;
 
   typedef struct packed {
-    logic  valid;
-    word_t rdata;          // the whole aligned word; the requester selects bytes
+    logic    valid;
+    word_t   rdata;        // the whole aligned word; the requester selects bytes
+    mem_id_t id;           // the read's id
   } mem_resp_t;
 
   // ---------------------------------------------------------------------------
@@ -194,6 +204,8 @@ package core_pkg;
   localparam int LINE_WORDS   = LINE_BYTES / 4;
   localparam int ICACHE_BYTES = 4096;                   // default sizes; soc_top parameters
   localparam int DCACHE_BYTES = 4096;
+  localparam int DCACHE_MSHRS = 4;                      // lines missing at once
+  localparam int MSHR_TARGETS = 4;                      // reads waiting on one missing line
 
   typedef logic [8*LINE_BYTES-1:0] line_t;              // word k in bits 32k+31..32k
 
@@ -230,7 +242,8 @@ package core_pkg;
   // Cache counters (soc_top -> tb_top)
   typedef struct packed {
     count_t accesses;      // requests to cached addresses
-    count_t misses;
+    count_t misses;        // lines fetched from memory
+    count_t joins;         // D-cache: accesses to a line already on its way (they join its MSHR)
     count_t writebacks;    // dirty lines written back (D-cache)
   } cache_stats_t;
   typedef struct packed {

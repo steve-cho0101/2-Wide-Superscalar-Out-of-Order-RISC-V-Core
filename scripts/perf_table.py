@@ -2,6 +2,7 @@
 """Run the benchmarks on several core configurations and print markdown tables.
 
     python3 scripts/perf_table.py [--tests sum bp_sort] [--mem 1:0 20:0 20:1] [--slots 1:0 20:1]
+                                  [--mshrs-lat 20]
     (or: make perf)
 
 Every run is a `make check` (so a wrong answer stops the table); the numbers
@@ -10,7 +11,9 @@ build/perf/<test>_<config>.log. Tables:
   - branch predictors (none, bimodal, TAGE) at memory latency 1, no caches:
     IPC and mispredictions per 1000 instructions
   - memory: IPC with TAGE for each --mem LATENCY:CACHES pair
-  - caches: miss rates and writebacks, for the configurations with caches
+  - caches: miss rates, joins and writebacks, for the configurations with caches
+  - MSHRs: IPC with caches at --mshrs-lat for 1, 2 and 4 D-cache MSHRs
+    (the other tables use 4)
   - where the commit slot and the dispatch slot went (% of cycles), for each
     --slots LATENCY:CACHES pair, with TAGE
 """
@@ -22,7 +25,8 @@ import subprocess
 import sys
 
 PRED_NAMES = {0: "none", 1: "bimodal", 2: "TAGE"}
-TESTS = ["sum", "bp_patterns", "bp_sort", "isa_edge", "mem_order"]
+TESTS = ["sum", "bp_patterns", "bp_sort", "isa_edge", "mem_order", "stream"]
+MSHRS = (1, 2, 4)
 
 COMMIT = [("c_commit", "commit"), ("c_empty", "ROB empty"), ("c_load", "load"),
           ("c_store", "store"), ("c_mul", "mul"), ("c_div", "div"), ("c_alu", "alu"),
@@ -37,11 +41,12 @@ def name(lat: int, caches: int) -> str:
     return f"lat {lat}" + (", caches" if caches else "")
 
 
-def run(test: str, lat: int, pred: int, caches: int, logs: pathlib.Path) -> dict:
-    tag = f"{test}_lat{lat}_p{pred}_c{caches}"
+def run(test: str, lat: int, pred: int, caches: int, mshrs: int, logs: pathlib.Path) -> dict:
+    tag = f"{test}_lat{lat}_p{pred}_c{caches}_m{mshrs}"
     cmd = ["make", "--no-print-directory", "check", f"TEST={test}", f"MEM_LATENCY={lat}",
-           f"PRED={pred}", f"CACHES={caches}", "MAX_CYCLES=10000000"]
-    print(f"  {test}, latency {lat}, {PRED_NAMES[pred]}, caches {caches}", file=sys.stderr, flush=True)
+           f"PRED={pred}", f"CACHES={caches}", f"MSHRS={mshrs}", "MAX_CYCLES=10000000"]
+    print(f"  {test}, latency {lat}, {PRED_NAMES[pred]}, caches {caches}, {mshrs} MSHRs",
+          file=sys.stderr, flush=True)
     r = subprocess.run(cmd, capture_output=True, text=True)
     out = r.stdout + r.stderr
     (logs / f"{tag}.log").write_text(out)
@@ -80,6 +85,8 @@ def main() -> None:
                     help="LATENCY:CACHES pairs for the memory table")
     ap.add_argument("--slots", nargs="+", default=["1:0", "20:0", "20:1"],
                     help="LATENCY:CACHES pairs for the slot tables")
+    ap.add_argument("--mshrs-lat", type=int, default=20,
+                    help="memory latency for the MSHR table")
     a = ap.parse_args()
     mem, slots = pairs(a.mem), pairs(a.slots)
 
@@ -87,10 +94,11 @@ def main() -> None:
     logs.mkdir(parents=True, exist_ok=True)
     res = {}
 
-    def get(t, lat, pred, caches):
-        if (t, lat, pred, caches) not in res:
-            res[t, lat, pred, caches] = run(t, lat, pred, caches, logs)
-        return res[t, lat, pred, caches]
+    def get(t, lat, pred, caches, mshrs=4):
+        key = (t, lat, pred, caches, mshrs if caches else 4)   # MSHRs matter only with caches
+        if key not in res:
+            res[key] = run(t, lat, pred, caches, key[4], logs)
+        return res[key]
 
     print("Branch predictors (memory latency 1, no caches): IPC, and mispredictions per 1000 instructions\n")
     head = ["Program", "Instructions", "Branches"] + \
@@ -115,9 +123,18 @@ def main() -> None:
         for t in a.tests:
             p = get(t, l, 2, c)
             rows.append([t, p["ic_acc"], p["ic_miss"], pct(p["ic_miss"], p["ic_acc"]),
-                         p["dc_acc"], p["dc_miss"], pct(p["dc_miss"], p["dc_acc"]), p["dc_wb"]])
+                         p["dc_acc"], p["dc_miss"], pct(p["dc_miss"], p["dc_acc"]), p["dc_join"],
+                         p["dc_wb"]])
         print(table(["Program", "I accesses", "I misses", "I miss %", "D accesses", "D misses",
-                     "D miss %", "writebacks"], rows))
+                     "D miss %", "D joins", "writebacks"], rows))
+
+    l = a.mshrs_lat
+    print(f"\nD-cache MSHRs ({name(l, 1)}, TAGE): IPC, and % of cycles the commit slot waits on a load\n")
+    rows = []
+    for t in a.tests:
+        r = [get(t, l, 2, 1, m) for m in MSHRS]
+        rows.append([t] + [ipc(x) for x in r] + [share(x, "c_load") or "0" for x in r])
+    print(table(["Program"] + [f"IPC {m}" for m in MSHRS] + [f"load wait {m}" for m in MSHRS], rows))
 
     for l, c in slots:
         print(f"\nCommit slot, % of cycles ({name(l, c)}, TAGE): committed, or what the ROB head waits for\n")
