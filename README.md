@@ -8,7 +8,9 @@ reference model.
 **Status: in progress.** The core runs programs end to end and matches the
 reference model, with out-of-order execution, the load/store queue, the
 multiplier, the divider, and branch prediction (TAGE, a return address stack,
-and one-cycle recovery from rename checkpoints). See the roadmap in
+and one-cycle recovery from rename checkpoints), caches with a non-blocking
+D-cache, and synthesis numbers from Yosys. Next: 2-wide superscalar (fetch,
+rename, dispatch and commit two instructions per cycle). See the roadmap in
 [docs/spec.md](docs/spec.md#roadmap).
 
 ## Design

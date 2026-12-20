@@ -433,6 +433,54 @@ and an IPC comparison with the conservative version.
    plus mispredictions and flushes; IPC tables with `make perf` (see
    [Performance](#performance)).
 
+## Superscalar (plan)
+
+The core issues out of order, up to one uop per unit per cycle, but fetches,
+renames, dispatches and commits one instruction per cycle, so its IPC can
+never pass 1. The plan is 2-wide: up to two instructions per cycle through
+every in-order stage, with a second ALU and a second CDB so the back end can
+keep up. Decisions marked **(open)** are first guesses, to be measured.
+
+**Width is a parameter (`WIDTH`, default 1 until step 16).** With `WIDTH=1`
+every step must reproduce the current `make perf` numbers to the cycle, the
+same check the tree select passed. That keeps each step a pure addition, and
+gives a fair 1-wide vs 2-wide comparison in `make perf` and `make synth`.
+
+**The commit trace does not change.** It lists instructions in program order,
+so the reference-model comparison works as it is: tb_top writes up to
+`WIDTH` lines per cycle instead of one.
+
+Per stage, for `WIDTH=2`:
+
+| Stage | Now | 2-wide | Rule that keeps it simple **(open)** |
+|---|---|---|---|
+| Fetch | one word per request, predecoded | two words per request (pc and pc + 4, same 16-byte line), both predecoded | A packet ends after a branch or jump, and at the end of a line: at most one control instruction per packet, so the history and return stack change at most once per cycle |
+| Decode | one decoder | two | |
+| Rename | RAT lookup, one free register, one checkpoint | two lookups; the second instruction's sources and `prd_old` take the first's `prd` when it writes the same register; two free registers | A branch or jump ends the group: its checkpoint is the RAT after it, never after a younger instruction in the same cycle |
+| Dispatch | ROB, issue queue, LSQ: one entry each | two allocation ports each | In order: the second goes only if the first does |
+| Issue | one ALU | two ALUs | Each ALU uop is assigned an ALU at dispatch (its slot in the group); branches and jumps go to ALU 0 only, so there is still one branch resolution per cycle |
+| CDB | one result per cycle | two | Two winners per cycle from the arbiter; the register file gets a second write port, wakeup and the busy bypass compare against both |
+| Commit | one instruction | two | The second commits only if the first does; at most one store per cycle (one write port into the store queue's completed part) |
+| Register file | 9 read ports, 1 write | 12 read (two per unit, five units, one per committed instruction for the trace), 2 write | The trace reads could come from the ROB instead, if the ports cost too much |
+
+Kept as they are: the memory side (one load or store to memory per cycle; the
+D-cache already takes a request per cycle), the multiplier and divider, branch
+recovery (kill by age, one cycle) and flush (from the ROB head).
+
+What to watch:
+- **Rename** is the hard part: the same-cycle dependency check, the RAT's
+  read and write ports doubling, and keeping checkpoints exact.
+- **Wakeup and select** were most of the critical path once; with two CDBs
+  every entry compares four tags per cycle instead of two, and with two ALUs
+  the select tree runs once per ALU. `make synth` after step 14 says what
+  that cost.
+- **The window** (ROB 32, issue queue 16, 4 checkpoints) was sized for one
+  instruction per cycle; at two it fills twice as fast. Step 16 measures
+  which one runs out, with the dispatch-slot counters.
+- **Fetch** gets at most one packet per cycle on an I-cache hit (one request
+  in flight), so a taken branch costs half a cycle's instructions: the packet
+  rule above, measured before loosening it.
+
 ## Roadmap
 
 - [x] 1. Parameters decided (this document; settled while building, no separate review)
@@ -450,3 +498,22 @@ and an IPC comparison with the conservative version.
 - [x] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
 - [x] 10. Non-blocking D-cache (MSHRs) (stretch)
 - [x] 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost (see [Synthesis](#synthesis))
+
+Superscalar (see [Superscalar (plan)](#superscalar-plan)); every step keeps
+`WIDTH=1` identical to the cycle and adds unit tests for what it widens:
+
+- [ ] 12. `WIDTH` parameter; commit up to `WIDTH` per cycle: ROB, free list
+      (two frees), retirement RAT, store commit (one per cycle), commit trace,
+      and the performance counters (`WIDTH` commit and dispatch slots per cycle)
+- [ ] 13. Second ALU and second CDB: CDB arbiter with two grants, register file
+      write and read ports, wakeup and busy bypass on both CDBs, ROB done
+      from both; ALU chosen at dispatch, branches on ALU 0 only
+- [ ] 14. Rename and dispatch `WIDTH` per cycle: same-cycle dependency check,
+      two free registers, a branch ends the group; two allocation ports into
+      the ROB, issue queue and LSQ
+- [ ] 15. Fetch and decode `WIDTH` per cycle: two words per request (I-cache,
+      line memory and word memory), predecode both, a packet ends after a
+      branch or jump; fetch queue of pairs
+- [ ] 16. Measure 1-wide vs 2-wide: IPC (`make perf`), where the slots go,
+      window sizes (ROB, issue queue, checkpoints), the packet and group
+      rules, and the cost (`make synth`); then make 2 the default
