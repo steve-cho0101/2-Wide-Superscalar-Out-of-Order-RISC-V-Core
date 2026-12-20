@@ -12,6 +12,8 @@
 // Parameter
 //   MEM_LAT             memory latency in cycles (make sim MEM_LATENCY=30)
 //   PRED                branch predictor: 0 none, 1 bimodal, 2 TAGE (make sim PRED=1)
+//   CACHES              1: I-cache and D-cache in front of memory (make sim CACHES=1)
+//   IC_BYTES, DC_BYTES  their sizes (make sim CACHES=1 ICACHE=256 DCACHE=256)
 //
 // Trace line format (scripts/iss.py writes the same):
 //   <pc> <insn>[ x<rd>=<value>][ mem[<addr>]=<data>]
@@ -25,7 +27,10 @@ module tb_top
   import core_pkg::*;
 #(
   parameter int MEM_LAT = core_pkg::MEM_LATENCY,
-  parameter int PRED    = core_pkg::PRED_TAGE
+  parameter int PRED     = core_pkg::PRED_TAGE,
+  parameter int CACHES   = 0,
+  parameter int IC_BYTES = core_pkg::ICACHE_BYTES,
+  parameter int DC_BYTES = core_pkg::DCACHE_BYTES
 );
 
   logic          clk;
@@ -33,18 +38,22 @@ module tb_top
   logic          halt;
   word_t         exit_code;
   commit_trace_t trace;
+  cache_stats_t  ic_stats, dc_stats;
 
   initial begin
     clk = 1'b0;
     forever #5 clk = ~clk;
   end
 
-  soc_top #(.MEM_LAT(MEM_LAT), .PRED(PRED)) dut (
+  soc_top #(.MEM_LAT(MEM_LAT), .PRED(PRED), .CACHES(CACHES), .IC_BYTES(IC_BYTES),
+            .DC_BYTES(DC_BYTES)) dut (
     .clk       (clk),
     .rst       (rst),
     .halt      (halt),
     .exit_code (exit_code),
-    .trace     (trace)
+    .trace     (trace),
+    .ic_stats  (ic_stats),
+    .dc_stats  (dc_stats)
   );
 
   string  hex_file, trace_file;
@@ -53,6 +62,7 @@ module tb_top
   longint cycles;
   longint retired;
   perf_t  pf;             // the performance counters when the program ended
+  cache_stats_t ics, dcs;  // ... and the caches'
   bit     ended;          // the store to TOHOST has committed: the program is over
   logic   to_host;        // this commit is that store
   assign to_host = trace.mem_we && trace.mem_addr == TOHOST_ADDR;
@@ -63,6 +73,8 @@ module tb_top
     cycles   = 0;
     retired  = 0;
     pf       = '0;
+    ics      = '0;
+    dcs      = '0;
     ended    = 1'b0;
     if (!$value$plusargs("HEX=%s", hex_file))
       $fatal(1, "missing +HEX=<program.hex>");
@@ -77,7 +89,7 @@ module tb_top
       $dumpvars(0, tb_top);
     end
 
-    $readmemh(hex_file, dut.u_mem.mem);
+    $readmemh(hex_file, dut.g_mem.u_mem.mem);
 
     repeat (5) @(posedge clk);
     rst <= 1'b0;
@@ -112,8 +124,15 @@ module tb_top
              pct(pf.d_rob), pct(pf.d_iq), pct(pf.d_lq), pct(pf.d_sq), pct(pf.d_preg), pct(pf.d_ckpt));
     $display("  %0d loads, %0d stores; ROB holds %0.1f on average",
              pf.loads, pf.stores, pf.cycles == 0 ? 0.0 : real'(pf.rob_occ) / real'(pf.cycles));
-    $display("PERF lat=%0d pred=%0d cycles=%0d retired=%0d loads=%0d stores=%0d branches=%0d mispredicts=%0d flushes=%0d rob_occ=%0d c_commit=%0d c_flush=%0d c_empty=%0d c_load=%0d c_store=%0d c_mul=%0d c_div=%0d c_alu=%0d d_disp=%0d d_recover=%0d d_rob=%0d d_iq=%0d d_lq=%0d d_sq=%0d d_preg=%0d d_ckpt=%0d d_refill=%0d d_fetch=%0d",
-             MEM_LAT, PRED, pf.cycles, retired, pf.loads, pf.stores, pf.branches, pf.mispredicts, pf.flushes,
+    if (CACHES != 0)
+      $display("  I-cache (%0d B): %0d accesses, %0d misses (%0.2f%%); D-cache (%0d B): %0d accesses, %0d misses (%0.2f%%), %0d writebacks",
+               IC_BYTES, ics.accesses, ics.misses,
+               ics.accesses == 0 ? 0.0 : 100.0 * real'(ics.misses) / real'(ics.accesses),
+               DC_BYTES, dcs.accesses, dcs.misses,
+               dcs.accesses == 0 ? 0.0 : 100.0 * real'(dcs.misses) / real'(dcs.accesses), dcs.writebacks);
+    $display("PERF lat=%0d pred=%0d caches=%0d ic_bytes=%0d dc_bytes=%0d ic_acc=%0d ic_miss=%0d dc_acc=%0d dc_miss=%0d dc_wb=%0d cycles=%0d retired=%0d loads=%0d stores=%0d branches=%0d mispredicts=%0d flushes=%0d rob_occ=%0d c_commit=%0d c_flush=%0d c_empty=%0d c_load=%0d c_store=%0d c_mul=%0d c_div=%0d c_alu=%0d d_disp=%0d d_recover=%0d d_rob=%0d d_iq=%0d d_lq=%0d d_sq=%0d d_preg=%0d d_ckpt=%0d d_refill=%0d d_fetch=%0d",
+             MEM_LAT, PRED, CACHES, IC_BYTES, DC_BYTES, ics.accesses, ics.misses, dcs.accesses, dcs.misses,
+             dcs.writebacks, pf.cycles, retired, pf.loads, pf.stores, pf.branches, pf.mispredicts, pf.flushes,
              pf.rob_occ, pf.c_commit, pf.c_flush, pf.c_empty, pf.c_load, pf.c_store, pf.c_mul, pf.c_div,
              pf.c_alu, pf.d_disp, pf.d_recover, pf.d_rob, pf.d_iq, pf.d_lq, pf.d_sq, pf.d_preg, pf.d_ckpt,
              pf.d_refill, pf.d_fetch);
@@ -124,7 +143,11 @@ module tb_top
       cycles <= cycles + 1;
       // Counters up to (not including) the cycle the store to TOHOST commits:
       // the same instructions as the trace
-      if (!ended) pf <= dut.u_core.perf;
+      if (!ended) begin
+        pf  <= dut.u_core.perf;
+        ics <= ic_stats;
+        dcs <= dc_stats;
+      end
 
       // Every register rename handed out belongs to an instruction in the ROB.
       // With the ROB empty, none may be outstanding (a flush that loses

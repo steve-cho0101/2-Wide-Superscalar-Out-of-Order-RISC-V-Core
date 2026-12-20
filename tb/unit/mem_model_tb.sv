@@ -4,6 +4,11 @@
 // Checks, at latency 1 and latency 5: read data arrives exactly LATENCY cycles
 // after the request, back-to-back reads come back in order, byte-enable writes
 // change only the selected bytes, and a read after a write sees the new data.
+//
+// Then line_mem (the memory behind the caches), at latency 3: word k of a line
+// is the k-th word of the array the testbench loads, a written line reads back
+// on both ports, reads on both ports come back after exactly 3 cycles and in
+// order, and outside the RAM a line reads as 0.
 
 module mem_model_tb;
   import core_pkg::*;
@@ -33,6 +38,57 @@ module mem_model_tb;
     .clk(clk), .rst(rst),
     .i_req('0), .i_req_ready(irdy_b), .i_resp(iresp_b),
     .d_req(req_b), .d_req_ready(rdy_b), .d_resp(resp_b));
+
+  // line_mem, latency 3
+  localparam int LAT_L = 3;
+  line_req_t  li_req, ld_req;
+  line_resp_t li_resp, ld_resp;
+  logic       li_rdy, ld_rdy;
+
+  line_mem #(.BYTES(1024), .LATENCY(LAT_L)) mem_l (
+    .clk(clk), .rst(rst),
+    .i_req(li_req), .i_req_ready(li_rdy), .i_resp(li_resp),
+    .d_req(ld_req), .d_req_ready(ld_rdy), .d_resp(ld_resp));
+
+  function automatic line_t mk_line(word_t seed);
+    line_t l;
+    for (int k = 0; k < LINE_WORDS; k++) l[32*k +: 32] = seed + word_t'(k);
+    return l;
+  endfunction
+
+  // Read `addrs` back to back on one port; each must answer LAT_L cycles later with `exp`
+  task automatic line_reads(string name, bit iport, word_t addrs [], line_t exp []);
+    int got = 0, cycle = 0;
+    int sent_at [$];
+    while (got < addrs.size() && cycle < 40) begin
+      line_req_t r;
+      line_resp_t rs;
+      r = '0;
+      if (cycle < addrs.size()) begin
+        r.valid = 1'b1;
+        r.addr  = addrs[cycle];
+        sent_at.push_back(cycle);
+      end
+      if (iport) li_req = r; else ld_req = r;
+      @(posedge clk);
+      #1;
+      cycle++;
+      rs = iport ? li_resp : ld_resp;
+      if (rs.valid) begin
+        if (cycle - sent_at[got] != LAT_L)
+          begin $display("FAIL line_mem %s: read %0d answered after %0d cycles", name, got, cycle - sent_at[got]); errors++; end
+        if (rs.rdata !== exp[got])
+          begin $display("FAIL line_mem %s: read %0d got %h, expected %h", name, got, rs.rdata, exp[got]); errors++; end
+        got++;
+      end
+    end
+    if (got != addrs.size()) begin
+      $display("FAIL line_mem %s: %0d of %0d responses", name, got, addrs.size());
+      errors++;
+    end
+    li_req = '0;
+    ld_req = '0;
+  endtask
 
   // Drive one request on both memories for one cycle.
   task automatic send(logic we, word_t addr, logic [3:0] be, word_t wdata);
@@ -95,6 +151,8 @@ module mem_model_tb;
     rst   = 1'b1;
     req_a = '0;
     req_b = '0;
+    li_req = '0;
+    ld_req = '0;
     repeat (2) @(posedge clk);
     #1;
     rst = 1'b0;
@@ -116,6 +174,26 @@ module mem_model_tb;
 
     // Outside the RAM: reads return 0
     check_reads("out of range", '{32'h1000_0000}, '{32'h0});
+
+    // ---- line_mem
+    for (int i = 0; i < 1024 / 4; i++) mem_l.mem[i] = 32'h100 + i;   // as $readmemh would
+    line_reads("layout", 1, '{32'h20, 32'h30}, '{mk_line(32'h108), mk_line(32'h10c)});
+    ld_req = '{valid: 1'b1, addr: 32'h40, we: 1'b1, wdata: mk_line(32'hcafe_0000)};
+    @(posedge clk);
+    #1;
+    ld_req = '{valid: 1'b1, addr: 32'h3f0, we: 1'b1, wdata: mk_line(32'hbeef_0000)};
+    @(posedge clk);
+    #1;
+    ld_req = '0;
+    line_reads("written, data port", 0, '{32'h40, 32'h3f0, 32'h0},
+               '{mk_line(32'hcafe_0000), mk_line(32'hbeef_0000), mk_line(32'h100)});
+    line_reads("written, instruction port", 1, '{32'h3f0, 32'h40},
+               '{mk_line(32'hbeef_0000), mk_line(32'hcafe_0000)});
+    if (mem_l.mem[32'h44 >> 2] != 32'hcafe_0001) begin
+      $display("FAIL line_mem: word 1 of the written line is %08x in the array", mem_l.mem[32'h44 >> 2]);
+      errors++;
+    end
+    line_reads("out of range", 0, '{32'h1000_0000}, '{line_t'(0)});
 
     if (errors == 0) begin
       $display("PASS");

@@ -166,8 +166,8 @@ package core_pkg;
   // A request is accepted on a cycle where req.valid && req_ready. Every read
   // gets exactly one response, resp.valid with the data, some cycles later;
   // responses come back in the order the reads were accepted. Writes get no
-  // response. The number of cycles is not fixed: it depends on MEM_LATENCY now,
-  // and on hit or miss once caches exist.
+  // response. The number of cycles is not fixed: it is MEM_LATENCY without
+  // caches, and depends on hit or miss with them.
   // ---------------------------------------------------------------------------
   typedef struct packed {
     logic       valid;
@@ -181,6 +181,33 @@ package core_pkg;
     logic  valid;
     word_t rdata;          // the whole aligned word; the requester selects bytes
   } mem_resp_t;
+
+  // ---------------------------------------------------------------------------
+  // Caches and the memory behind them (CACHES = 1 in soc_top)
+  //
+  // The caches talk to main memory a line at a time, with the same handshake:
+  // a request is accepted when valid && req_ready, a read gets one response
+  // (the whole line) some cycles later, a write (a dirty line going back) gets
+  // none. Addresses are line-aligned.
+  // ---------------------------------------------------------------------------
+  localparam int LINE_BYTES   = 16;                     // 4 words per line
+  localparam int LINE_WORDS   = LINE_BYTES / 4;
+  localparam int ICACHE_BYTES = 4096;                   // default sizes; soc_top parameters
+  localparam int DCACHE_BYTES = 4096;
+
+  typedef logic [8*LINE_BYTES-1:0] line_t;              // word k in bits 32k+31..32k
+
+  typedef struct packed {
+    logic  valid;
+    word_t addr;           // line-aligned byte address
+    logic  we;             // 1 = write the whole line
+    line_t wdata;
+  } line_req_t;
+
+  typedef struct packed {
+    logic  valid;
+    line_t rdata;
+  } line_resp_t;
 
   // One retired instruction, for verification against the reference model.
   typedef struct packed {
@@ -199,6 +226,13 @@ package core_pkg;
   // c_* bucket (what the commit slot did) and one d_* bucket (what the
   // dispatch slot did), so each set adds up to cycles.
   typedef logic [31:0] count_t;
+
+  // Cache counters (soc_top -> tb_top)
+  typedef struct packed {
+    count_t accesses;      // requests to cached addresses
+    count_t misses;
+    count_t writebacks;    // dirty lines written back (D-cache)
+  } cache_stats_t;
   typedef struct packed {
     count_t cycles;
     // Events

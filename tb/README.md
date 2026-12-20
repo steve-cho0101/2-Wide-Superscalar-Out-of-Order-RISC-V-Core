@@ -48,7 +48,12 @@ each adding up to the cycle count.
 
 With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
-PRED=1`). About 10 flushes and many mispredictions per program. The first seed
+PRED=1`). With caches (`CACHES=1`), 230 pass: 100 at latency 3 with a 64-byte
+I-cache and 32-byte D-cache, 60 at latency 20 with 256 and 64 bytes, 40 at
+latency 1 with 4 KiB each, 30 at latency 5 with no prediction and 128 bytes
+each. The tiny caches miss on about a quarter of fetches and half of loads and
+stores, with over 100 writebacks per program. About 10 flushes and many
+mispredictions per program. The first seed
 found a real bug: the commit trace showed the whole `rs2` of an `sb` / `sh`
 instead of the bytes stored. Planted bugs (a violation never marked, `lh` not
 sign-extended, no CDB bypass in rename, the wrong remainder sign) fail 15 to 20
@@ -82,7 +87,9 @@ and fetches different latencies; lsq_tb test 8 catches it.
 | [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (with checkpoints) | 20162 |
 | [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 25483 |
 | [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 108813 |
-| [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv) | |
+| [icache_tb](unit/icache_tb.sv) | [icache](../rtl/cache/icache.sv) | 95779 |
+| [dcache_tb](unit/dcache_tb.sv) | [dcache](../rtl/cache/dcache.sv) | 95742 |
+| [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv), [line_mem](../rtl/soc/line_mem.sv) | |
 
 ### fetch_tb: the right instructions, in order
 
@@ -391,12 +398,53 @@ updated as stores commit, and checks:
 9. Two random programs of 3000 ops (about 40 flushes and 110 mispredictions
    each), with a reset between.
 
+### icache_tb: instruction cache
+
+The cache under test has 8 lines of 16 bytes and the addresses span 1 KiB, so
+lines conflict all the time. The testbench plays fetch (one request at a time,
+sometimes changed while the cache is busy) and main memory (a line at a time,
+latency 1 to 8, not always ready). Every cycle is checked against a model of
+the tags, valid bits and state: `req_ready` exactly when the cache takes
+requests; a hit answers the next cycle and a miss the cycle after its line
+arrives, with the word from memory; a miss reads the right line once; nothing
+goes to memory on a hit; outside the RAM reads 0; the counters.
+
+1. A miss, then hits on every word of the line, back to back.
+2. A conflicting line replaces it; the first misses again.
+3. A request changed while the cache is busy: only the one accepted counts.
+4. Outside the RAM.
+5. 30000 random cycles (about 1700 hits and 3800 misses).
+
+### dcache_tb: data cache
+
+Same setup, with the testbench playing the LSQ (reads and writes with any byte
+enables). The model also keeps two copies of memory: what the program has
+written (golden) and what main memory holds. Every read must return the golden
+value; a miss whose victim is dirty must write it back first, at the victim's
+address, with exactly the golden bytes of that line; a clean victim must not
+be written.
+
+1. A read miss, then hits on every word of the line.
+2. Back-to-back hits: one answer per cycle.
+3. A write hit makes the line dirty; evicting it writes the merged line back.
+4. A clean line is evicted without a write.
+5. A write miss reads the line, merges its bytes, and is dirty.
+6. Byte enables: one byte, a halfword, the whole word.
+7. Uncached: TOHOST and beyond the RAM (a read answers 0, a write changes nothing).
+8. A request changed while the cache is busy.
+9. 30000 random cycles (about 1200 hits, 3600 misses, 1400 writebacks).
+
 ### mem_model_tb: memory model
 
 At latency 1 and 5: read data arrives exactly `LATENCY` cycles after the
 request, back-to-back reads come back in order, byte-enable writes change only
 the selected bytes, a read after a write sees the new data, and reads outside
 memory return 0.
+
+Then `line_mem` (the memory behind the caches) at latency 3: word k of a line
+is the k-th word of the array the testbench loads (so `$readmemh` works the
+same for both memories), a written line reads back on both ports, reads come
+back after exactly 3 cycles in order, and outside the RAM a line reads 0.
 
 ## How the testbenches are checked
 
@@ -435,6 +483,17 @@ fails. For example:
   a younger operation not dropped while busy, while done, or when taken that
   cycle; the kill checking the old operation instead of the one being taken
   (4, all caught)
+- I-cache: tag or valid bit not compared, a wrong tag written, the wrong word
+  returned on a hit or a miss, a fill sent while memory is not ready or not
+  line-aligned, ready while waiting, a miss never answering (10, all caught)
+- D-cache: clean lines written back, a write hit or write miss leaving the
+  line clean, tag or valid bit not compared, a wrong tag written, write-back to
+  the wrong address, a write miss dropping its bytes, byte enables ignored,
+  TOHOST cached, requests sent while memory is not ready, ready while finishing
+  a miss, the wrong word on a hit, misses not counted (16, 15 caught; the one
+  left, "dirty without valid", cannot differ: a line is never dirty and invalid)
+- line_mem: words of a line reversed, the instruction port reading the data
+  address, reads that also write (3, all caught)
 - Issue queue: no same-cycle wakeup, lowest entry instead of oldest, age not
   measured from the ROB head, a uop dropped while its unit is busy (9, all caught).
   Mispredictions: no kill, older uops killed, no wrap, entry 0 never

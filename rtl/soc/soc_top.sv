@@ -1,8 +1,15 @@
 // soc_top.sv
 // The core plus its memory. Used by the simulation testbench.
 //
-//   core --imem--> [I-cache, planned] --> mem_model instruction port
-//   core --dmem--> [D-cache, planned] --> mem_model data port
+// Without caches (CACHES = 0):
+//   core --imem--> mem_model instruction port
+//   core --dmem--> mem_model data port
+// With caches (CACHES = 1):
+//   core --imem--> icache --line--> line_mem instruction port
+//   core --dmem--> dcache --line--> line_mem data port
+// Either way the memory answers MEM_LAT cycles after a request, so the two
+// can be compared at the same memory speed. The memory is g_mem.u_mem in both
+// cases, with the same word array, so the testbench loads it the same way.
 //
 // Memory map (core_pkg):
 //   0x0000_0000 .. RAM_BYTES-1   RAM, code and data
@@ -13,14 +20,19 @@ module soc_top
   import core_pkg::*;
 #(
   parameter int MEM_LAT = MEM_LATENCY,   // cycles from request to read data
-  parameter int PRED    = PRED_TAGE      // branch predictor (core_pkg::PRED_*)
+  parameter int PRED    = PRED_TAGE,     // branch predictor (core_pkg::PRED_*)
+  parameter int CACHES   = 0,            // 1: I-cache and D-cache in front of memory
+  parameter int IC_BYTES = ICACHE_BYTES,
+  parameter int DC_BYTES = DCACHE_BYTES
 )(
   input  logic          clk,
   input  logic          rst,
 
   output logic          halt,
   output word_t         exit_code,
-  output commit_trace_t trace
+  output commit_trace_t trace,
+  output cache_stats_t  ic_stats,       // all zero without caches
+  output cache_stats_t  dc_stats
 );
 
   mem_req_t  imem_req,  dmem_req;
@@ -39,17 +51,59 @@ module soc_top
     .trace          (trace)
   );
 
-  // TODO (caches roadmap step): insert icache and dcache between the core and memory.
-  mem_model #(.BYTES(RAM_BYTES), .LATENCY(MEM_LAT)) u_mem (
-    .clk         (clk),
-    .rst         (rst),
-    .i_req       (imem_req),
-    .i_req_ready (imem_req_ready),
-    .i_resp      (imem_resp),
-    .d_req       (dmem_req),
-    .d_req_ready (dmem_req_ready),
-    .d_resp      (dmem_resp)
-  );
+  if (CACHES != 0) begin : g_mem
+    line_req_t  ic_m_req,   dc_m_req;
+    logic       ic_m_ready, dc_m_ready;
+    line_resp_t ic_m_resp,  dc_m_resp;
+
+    icache #(.BYTES(IC_BYTES)) u_icache (
+      .clk         (clk),
+      .rst         (rst),
+      .req         (imem_req),
+      .req_ready   (imem_req_ready),
+      .resp        (imem_resp),
+      .m_req       (ic_m_req),
+      .m_req_ready (ic_m_ready),
+      .m_resp      (ic_m_resp),
+      .stats       (ic_stats)
+    );
+
+    dcache #(.BYTES(DC_BYTES)) u_dcache (
+      .clk         (clk),
+      .rst         (rst),
+      .req         (dmem_req),
+      .req_ready   (dmem_req_ready),
+      .resp        (dmem_resp),
+      .m_req       (dc_m_req),
+      .m_req_ready (dc_m_ready),
+      .m_resp      (dc_m_resp),
+      .stats       (dc_stats)
+    );
+
+    line_mem #(.BYTES(RAM_BYTES), .LATENCY(MEM_LAT)) u_mem (
+      .clk         (clk),
+      .rst         (rst),
+      .i_req       (ic_m_req),
+      .i_req_ready (ic_m_ready),
+      .i_resp      (ic_m_resp),
+      .d_req       (dc_m_req),
+      .d_req_ready (dc_m_ready),
+      .d_resp      (dc_m_resp)
+    );
+  end else begin : g_mem
+    mem_model #(.BYTES(RAM_BYTES), .LATENCY(MEM_LAT)) u_mem (
+      .clk         (clk),
+      .rst         (rst),
+      .i_req       (imem_req),
+      .i_req_ready (imem_req_ready),
+      .i_resp      (imem_resp),
+      .d_req       (dmem_req),
+      .d_req_ready (dmem_req_ready),
+      .d_resp      (dmem_resp)
+    );
+    assign ic_stats = '0;
+    assign dc_stats = '0;
+  end
 
   // Test exit: a store to TOHOST_ADDR
   always_ff @(posedge clk) begin

@@ -32,7 +32,7 @@ checkpoint taken at that branch.
 | Branches | TAGE (4 tagged tables over a bimodal base), BTB for `jalr`, return address stack; 4 checkpoints, 1-cycle recovery |
 | Load/store | 8-entry load queue, 8-entry store queue, store-to-load forwarding, speculative load bypassing |
 | Memory | Request/response interface with variable latency; main memory latency is a parameter |
-| Caches | I-cache and D-cache planned; non-blocking D-cache as a stretch goal |
+| Caches | 4 KiB I-cache and D-cache (direct-mapped, blocking, write-back D-cache) in front of a line-wide memory, `CACHES=1`; non-blocking D-cache as a stretch goal |
 
 Details: [docs/spec.md](docs/spec.md). Decisions and their reasons:
 [docs/design-log.md](docs/design-log.md).
@@ -49,8 +49,10 @@ rtl/
   issue/             issue queue
   execute/           ALU, multiplier, divider, CDB arbiter
   memory/            load/store queue
+  cache/             I-cache, D-cache
   commit/            reorder buffer, physical register file
-  soc/               core + memory model (configurable latency) + test exit address
+  soc/               core + memory (word model, or caches + line memory; configurable
+                     latency) + test exit address
 tb/
   README.md          what each testbench checks
   tb_top.sv          runs a program, writes the commit trace, prints the counters
@@ -75,11 +77,12 @@ make lint               # lint the RTL
 make sw                 # build the test programs
 make sim   TEST=smoke   # run a program on the core (add WAVE=1 for wave.vcd)
 make check TEST=sum MEM_LATENCY=30   # same, with 30-cycle memory
+make check TEST=sum MEM_LATENCY=30 CACHES=1   # ... with the I-cache and D-cache in front
 make iss   TEST=smoke   # run it on the reference model
 make check TEST=smoke   # both, then compare the traces
 make test               # check every program
 make unit  UNIT=alu     # unit test
-make perf               # IPC and stall tables (latency 1 and 5, every predictor)
+make perf               # IPC, cache and stall tables (predictors; latency 1-50, with and without caches)
 ```
 
 Each run ends with the performance counters: IPC, mispredictions, and where

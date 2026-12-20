@@ -16,6 +16,28 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-19: Blocking direct-mapped caches, compared at the same memory latency
+
+Context: Step 9. Without caches, fetch (one request in flight) delivers one
+instruction every `MEM_LATENCY` cycles: IPC 0.05 at latency 20.
+Options: direct-mapped or set-associative; blocking or non-blocking; write-back
+or write-through for the D-cache; and how to compare with and without caches.
+Decision: direct-mapped, blocking, 16-byte lines, 4 KiB each; the D-cache is
+write-back and write-allocate with a dirty bit. A hit answers in one cycle, so
+fetch and the LSQ keep their word interface and did not change: they already
+waited on `req_ready`, which a cache lowers during a miss. Behind the caches a
+new `line_mem` moves a line per request with the same `MEM_LATENCY` as the
+word memory, so "with caches" and "without" differ only in the caches
+(`CACHES=1` in the Makefile). Blocking is enough for now: the LSQ has one read
+in flight, so a non-blocking cache would have nothing to overlap until the LSQ
+changes too (step 10). The sizes are parameters (`ICACHE=`, `DCACHE=`): the
+random programs run with caches of 32 to 256 bytes, so lines conflict and get
+written back all the time, which 4 KiB never does with these programs.
+Result: at latency 20, `bp_patterns` goes from 0.050 to 0.972 IPC and
+`bp_sort` from 0.049 to 0.846; at latency 50 they keep 0.940 and 0.755. Short
+programs gain less (mostly first-touch misses). The store queue now fills
+behind store misses (write-allocate on a blocking cache).
+
 ## 2026-12-19: Performance counters count slots, not events
 
 Context: Step 8 asks for stalls by cause. Counting events (cycles the ROB is

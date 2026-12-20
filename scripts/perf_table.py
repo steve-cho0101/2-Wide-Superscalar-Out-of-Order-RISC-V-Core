@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Run the benchmarks on several core configurations and print markdown tables.
 
-    python3 scripts/perf_table.py [--lat 1 5] [--pred 0 1 2] [--tests sum bp_sort]
+    python3 scripts/perf_table.py [--tests sum bp_sort] [--mem 1:0 20:0 20:1] [--slots 1:0 20:1]
     (or: make perf)
 
-For each memory latency and predictor it runs `make check` on every program
-(so a wrong answer stops the table), reads the PERF line tb_top prints, and
-prints:
-  - IPC for every program and configuration
-  - branch mispredictions per 1000 instructions (MPKI) at the first latency
-  - where the commit slot and the dispatch slot went, per program, for TAGE
-    at each latency (share of the cycles)
-Each run's output goes to build/perf/<test>_lat<l>_p<p>.log.
+Every run is a `make check` (so a wrong answer stops the table); the numbers
+come from the PERF line tb_top prints. Each run's output goes to
+build/perf/<test>_<config>.log. Tables:
+  - branch predictors (none, bimodal, TAGE) at memory latency 1, no caches:
+    IPC and mispredictions per 1000 instructions
+  - memory: IPC with TAGE for each --mem LATENCY:CACHES pair
+  - caches: miss rates and writebacks, for the configurations with caches
+  - where the commit slot and the dispatch slot went (% of cycles), for each
+    --slots LATENCY:CACHES pair, with TAGE
 """
 
 import argparse
@@ -32,16 +33,21 @@ DISPATCH = [("d_disp", "dispatch"), ("d_recover", "recovery"), ("d_refill", "ref
             ("d_ckpt", "no checkpoint")]
 
 
-def run(test: str, lat: int, pred: int, logs: pathlib.Path) -> dict:
-    cmd = ["make", "--no-print-directory", "check", f"TEST={test}",
-           f"MEM_LATENCY={lat}", f"PRED={pred}"]
+def name(lat: int, caches: int) -> str:
+    return f"lat {lat}" + (", caches" if caches else "")
+
+
+def run(test: str, lat: int, pred: int, caches: int, logs: pathlib.Path) -> dict:
+    tag = f"{test}_lat{lat}_p{pred}_c{caches}"
+    cmd = ["make", "--no-print-directory", "check", f"TEST={test}", f"MEM_LATENCY={lat}",
+           f"PRED={pred}", f"CACHES={caches}", "MAX_CYCLES=10000000"]
+    print(f"  {test}, latency {lat}, {PRED_NAMES[pred]}, caches {caches}", file=sys.stderr, flush=True)
     r = subprocess.run(cmd, capture_output=True, text=True)
     out = r.stdout + r.stderr
-    (logs / f"{test}_lat{lat}_p{pred}.log").write_text(out)
+    (logs / f"{tag}.log").write_text(out)
     m = re.search(r"^PERF (.*)$", out, re.M)
     if r.returncode != 0 or not m:
-        sys.exit(f"{test} (latency {lat}, predictor {PRED_NAMES[pred]}) failed: see "
-                 f"{logs}/{test}_lat{lat}_p{pred}.log")
+        sys.exit(f"{test} ({name(lat, caches)}, {PRED_NAMES[pred]}) failed: see {logs}/{tag}.log")
     return {k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())}
 
 
@@ -51,54 +57,74 @@ def table(head: list, rows: list) -> str:
     return "\n".join(lines)
 
 
+def ipc(p: dict) -> str:
+    return f"{p['retired'] / p['cycles']:.3f}"
+
+
 def share(p: dict, key: str) -> str:
-    v = 100.0 * p[key] / p["cycles"]
-    return "" if p[key] == 0 else f"{v:.1f}"
+    return "" if p[key] == 0 else f"{100.0 * p[key] / p['cycles']:.1f}"
+
+
+def pct(n: int, d: int) -> str:
+    return "-" if d == 0 else f"{100.0 * n / d:.1f}"
+
+
+def pairs(xs: list) -> list:
+    return [tuple(int(v) for v in x.split(":")) for x in xs]
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--lat", type=int, nargs="+", default=[1, 5], help="memory latencies")
-    ap.add_argument("--pred", type=int, nargs="+", default=[0, 1, 2], help="predictors")
     ap.add_argument("--tests", nargs="+", default=TESTS)
+    ap.add_argument("--mem", nargs="+", default=["1:0", "5:0", "5:1", "20:0", "20:1", "50:0", "50:1"],
+                    help="LATENCY:CACHES pairs for the memory table")
+    ap.add_argument("--slots", nargs="+", default=["1:0", "20:0", "20:1"],
+                    help="LATENCY:CACHES pairs for the slot tables")
     a = ap.parse_args()
+    mem, slots = pairs(a.mem), pairs(a.slots)
 
     logs = pathlib.Path("build/perf")
     logs.mkdir(parents=True, exist_ok=True)
     res = {}
-    for lat in a.lat:
-        for pred in a.pred:
-            for t in a.tests:
-                print(f"  {t}, latency {lat}, {PRED_NAMES[pred]}", file=sys.stderr, flush=True)
-                res[t, lat, pred] = run(t, lat, pred, logs)
 
-    print("IPC (instructions per cycle)\n")
-    head = ["Program", "Instructions"] + [f"lat {l}, {PRED_NAMES[p]}" for l in a.lat for p in a.pred]
+    def get(t, lat, pred, caches):
+        if (t, lat, pred, caches) not in res:
+            res[t, lat, pred, caches] = run(t, lat, pred, caches, logs)
+        return res[t, lat, pred, caches]
+
+    print("Branch predictors (memory latency 1, no caches): IPC, and mispredictions per 1000 instructions\n")
+    head = ["Program", "Instructions", "Branches"] + \
+           [f"IPC {PRED_NAMES[p]}" for p in (0, 1, 2)] + [f"MPKI {PRED_NAMES[p]}" for p in (0, 1, 2)]
     rows = []
     for t in a.tests:
-        first = res[t, a.lat[0], a.pred[0]]
-        rows.append([t, first["retired"]] +
-                    [f"{res[t, l, p]['retired'] / res[t, l, p]['cycles']:.3f}"
-                     for l in a.lat for p in a.pred])
+        r = [get(t, 1, p, 0) for p in (0, 1, 2)]
+        rows.append([t, r[2]["retired"], r[2]["branches"]] + [ipc(x) for x in r] +
+                    [f"{1000.0 * x['mispredicts'] / x['retired']:.1f}" for x in r])
     print(table(head, rows))
 
-    lat0 = a.lat[0]
-    print(f"\nMispredictions per 1000 instructions (latency {lat0})\n")
-    head = ["Program", "Branches"] + [PRED_NAMES[p] for p in a.pred]
-    rows = [[t, res[t, lat0, a.pred[0]]["branches"]] +
-            [f"{1000.0 * res[t, lat0, p]['mispredicts'] / res[t, lat0, p]['retired']:.1f}"
-             for p in a.pred] for t in a.tests]
-    print(table(head, rows))
+    print("\nMemory (TAGE): IPC by memory latency, without and with caches\n")
+    rows = [[t] + [ipc(get(t, l, 2, c)) for l, c in mem] for t in a.tests]
+    print(table(["Program"] + [name(l, c) for l, c in mem], rows))
 
-    pred = 2 if 2 in a.pred else a.pred[-1]
-    for lat in a.lat:
-        print(f"\nCommit slot, % of cycles (latency {lat}, {PRED_NAMES[pred]}): "
-              "committed, or what the ROB head waits for\n")
-        rows = [[t] + [share(res[t, lat, pred], k) for k, _ in COMMIT] for t in a.tests]
+    cached = [(l, c) for l, c in mem if c]
+    if cached:
+        l, c = cached[-1]
+        print(f"\nCaches ({name(l, c)}, TAGE; {get(a.tests[0], l, 2, c)['ic_bytes']} B I-cache, "
+              f"{get(a.tests[0], l, 2, c)['dc_bytes']} B D-cache)\n")
+        rows = []
+        for t in a.tests:
+            p = get(t, l, 2, c)
+            rows.append([t, p["ic_acc"], p["ic_miss"], pct(p["ic_miss"], p["ic_acc"]),
+                         p["dc_acc"], p["dc_miss"], pct(p["dc_miss"], p["dc_acc"]), p["dc_wb"]])
+        print(table(["Program", "I accesses", "I misses", "I miss %", "D accesses", "D misses",
+                     "D miss %", "writebacks"], rows))
+
+    for l, c in slots:
+        print(f"\nCommit slot, % of cycles ({name(l, c)}, TAGE): committed, or what the ROB head waits for\n")
+        rows = [[t] + [share(get(t, l, 2, c), k) for k, _ in COMMIT] for t in a.tests]
         print(table(["Program"] + [n for _, n in COMMIT], rows))
-        print(f"\nDispatch slot, % of cycles (latency {lat}, {PRED_NAMES[pred]}): "
-              "dispatched, or why not\n")
-        rows = [[t] + [share(res[t, lat, pred], k) for k, _ in DISPATCH] for t in a.tests]
+        print(f"\nDispatch slot, % of cycles ({name(l, c)}, TAGE): dispatched, or why not\n")
+        rows = [[t] + [share(get(t, l, 2, c), k) for k, _ in DISPATCH] for t in a.tests]
         print(table(["Program"] + [n for _, n in DISPATCH], rows))
 
 

@@ -43,9 +43,10 @@ All in `rtl/core_pkg.sv`.
 | CDB | 1 result per cycle **(open)** | A second CDB is a likely IPC experiment |
 | Multiplier | pipelined, 3 stages | Revisit at step 11 with timing |
 | Divider | iterative restoring, 33 cycles | One at a time |
-| Main memory | 64 KiB at 0x0, `MEM_LATENCY` cycles per read (default 1) | Simulation model (`mem_model.sv`); one request per cycle per port |
-| I-cache | direct-mapped, blocking **(open: size, line size)** | Planned, roadmap step 9 |
-| D-cache | direct-mapped, blocking, write-back **(open)** | Planned, roadmap step 9; non-blocking later |
+| Main memory | 64 KiB at 0x0, `MEM_LATENCY` cycles per read (default 1) | Simulation model: words without caches (`mem_model.sv`), 16-byte lines with them (`line_mem.sv`); one request per cycle per port |
+| Caches | off by default (`CACHES=1`) | Compared in [Performance](#performance) |
+| I-cache | 4 KiB, direct-mapped, 16-byte lines, blocking | `ICACHE=` bytes; a hit answers the next cycle |
+| D-cache | 4 KiB, direct-mapped, 16-byte lines, blocking, write-back, write-allocate | `DCACHE=` bytes; non-blocking is step 10 |
 
 ## Interfaces
 
@@ -75,24 +76,37 @@ caches can be inserted later without changing them:
   on a cycle where `req.valid && req_ready`.
 - Every read gets exactly one response (`mem_resp_t`) some cycles later. Responses come
   back **in the order the reads were accepted**. Writes get no response.
-- The number of cycles is **not fixed**: today it is `MEM_LATENCY`; with caches it will
-  be 1 on a hit and much more on a miss. Fetch and the LSQ must work for any latency.
+- The number of cycles is **not fixed**: without caches it is `MEM_LATENCY`; with
+  caches it is 1 on a hit and `MEM_LATENCY` plus a few cycles on a miss.
+  Fetch and the LSQ must work for any latency.
 
 Test with slow memory from the start: `make check TEST=sum MEM_LATENCY=30` should pass,
 only with a lower IPC.
 
-## Caches (planned)
+## Caches
 
-Added after the core works (roadmap step 9), between the core and `mem_model`:
+With `CACHES=1`, soc_top puts an I-cache in front of fetch and a D-cache in
+front of the LSQ, and main memory becomes `line_mem`, which moves a 16-byte
+line per request. Memory latency (`MEM_LATENCY`) is the same with and without
+caches, so the two can be compared directly. Fetch and the LSQ see the same
+word interface either way: a hit simply answers the next cycle.
 
-1. **I-cache**: direct-mapped, blocking. A miss stalls fetch until the line arrives.
-2. **D-cache**: direct-mapped, blocking, write-back with a dirty bit per line.
-3. **Stretch: non-blocking D-cache.** Miss status holding registers (MSHRs) let several
-   loads miss at once and let hits be served while misses are outstanding. This is
-   where out-of-order execution pays off most.
+1. **I-cache** (`rtl/cache/icache.sv`): direct-mapped, blocking. On a miss
+   `req_ready` goes low, the line is read, and the instruction comes back the
+   cycle after it arrives. Nothing writes code (no self-modifying code; no
+   `fence.i`), so the I-cache never sees stores.
+2. **D-cache** (`rtl/cache/dcache.sv`): direct-mapped, blocking, write-back,
+   write-allocate, a dirty bit per line. A miss first writes back a dirty
+   victim, then reads the line, then finishes: a read answers, a write merges
+   its bytes and leaves the line dirty. Addresses outside the RAM (TOHOST)
+   bypass it: a read answers 0, a write is dropped (soc_top sees it).
+3. **Next, non-blocking D-cache (step 10).** Miss status holding registers
+   (MSHRs) let several loads miss at once and hits be served while misses are
+   outstanding; the LSQ then needs more than one read in flight.
 
-Main memory then gets a line-sized interface (a burst of words per miss) and a high
-latency. Measure IPC with and without caches, and across memory latencies.
+A miss costs the memory latency plus two cycles (one to notice the miss, one
+to send the request), plus the latency again if a dirty line goes back first
+(no write buffer).
 
 ## Branch prediction
 
@@ -153,15 +167,26 @@ committed (so the cycle count ends there, and the committed count equals the
 trace), checks that both sets add up to the cycles, and prints a `PERF` line
 that `scripts/perf_table.py` (`make perf`) collects into the tables below.
 
-IPC:
+IPC with TAGE, by memory latency, without and with caches (4 KiB each):
 
-| Program | Instructions | lat 1, none | lat 1, bimodal | lat 1, TAGE | lat 5, none | lat 5, bimodal | lat 5, TAGE |
-|---|---|---|---|---|---|---|---|
-| `sum` | 440 | 0.509 | 0.934 | 0.934 | 0.163 | 0.197 | 0.197 |
-| `bp_patterns` | 13836 | 0.605 | 0.792 | 0.995 | 0.172 | 0.188 | 0.200 |
-| `bp_sort` | 14997 | 0.589 | 0.862 | 0.905 | 0.174 | 0.194 | 0.196 |
-| `isa_edge` | 168 | 0.404 | 0.403 | 0.403 | 0.194 | 0.197 | 0.197 |
-| `mem_order` | 116 | 0.425 | 0.487 | 0.487 | 0.183 | 0.194 | 0.194 |
+| Program | Instructions | lat 1 | lat 5 | lat 5, caches | lat 20 | lat 20, caches | lat 50 | lat 50, caches |
+|---|---|---|---|---|---|---|---|---|
+| `sum` | 440 | 0.934 | 0.197 | 0.837 | 0.049 | 0.618 | 0.020 | 0.369 |
+| `bp_patterns` | 13836 | 0.995 | 0.200 | 0.989 | 0.050 | 0.972 | 0.020 | 0.940 |
+| `bp_sort` | 14997 | 0.905 | 0.196 | 0.894 | 0.049 | 0.846 | 0.020 | 0.755 |
+| `isa_edge` | 168 | 0.403 | 0.197 | 0.309 | 0.049 | 0.156 | 0.020 | 0.071 |
+| `mem_order` | 116 | 0.487 | 0.194 | 0.387 | 0.049 | 0.227 | 0.019 | 0.125 |
+
+Cache misses (the same at every latency, give or take wrong-path fetches);
+no line was ever written back, since every program's data fits:
+
+| Program | I-cache accesses | I misses | D-cache accesses | D misses |
+|---|---|---|---|---|
+| `sum` | 462 | 10 (2.2%) | 97 | 9 (9.3%) |
+| `bp_patterns` | 13886 | 16 (0.1%) | 5 | 2 |
+| `bp_sort` | 16293 | 39 (0.2%) | 4213 | 40 (0.9%) |
+| `isa_edge` | 175 | 43 (24.6%) | 10 | 1 |
+| `mem_order` | 205 | 14 (6.8%) | 67 | 2 (3.0%) |
 
 Where the cycles go with TAGE at latency 1 (% of cycles; blank is zero):
 
@@ -184,6 +209,16 @@ Where the cycles go with TAGE at latency 1 (% of cycles; blank is zero):
 (The issue queue, load queue, store queue and free list never filled; their
 columns are left out.)
 
+At latency 20 with caches:
+
+| Program | commit | ROB empty | head: load | div | dispatch | refill | fetch | SQ full |
+|---|---|---|---|---|---|---|---|---|
+| `sum` | 61.8 | 32.3 | 0.8 |  | 63.1 | 10.0 | 21.1 | 5.1 |
+| `bp_patterns` | 97.2 | 2.4 | 0.0 |  | 97.3 | 0.9 | 1.6 |  |
+| `bp_sort` | 84.6 | 7.9 | 3.7 |  | 89.0 | 4.5 | 3.0 | 2.0 |
+| `isa_edge` | 15.6 | 54.7 | 1.7 | 21.7 | 16.0 | 1.9 | 82.0 |  |
+| `mem_order` | 22.7 | 49.6 | 22.0 |  | 35.1 | 15.1 | 47.1 |  |
+
 What this shows:
 
 - At latency 1 the core is near its limit of one instruction per cycle; what
@@ -193,11 +228,24 @@ What this shows:
   divides, the four checkpoints run out before the ROB does (31% of dispatch
   slots): more checkpoints would let more instructions in, but they would
   only wait for the same divides.
-- At latency 5 about 78% of dispatch slots find nothing to dispatch: fetch
-  has one request in flight, so it delivers one instruction every five
-  cycles. The ROB holds about one instruction, and the head waits for its own
-  execution (25 to 40% "alu" at the commit slot). This is what an I-cache and
-  more fetches in flight (roadmap step 9) are for.
+- Without caches, fetch decides everything once memory is slow: one request
+  in flight means one instruction every `latency` cycles (IPC 0.2 at 5, 0.05
+  at 20, 0.02 at 50), and 92 to 95% of dispatch slots find nothing to
+  dispatch at latency 20.
+- With caches, the two longer programs keep most of their latency-1 speed
+  even at latency 50 (`bp_patterns` 0.940, `bp_sort` 0.755): their code and
+  data fit, so they miss only the first time they touch a line.
+- The short programs (a few hundred instructions) gain less: they are mostly
+  first-touch misses. `isa_edge` misses on a quarter of its fetches (it runs
+  straight through its code once), and at latency 20 fetch still leaves 82%
+  of its dispatch slots empty.
+- The store queue fills for the first time (`sum` 5.1%, `bp_sort` 2.0% of
+  dispatch slots): a store that misses waits for its whole line
+  (write-allocate) and the stores behind it wait too, since the cache blocks.
+  A non-blocking D-cache (step 10) or a write buffer would hide that.
+  (`mem_order`'s 22% waiting on loads is not the cache: it is the same at
+  latency 1 without caches: the program is built around loads that are
+  flushed and run again.)
 
 ## Recovery
 
@@ -260,6 +308,6 @@ and an IPC comparison with the conservative version.
   - [x] C. Measure: mispredictions and IPC for none / bimodal / TAGE (see [Branch prediction](#branch-prediction))
 - [x] 7. Multiplier and divider (done before step 6: `sum` and `isa_edge` need them)
 - [x] 8. Random-program tests; performance counters and IPC table
-- [ ] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
+- [x] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
 - [ ] 10. Non-blocking D-cache (MSHRs) (stretch)
 - [ ] 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost

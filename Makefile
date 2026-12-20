@@ -4,14 +4,16 @@
 #   make sw                   build every program in sw/tests/
 #   make sim  TEST=smoke      run one program on the core (WAVE=1 for wave.vcd,
 #                             MEM_LATENCY=30 for slow memory, PRED=0/1/2 for
-#                             no prediction / bimodal / TAGE)
+#                             no prediction / bimodal / TAGE, CACHES=1 for the
+#                             I-cache and D-cache, ICACHE=/DCACHE= their bytes)
 #   make iss  TEST=smoke      run one program on the reference model
 #   make check TEST=smoke     both, then compare the commit traces
 #   make test                 check every program
 #   make check TEST=rand_7    a random program (scripts/gen_random.py, seed 7)
 #   make random N=100         random programs with seeds START..START+N-1 (START=1)
-#   make perf                 IPC and stall tables for every program, latency 1 and 5,
-#                             each predictor (scripts/perf_table.py)
+#   make perf                 IPC, cache and stall tables for every program: each
+#                             predictor, memory latency 1 to 50 with and without
+#                             caches (scripts/perf_table.py)
 #   make unit UNIT=alu        run tb/unit/alu_tb.sv
 #   make clean
 
@@ -23,6 +25,10 @@ MAX_CYCLES ?= 100000
 MEM_LATENCY ?= 1
 # Branch predictor: 0 none, 1 bimodal, 2 TAGE
 PRED       ?= 2
+# Caches: 0 none, 1 I-cache and D-cache (sizes in bytes)
+CACHES     ?= 0
+ICACHE     ?= 4096
+DCACHE     ?= 4096
 
 RISCV_PREFIX ?= riscv64-unknown-elf-
 CC      := $(RISCV_PREFIX)gcc
@@ -56,14 +62,17 @@ all: lint
 lint:
 	$(VERILATOR) --lint-only $(VERILATOR_FLAGS) --top-module soc_top $(RTL)
 
-# One simulator build per memory latency and predictor (compile-time parameters)
-SIM_DIR := $(BUILD)/sim/lat$(MEM_LATENCY)_p$(PRED)
+# One simulator build per memory latency, predictor and cache setup (compile-time parameters)
+SIM_DIR := $(BUILD)/sim/lat$(MEM_LATENCY)_p$(PRED)$(if $(filter 1,$(CACHES)),_c$(ICACHE)_$(DCACHE))
 SIM_BIN := $(SIM_DIR)/Vtb_top
 
+# Rebuilt from an empty folder: Verilator's incremental rebuild of a --binary
+# sometimes breaks after an RTL change (make reads the old binary as a makefile)
 $(SIM_BIN): $(RTL) tb/tb_top.sv
+	@rm -rf $(SIM_DIR)
 	@mkdir -p $(BUILD)/sim
 	$(VERILATOR) --binary $(VERILATOR_FLAGS) --trace-vcd --top-module tb_top \
-	  -GMEM_LAT=$(MEM_LATENCY) -GPRED=$(PRED) --Mdir $(SIM_DIR) -o Vtb_top $(RTL) tb/tb_top.sv
+	  -GMEM_LAT=$(MEM_LATENCY) -GPRED=$(PRED) -GCACHES=$(CACHES) -GIC_BYTES=$(ICACHE) -GDC_BYTES=$(DCACHE) --Mdir $(SIM_DIR) -o Vtb_top $(RTL) tb/tb_top.sv
 
 sim: $(SIM_BIN) $(BUILD)/sw/$(TEST).hex
 	$(SIM_BIN) +HEX=$(BUILD)/sw/$(TEST).hex +TRACE=$(BUILD)/sim/$(TEST).trace \
@@ -119,7 +128,8 @@ test:
 	done; exit $$fail
 
 random:
-	$(PYTHON) scripts/run_random.py --start $(START) --count $(N) --latency $(MEM_LATENCY) --pred $(PRED)
+	$(PYTHON) scripts/run_random.py --start $(START) --count $(N) --latency $(MEM_LATENCY) --pred $(PRED) \
+	  --caches $(CACHES) --icache $(ICACHE) --dcache $(DCACHE)
 
 perf:
 	$(PYTHON) scripts/perf_table.py
