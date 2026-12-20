@@ -129,7 +129,9 @@ module alu
       br_out.pc         <= uop.d.pc;
       br_out.rob_idx    <= uop.rob_idx;
       br_out.ckpt_id    <= uop.ckpt_id;
-      br_out.is_cond    <= uop.d.is_branch;      // only conditional branches train the BHT
+      br_out.is_cond    <= uop.d.is_branch;      // only conditional branches enter the history
+      br_out.ghr        <= uop.d.ghr;
+      br_out.ras_ptr    <= uop.d.ras_ptr;
     end
   end
 

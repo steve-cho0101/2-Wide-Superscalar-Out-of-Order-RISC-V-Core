@@ -34,9 +34,12 @@ All in `rtl/core_pkg.sv`.
 | Issue queue | 16 entries, unified **(open)** | Split per unit if select logic limits timing |
 | Load / store queue | 8 + 8 | Committed stores stay in the store queue until they drain to memory |
 | Branch checkpoints | 4 | Rename stalls when all are in use |
-| BHT | 256 × 2-bit | Bimodal **(open: gshare later?)** |
-| BTB | 64 entries | |
-| RAS | 8 entries | |
+| Branch predictor | TAGE (default), bimodal, or none | `PRED=2/1/0`; compared in [Branch prediction](#branch-prediction) |
+| BHT | 256 × 2-bit | The bimodal predictor, and TAGE's base table |
+| TAGE | 4 tagged tables × 256 entries | History lengths 4, 8, 16, 32; 9-bit tags, 3-bit counters, 2-bit useful counts |
+| Global history | 32 bits | Conditional branches only |
+| BTB | 64 entries | `jalr` targets only: other targets come from the instruction |
+| RAS | 8 entries | Pointer restored on a misprediction |
 | CDB | 1 result per cycle **(open)** | A second CDB is a likely IPC experiment |
 | Multiplier | pipelined, 3 stages | Revisit at step 11 with timing |
 | Divider | iterative restoring, 33 cycles | One at a time |
@@ -91,6 +94,42 @@ Added after the core works (roadmap step 9), between the core and `mem_model`:
 Main memory then gets a line-sized interface (a burst of words per miss) and a high
 latency. Measure IPC with and without caches, and across memory latencies.
 
+## Branch prediction
+
+Fetch has one request in flight and sends the next one in the cycle an
+instruction arrives, so it predicts from the instruction itself (predecode):
+
+- conditional branch: direction from the predictor, target pc + imm
+- `jal`: taken, target pc + imm
+- return (`jalr`, rs1 = x1/x5, rd not x1/x5): target from the return address stack
+- other `jalr`: target from the BTB if it has one, else pc + 4
+- calls (`jal`/`jalr` with rd = x1/x5) push pc + 4
+
+Direction: a bimodal table of 2-bit counters, or TAGE: the bimodal table plus
+four tagged tables indexed by the PC hashed with the last 4, 8, 16 and 32
+branch directions; the longest-history table whose tag matches predicts.
+
+Fetch keeps the global history of predicted directions. Every instruction
+carries the history before it and the return-stack pointer after it; a
+misprediction restores both (the history with the branch's real direction
+shifted in), and so does a flush. The predictor trains at commit, in program
+order, on committed branches only.
+
+With more requests in flight (or caches), the next PC must be chosen before the
+instruction arrives: that needs a BTB lookup by PC for every taken
+control instruction, and then the history only knows the branches the BTB knows.
+
+Results at memory latency 1 (mispredictions per 1000 instructions, and IPC):
+
+| Program | None | Bimodal | TAGE |
+|---|---|---|---|
+| `sum` | 220.5 / 0.507 | 13.6 / 0.930 | 13.6 / 0.930 |
+| `bp_patterns` (loop exits, repeating and correlated branches) | 163.0 / 0.605 | 65.5 / 0.792 | 1.2 / 0.995 |
+| `bp_sort` (insertion sort, binary search, recursive calls) | 150.2 / 0.589 | 27.8 / 0.861 | 17.3 / 0.905 |
+
+At latency 5, fetch limits IPC to about 0.2 whatever the predictor (one request
+in flight, five cycles each): `bp_patterns` goes 0.172 / 0.188 / 0.200.
+
 ## Recovery
 
 - **Branch misprediction**: one cycle. Every branch and jump takes a checkpoint
@@ -144,10 +183,11 @@ and an IPC comparison with the conservative version.
 - [x] 3. In order end to end: fetch, decode, rename, ROB, commit, one ALU; no prediction. `smoke` passes `make check`
 - [x] 4. Issue queue and CDB: instructions actually execute out of order
 - [x] 5. Loads and stores through the LSQ; `sum` passes (with speculative load bypassing)
-- [ ] 6. Branch prediction, checkpoints, age-based recovery
+- [x] 6. Branch prediction, checkpoints, age-based recovery
   - [x] A. Recovery: fetch runs on past branches (always predicts not taken); checkpoints; kill by age
-  - [ ] B. Predictor: BHT, BTB, return address stack
-  - [ ] C. Measure: mispredictions and IPC, against always-not-taken
+  - [x] B1. Bimodal predictor, BTB (for `jalr`), return address stack, global history
+  - [x] B2. TAGE
+  - [x] C. Measure: mispredictions and IPC for none / bimodal / TAGE (see [Branch prediction](#branch-prediction))
 - [x] 7. Multiplier and divider (done before step 6: `sum` and `isa_edge` need them)
 - [ ] 8. Random-program tests; performance counters and IPC table
 - [ ] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them

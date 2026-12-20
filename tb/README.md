@@ -42,8 +42,9 @@ Besides the trace comparison, [tb_top](tb_top.sv) checks every cycle that:
 - with the ROB empty, the free list has nothing handed out and no checkpoint
   is taken (nothing leaked by a flush or a misprediction)
 
-200 seeds at memory latency 1 and 60 at latency 5 pass, about 10 flushes and
-many mispredictions per program (fetch predicts not taken). The first seed
+With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
+bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
+PRED=1`). About 10 flushes and many mispredictions per program. The first seed
 found a real bug: the commit trace showed the whole `rs2` of an `sb` / `sh`
 instead of the bytes stored. Planted bugs (a violation never marked, `lh` not
 sign-extended, no CDB bypass in rename, the wrong remainder sign) fail 15 to 20
@@ -64,7 +65,7 @@ and fetches different latencies, and belongs in lsq_tb.
 
 | Testbench | Block | Checks |
 |---|---|---|
-| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (predicts not taken) | 17954 |
+| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (with prediction) | 25834 |
 | [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
 | [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2054 |
 | [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
@@ -72,7 +73,7 @@ and fetches different latencies, and belongs in lsq_tb.
 | [mul_tb](unit/mul_tb.sv) | [mul](../rtl/execute/mul.sv) | 24797 |
 | [div_tb](unit/div_tb.sv) | [div](../rtl/execute/div.sv) | 275515 |
 | [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 5038 |
-| [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5252 |
+| [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5405 |
 | [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (without checkpoints) | 5063 |
 | [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 25363 |
 | [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 101742 |
@@ -82,25 +83,40 @@ and fetches different latencies, and belongs in lsq_tb.
 
 The testbench plays memory (random latency, not always ready), the program
 (the instruction at each address is made from the address; some addresses hold
-a branch, `jal` or `jalr`) and the branch unit. Fetch predicts not taken, so
-it runs on at pc + 4 past every control instruction; the branch unit resolves
-the delivered ones in order, each some cycles after decode takes it, and one
-that does not go to pc + 4 redirects fetch and drops the younger ones (they
-were the wrong path), as the core does. Every cycle is checked: each request
-is for the next address (pc + 4, or the redirect PC), none goes out in the
-cycle the PC changes, only one is in flight, each packet has the right PC and
-instruction and no prediction, a packet decode has not taken stays put, and
-fetch never goes 100 cycles without progress.
+a branch, `jal` or `jalr`, often calls and returns), the predictor (it answers
+fetch's lookup with a direction and a BTB entry made from a hash of the PC and
+history) and the branch unit (it resolves the delivered control instructions
+in order; one whose real next PC differs from the predicted one redirects
+fetch with the history and return-stack pointer it carried, as core_top does).
+The model follows fetch: when an instruction arrives, it predicts the next PC
+the way fetch should, with its own copy of the history and the return stack.
+Every cycle is checked: each request is for the predicted next PC (or the
+redirect PC), none goes out in the cycle the PC changes, only one is in
+flight, the lookup is for the arriving instruction with the right history,
+each packet has the right PC, instruction, prediction, history and
+return-stack pointer, a packet decode has not taken stays put, and fetch never
+goes 100 cycles without progress.
 
 1. Straight-line code: one instruction per cycle at latency 1, one per
    `LATENCY` cycles above that.
 2. Decode stalled: exactly two requests go out (the queue's size), nothing is lost.
-3. A taken branch (fetch runs on past it until it resolves), a not-taken branch,
-   `jal`, `jalr`, and a branch whose target is another branch.
-4. Not-taken branches cost nothing: one instruction per cycle at latency 1.
+3. Predictions: `jal` goes straight to its target; a branch predicted taken;
+   one predicted not taken but taken (wrong path, then the redirect); a call
+   and its return, back to back, at latencies 1 to 3; a `jalr` with a BTB entry.
+4. Correctly predicted control instructions, taken or not, cost nothing: one
+   instruction per cycle at latency 1.
 5. A redirect at every point of a request: before it, while it is in flight, the
    cycle its answer arrives, with a full queue. The old answer is dropped.
 6. 5000 random cycles with a reset in the middle.
+
+Planted bugs, all caught: the history not restored on a redirect, or shifting
+in the wrong bit; the return-stack pointer not restored; a call pushing pc
+instead of pc + 4; a packet carrying the pointer from before its own push or
+the wrong history; a prediction lost when the queue has no room; a call that
+also returns treated as a return; a `jalr` predicted taken on a BTB miss; a
+wrong branch offset; the stack's top read from the wrong slot. Not caught,
+and not needed: ignoring an arriving instruction in a redirect cycle (the
+redirect overrides everything it would drive).
 
 ### decode_tb: is every instruction understood correctly?
 
@@ -208,7 +224,9 @@ must be high only when idle or when the result leaves that cycle.
 ### rob_tb: reorder buffer
 
 Every cycle is checked against a model: a queue of entries, each remembering
-its tag (carried in `pc`), slot, store flag and done bit.
+its tag (carried in `pc`), slot, store flag and done bit. An entry resolved as
+a branch must commit with the outcome it was resolved with (taken, target,
+mispredicted), which the predictor trains on.
 
 1. After reset: empty, nothing commits.
 2. Fill all 32 entries; the 33rd allocation is refused.

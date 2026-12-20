@@ -1,32 +1,43 @@
 // fetch_tb.sv
-// Unit test for fetch (predicts not taken: always fetches pc + 4). Run with:
+// Unit test for fetch: requests, the queue to decode, and prediction. Run with:
 // make unit UNIT=fetch
 //
-// The testbench plays the three things around fetch:
+// The testbench plays everything around fetch:
 //   - memory: answers each accepted request after a random latency, and is not
 //     always ready to accept one
-//   - the program: the instruction at each address is a function of the address,
-//     and some addresses hold a branch, jal or jalr
+//   - the program: the instruction at each address is made from the address
+//     (a hash), and some addresses hold a branch, jal or jalr, some of them
+//     calls (rd = x1/x5) and returns (rs1 = x1/x5); directed tests place
+//     exact instructions
+//   - the predictor: answers fetch's lookup (bp_pc, bp_ghr) with a direction
+//     and a BTB entry made from a hash of the PC and history (or forced)
 //   - the branch unit: resolves the delivered control instructions in order,
-//     each some cycles after it reaches decode. One that does not go to
-//     pc + 4 was mispredicted: redirect_valid with the correct PC, and every
-//     control instruction delivered after it is dropped (wrong path), as the
-//     core does
-// Every cycle goes through cycle(), which checks against a model:
-//   - each request is for the next sequential address (pc + 4), or the
-//     redirect PC after a redirect; none goes out in a redirect cycle
-//   - at most one request is in flight
-//   - each packet to decode has the next PC, the instruction at that address,
-//     and no prediction (pred_taken = 0, bp_* ignored)
+//     each some cycles after decode takes it. One whose real next PC differs
+//     from the predicted one redirects fetch, with the history (its own, with
+//     its real direction shifted in) and return-stack pointer it carried, as
+//     core_top does; the younger ones are dropped
+//
+// The model follows fetch in fetch order: when an instruction arrives, it
+// predicts the next PC the way fetch should (predecode, predictor answer,
+// its own copy of the return stack and history) and queues the packet fetch
+// should deliver. Every cycle it checks:
+//   - each request is for the predicted next PC (or the redirect PC); none
+//     goes out in a redirect cycle; at most one is in flight
+//   - the lookup is for the arriving instruction, with the right history
+//   - each packet to decode is the next expected one: PC, instruction,
+//     prediction (taken, and the target if taken), history and stack pointer
 //   - a packet that decode does not take stays the same next cycle
 //   - fetch never goes 100 cycles without delivering anything (no deadlock)
 //
 //   1. Straight-line code: one instruction per cycle at latency 1, one per
 //      LATENCY cycles above that
 //   2. Decode stalled: exactly two requests go out (queue full), nothing is lost
-//   3. Taken branch, not-taken branch, jal, jalr, and a branch whose target is
-//      another branch. Fetch runs on past an unresolved branch
-//   4. Not-taken branches cost nothing: one instruction per cycle at latency 1
+//   3. Predictions: jal goes straight to its target; a branch predicted taken
+//      and taken; predicted not taken but taken (wrong path, then redirect);
+//      a call and its return (the return's target from the return stack); a
+//      jalr with a BTB entry
+//   4. Correctly predicted control instructions, taken or not, cost nothing:
+//      one instruction per cycle at latency 1
 //   5. A redirect at every point of a request: before, while it is in flight,
 //      the cycle its answer arrives, with a full queue. The old answer is dropped
 //   6. 5000 random cycles, with a reset in the middle
@@ -43,26 +54,33 @@ module fetch_tb;
     forever #5 clk = ~clk;
   end
 
-  logic       redirect_valid, imem_req_ready, bp_taken, out_valid, out_ready;
-  word_t      redirect_pc, bp_pc, bp_target;
+  logic       redirect_valid, imem_req_ready, out_valid, out_ready;
+  logic       bp_taken, bp_btb_hit;
+  word_t      redirect_pc, bp_pc, bp_btb_target;
+  ghr_t       redirect_ghr, bp_ghr;
+  ras_ptr_t   redirect_ras_ptr;
   mem_req_t   imem_req;
   mem_resp_t  imem_resp;
   fetch_pkt_t out;
 
-  fetch dut (
-    .clk            (clk),
-    .rst            (rst),
-    .redirect_valid (redirect_valid),
-    .redirect_pc    (redirect_pc),
-    .imem_req       (imem_req),
-    .imem_req_ready (imem_req_ready),
-    .imem_resp      (imem_resp),
-    .bp_pc          (bp_pc),
-    .bp_taken       (bp_taken),
-    .bp_target      (bp_target),
-    .out_valid      (out_valid),
-    .out_ready      (out_ready),
-    .out            (out)
+  fetch #(.PRED(PRED_TAGE)) dut (
+    .clk              (clk),
+    .rst              (rst),
+    .redirect_valid   (redirect_valid),
+    .redirect_pc      (redirect_pc),
+    .redirect_ghr     (redirect_ghr),
+    .redirect_ras_ptr (redirect_ras_ptr),
+    .imem_req         (imem_req),
+    .imem_req_ready   (imem_req_ready),
+    .imem_resp        (imem_resp),
+    .bp_pc            (bp_pc),
+    .bp_ghr           (bp_ghr),
+    .bp_taken         (bp_taken),
+    .bp_btb_hit       (bp_btb_hit),
+    .bp_btb_target    (bp_btb_target),
+    .out_valid        (out_valid),
+    .out_ready        (out_ready),
+    .out              (out)
   );
 
   int errors = 0;
@@ -83,202 +101,364 @@ module fetch_tb;
 
   int          ctrl_pct;              // % of addresses holding a control instruction
   word_t       seed;                  // changes the program; only changed at reset
-  logic [6:0]  force_op [word_t];     // directed tests place control instructions here
+  word_t       force_insn [word_t];   // directed tests place instructions here
 
-  function automatic logic [6:0] op_at(word_t a);
-    word_t h;
-    if (force_op.exists(a)) return force_op[a];
-    h = (a ^ seed) * 32'h9E37_79B1;
-    if ((h >> 16) % 100 >= ctrl_pct) return OP_ALU;
-    case (h[9:8])
-      2'd0:    return OP_JAL;
-      2'd1:    return OP_JALR;
-      default: return OP_BR;
+  function automatic word_t hash(word_t a);
+    return (a ^ seed) * 32'h9E37_79B1 ^ ((a ^ seed) >> 15);
+  endfunction
+
+  // A register for rd or rs1 of a jump: x0, x1, x5 or another, so that calls
+  // and returns come up often
+  function automatic logic [4:0] pick_reg(logic [1:0] k, logic [4:0] other);
+    case (k)
+      2'd0: return 5'd0;
+      2'd1: return 5'd1;
+      2'd2: return 5'd5;
+      default: return (other == 5'd1 || other == 5'd5 || other == 5'd0) ? 5'd6 : other;
     endcase
   endfunction
 
   function automatic word_t insn_at(word_t a);
-    return {a[26:2], op_at(a)};       // different at every address
+    word_t h, i;
+    if (force_insn.exists(a)) return force_insn[a];
+    h = hash(a);
+    i = h;
+    if ((h >> 16) % 100 >= ctrl_pct) begin
+      i[6:0] = OP_ALU;
+    end else begin
+      case (h[9:8])
+        2'd0:    i[6:0] = OP_JAL;
+        2'd1:    i[6:0] = OP_JALR;
+        default: i[6:0] = OP_BR;
+      endcase
+      if (i[6:0] != OP_BR) i[11:7]  = pick_reg(h[11:10], h[24:20]);
+      if (i[6:0] == OP_JALR) i[19:15] = pick_reg(h[13:12], h[29:25]);
+    end
+    return i;
   endfunction
 
-  function automatic bit is_ctrl(word_t a);
-    logic [6:0] op;
-    op = op_at(a);
-    return (op == OP_BR) || (op == OP_JAL) || (op == OP_JALR);
+  // Encoders for directed tests
+  function automatic word_t enc_jal(logic [4:0] rd, int off);
+    word_t o;
+    o = word_t'(off);
+    return {o[20], o[10:1], o[11], o[19:12], rd, OP_JAL};
+  endfunction
+
+  function automatic word_t enc_br(int off);                // beq x0, x0, off
+    word_t o;
+    o = word_t'(off);
+    return {o[12], o[10:5], 5'd0, 5'd0, 3'b000, o[4:1], o[11], OP_BR};
+  endfunction
+
+  function automatic word_t enc_jalr(logic [4:0] rd, logic [4:0] rs1);   // offset 0
+    return {12'd0, rs1, 3'b000, rd, OP_JALR};
   endfunction
 
   function automatic word_t rand_pc();
     return {16'd0, 14'($urandom), 2'b00};
   endfunction
 
+  // Predecode, as fetch should do it
+  function automatic word_t imm_b(word_t i);
+    return {{19{i[31]}}, i[31], i[7], i[30:25], i[11:8], 1'b0};
+  endfunction
+  function automatic word_t imm_j(word_t i);
+    return {{11{i[31]}}, i[31], i[19:12], i[20], i[30:21], 1'b0};
+  endfunction
+  function automatic bit is_link(logic [4:0] r);
+    return r == 5'd1 || r == 5'd5;
+  endfunction
+  function automatic bit is_ctrl_insn(word_t i);
+    return i[6:0] == OP_BR || i[6:0] == OP_JAL || i[6:0] == OP_JALR;
+  endfunction
+
   // ---- Knobs (set by each test) -----------------------------------------------------
   int    lat_min, lat_max;            // memory latency range
   int    p_req_ready, p_out_ready;    // % of cycles memory / decode are ready
   int    p_redirect;                  // per mille of cycles with a redirect out of the blue (a flush)
-  int    taken_mode;                  // 0: random, 1: taken to force_target, 2: not taken
-  word_t force_target;
+  int    bp_mode;                     // direction: 0 hash, 1 always taken, 2 never
+  int    btb_mode;                    // jalr target: 0 hash, 1 always force_target, 2 never
+  int    act_mode;                    // real outcome: 0 random, 1 as predicted, 2 not taken, 3 taken
+  word_t force_target;                // act_mode 3 for jalr, btb_mode 1
   int    fix_wait;                    // cycles to resolve (-1: random 0..8)
   bit    force_redirect;              // redirect next cycle, to redirect_to
   word_t redirect_to;
 
   // ---- Model --------------------------------------------------------------------------
-  int    cyc;
-  word_t mq_addr [$];                 // memory: requests waiting for their answer
-  int    mq_due  [$];
-  word_t req_exp;                     // next address fetch should request
-  word_t del_exp;                     // next PC fetch should deliver
-  word_t pend_pc   [$];               // delivered control instructions, not resolved yet
-  word_t pend_next [$];               // ... the PC each really goes to
-  int    pend_wait;                   // cycles until the oldest resolves
-  bit    prev_hold;                   // last cycle: out_valid, not taken, no resume
+  typedef struct {
+    word_t    pc;
+    word_t    insn;
+    bit       taken;
+    word_t    target;
+    ghr_t     ghr;
+    ras_ptr_t ras_ptr;
+  } pkt_m_t;
+
+  int       cyc;
+  word_t    mq_addr  [$];             // memory: requests waiting for their answer
+  int       mq_due   [$];
+  bit       mq_stale [$];             // sent before a redirect: fetch must ignore the answer
+  word_t    req_exp;                  // next address fetch should request
+  pkt_m_t   exp_q [$];                // packets fetch should deliver, in order
+  ghr_t     m_ghr;                    // fetch's history and return stack, in fetch order
+  word_t    m_stack [RAS_DEPTH];
+  ras_ptr_t m_ptr;
+  pkt_m_t   pend [$];                 // delivered control instructions, not resolved yet
+  int       pend_wait;                // cycles until the oldest resolves
+  bit       prev_hold;                // last cycle: out_valid, not taken, no redirect
   fetch_pkt_t prev_out;
-  int    idle;                        // cycles since the last delivery or resume
-  int    n_req, n_del, n_ctrl;        // requests accepted, packets delivered, control among them
-  word_t delivered [$];               // PCs delivered, for directed checks
+  int       idle;                     // cycles since the last delivery or redirect
+  int       n_req, n_del, n_ctrl, n_redirect;
+  word_t    delivered [$];            // PCs delivered, for directed checks
 
   function automatic void model_reset();
-    mq_addr.delete();  mq_due.delete();  delivered.delete();
-    req_exp   = RESET_PC;
-    del_exp   = RESET_PC;
-    pend_pc.delete();
-    pend_next.delete();
-    prev_hold = 1'b0;
-    idle      = 0;
-    n_req     = 0;
-    n_del     = 0;
-    n_ctrl    = 0;
+    mq_addr.delete();  mq_due.delete();  mq_stale.delete();
+    exp_q.delete();  pend.delete();  delivered.delete();
+    req_exp    = RESET_PC;
+    m_ghr      = '0;
+    m_ptr      = '0;
+    foreach (m_stack[i]) m_stack[i] = '0;
+    prev_hold  = 1'b0;
+    idle       = 0;
+    n_req      = 0;
+    n_del      = 0;
+    n_ctrl     = 0;
+    n_redirect = 0;
   endfunction
 
   task automatic do_reset();
     @(negedge clk);
-    rst            = 1'b1;
-    redirect_valid = 1'b0;
-    redirect_pc    = '0;
-    imem_req_ready = 1'b0;
-    imem_resp      = '0;
-    out_ready      = 1'b0;
-    bp_taken       = 1'b0;
-    bp_target      = '0;
-    force_redirect = 1'b0;
+    rst              = 1'b1;
+    redirect_valid   = 1'b0;
+    redirect_pc      = '0;
+    redirect_ghr     = '0;
+    redirect_ras_ptr = '0;
+    imem_req_ready   = 1'b0;
+    imem_resp        = '0;
+    out_ready        = 1'b0;
+    bp_taken         = 1'b0;
+    bp_btb_hit       = 1'b0;
+    bp_btb_target    = '0;
+    force_redirect   = 1'b0;
     model_reset();
     @(negedge clk);
     @(negedge clk);
     rst = 1'b0;
   endtask
 
+  // The predictor's answers, from what fetch looks up
+  function automatic bit bp_dir(word_t pc, ghr_t h);
+    case (bp_mode)
+      1:       return 1'b1;
+      2:       return 1'b0;
+      default: return hash(pc ^ (h * 32'd31))[3];
+    endcase
+  endfunction
+  function automatic bit btb_hit_of(word_t pc);
+    case (btb_mode)
+      1:       return 1'b1;
+      2:       return 1'b0;
+      default: return hash(pc ^ 32'h5A5A)[5];
+    endcase
+  endfunction
+  function automatic word_t btb_tgt_of(word_t pc);
+    return (btb_mode == 1) ? force_target : {16'd0, hash(pc ^ 32'h1234)[15:2], 2'b00};
+  endfunction
+
+  // What fetch should predict for the instruction i at pc, from the model state
+  function automatic pkt_m_t predict(word_t pc, word_t i);
+    pkt_m_t p;
+    bit     call, ret;
+    p.pc     = pc;
+    p.insn   = i;
+    p.ghr    = m_ghr;
+    p.taken  = 1'b0;
+    p.target = pc + 32'd4;
+    call = (i[6:0] == OP_JAL || i[6:0] == OP_JALR) && is_link(i[11:7]);
+    ret  = (i[6:0] == OP_JALR) && is_link(i[19:15]) && !is_link(i[11:7]);
+    case (i[6:0])
+      OP_BR:  begin p.taken = bp_dir(pc, m_ghr); p.target = pc + imm_b(i); end
+      OP_JAL: begin p.taken = 1'b1;              p.target = pc + imm_j(i); end
+      OP_JALR:
+        if (ret) begin p.taken = 1'b1; p.target = m_stack[m_ptr - 1'b1]; end
+        else     begin p.taken = btb_hit_of(pc); p.target = btb_tgt_of(pc); end
+      default: ;
+    endcase
+    p.ras_ptr = m_ptr + ras_ptr_t'(call) - ras_ptr_t'(ret);
+    return p;
+  endfunction
+
+  // Fetch has taken the instruction: move the model's history and return stack on
+  function automatic void model_fetch(pkt_m_t p);
+    bit call, ret;
+    call = (p.insn[6:0] == OP_JAL || p.insn[6:0] == OP_JALR) && is_link(p.insn[11:7]);
+    ret  = (p.insn[6:0] == OP_JALR) && is_link(p.insn[19:15]) && !is_link(p.insn[11:7]);
+    if (p.insn[6:0] == OP_BR) m_ghr = {m_ghr[GHR_LEN-2:0], p.taken};
+    if (call) begin
+      m_stack[m_ptr] = p.pc + 32'd4;
+      m_ptr++;
+    end else if (ret) begin
+      m_ptr--;
+    end
+  endfunction
+
+  function automatic word_t pred_next(pkt_m_t p);
+    return p.taken ? p.target : p.pc + 32'd4;
+  endfunction
+
+  // Where the control instruction really goes
+  function automatic word_t actual_next(pkt_m_t p);
+    word_t tk;
+    tk = (p.insn[6:0] == OP_BR)  ? p.pc + imm_b(p.insn) :
+         (p.insn[6:0] == OP_JAL) ? p.pc + imm_j(p.insn) : force_target;
+    case (act_mode)
+      1: return pred_next(p);
+      2: return p.pc + 32'd4;
+      3: return tk;
+      default:
+        case (p.insn[6:0])
+          OP_BR:   return ($urandom_range(0, 1) == 1) ? tk : p.pc + 32'd4;
+          OP_JAL:  return tk;
+          default: return ($urandom_range(0, 1) == 1) ? pred_next(p) : rand_pc();
+        endcase
+    endcase
+  endfunction
+
+  function automatic int new_wait();
+    return (fix_wait >= 0) ? fix_wait : $urandom_range(0, 8);
+  endfunction
+
   // ---- One cycle ------------------------------------------------------------------------
   task automatic cycle();
-    bit    did_resume, delivered_now;
-    word_t resume_to, a;
-    int    due;
+    bit     resp_kept, delivered_now;
+    word_t  a, resp_addr, act;
+    int     due;
+    pkt_m_t p, e;
 
     @(negedge clk);
     cyc++;
 
-    // Memory: answer the oldest request if its time has come (garbage data otherwise)
-    imem_resp.valid = 1'b0;
-    imem_resp.rdata = $urandom;
-    if (mq_addr.size() > 0 && mq_due[0] <= cyc) begin
-      imem_resp.valid = 1'b1;
-      imem_resp.rdata = insn_at(mq_addr.pop_front());
-      void'(mq_due.pop_front());
-    end
-
     // Branch unit: resolve the oldest pending control instruction, or redirect
     // out of the blue (like a flush)
-    redirect_valid = 1'b0;
-    redirect_pc    = $urandom;
-    did_resume     = 1'b0;
-    resume_to      = '0;
+    redirect_valid   = 1'b0;
+    redirect_pc      = $urandom;
+    redirect_ghr     = ghr_t'({$urandom, $urandom});
+    redirect_ras_ptr = ras_ptr_t'($urandom);
     if (force_redirect || ($urandom_range(0, 999) < p_redirect)) begin
       redirect_valid = 1'b1;
       redirect_pc    = force_redirect ? redirect_to : rand_pc();
       force_redirect = 1'b0;
-    end else if (pend_pc.size() > 0) begin
+    end else if (pend.size() > 0) begin
       if (pend_wait == 0) begin
-        // Mispredicted if it does not go to pc + 4 (fetch always predicts that)
-        redirect_valid = (pend_next[0] != pend_pc[0] + 32'd4);
-        redirect_pc    = pend_next[0];
-        void'(pend_pc.pop_front());
-        void'(pend_next.pop_front());
+        p   = pend.pop_front();
+        act = actual_next(p);
+        if (act != pred_next(p)) begin
+          redirect_valid   = 1'b1;
+          redirect_pc      = act;
+          redirect_ghr     = (p.insn[6:0] == OP_BR) ? {p.ghr[GHR_LEN-2:0], act != p.pc + 32'd4} : p.ghr;
+          redirect_ras_ptr = p.ras_ptr;
+        end
         pend_wait = new_wait();
       end else begin
         pend_wait--;
       end
     end
-    if (redirect_valid) begin
-      did_resume = 1'b1;
-      resume_to  = redirect_pc;
-      pend_pc.delete();                           // everything younger was the wrong path
-      pend_next.delete();
+
+    // Memory: answer the oldest request if its time has come (garbage data otherwise)
+    imem_resp.valid = 1'b0;
+    imem_resp.rdata = $urandom;
+    resp_kept = 1'b0;
+    resp_addr = '0;
+    if (mq_addr.size() > 0 && mq_due[0] <= cyc) begin
+      resp_addr       = mq_addr.pop_front();
+      void'(mq_due.pop_front());
+      resp_kept       = !mq_stale.pop_front() && !redirect_valid;
+      imem_resp.valid = 1'b1;
+      imem_resp.rdata = insn_at(resp_addr);
     end
 
+    // Predictor: answer fetch's lookup (it is for the instruction arriving now)
+    bp_taken      = bp_dir(bp_pc, bp_ghr);
+    bp_btb_hit    = btb_hit_of(bp_pc);
+    bp_btb_target = btb_tgt_of(bp_pc);
+
     // Decode takes nothing in a redirect cycle (in the core, the redirect kills it)
-    out_ready      = !did_resume && ($urandom_range(0, 99) < p_out_ready);
+    out_ready      = !redirect_valid && ($urandom_range(0, 99) < p_out_ready);
     imem_req_ready = ($urandom_range(0, 99) < p_req_ready);
-    bp_taken       = 1'($urandom);          // ignored until step 6
-    bp_target      = $urandom;
     #1;
+
+    // ---- Arriving instruction: what fetch should predict for it
+    if (resp_kept) begin
+      check(bp_pc == resp_addr, $sformatf("lookup for %08x, but %08x is arriving", bp_pc, resp_addr));
+      check(bp_ghr == m_ghr, $sformatf("lookup at %08x with history %08x, expected %08x",
+                                       resp_addr, bp_ghr, m_ghr));
+      p = predict(resp_addr, insn_at(resp_addr));
+      model_fetch(p);
+      exp_q.push_back(p);
+      req_exp = pred_next(p);
+    end
 
     // ---- Request
     if (imem_req.valid && imem_req_ready) begin
       a = imem_req.addr;
-      check(!did_resume, $sformatf("request for %08x in a resume cycle", a));
+      check(!redirect_valid, $sformatf("request for %08x in a redirect cycle", a));
       check(a == req_exp, $sformatf("request for %08x, expected %08x", a, req_exp));
       due = cyc + $urandom_range(lat_min, lat_max);
       if (mq_due.size() > 0 && due <= mq_due[$]) due = mq_due[$] + 1;
       mq_addr.push_back(a);
       mq_due.push_back(due);
+      mq_stale.push_back(1'b0);
       check(mq_addr.size() <= 1, "more than one request in flight");
-      req_exp = a + 32'd4;
       n_req++;
     end
 
     // ---- To decode
-    if (prev_hold && !did_resume) begin
+    if (prev_hold && !redirect_valid)
       check(out_valid && out == prev_out, "a packet decode did not take changed or went away");
-    end
 
     delivered_now = out_valid && out_ready;
     if (delivered_now) begin
-      check(out.pc == del_exp, $sformatf("delivered pc %08x, expected %08x", out.pc, del_exp));
-      check(out.insn == insn_at(out.pc), $sformatf("pc %08x: insn %08x, expected %08x",
-                                                  out.pc, out.insn, insn_at(out.pc)));
-      check(!out.pred_taken, "pred_taken set (fetch predicts not taken)");
-      delivered.push_back(out.pc);
-      n_del++;
-      del_exp = out.pc + 32'd4;
-      if (is_ctrl(out.pc)) begin
-        n_ctrl++;
-        if (pend_pc.size() == 0) pend_wait = new_wait();
-        pend_pc.push_back(out.pc);
-        case (taken_mode)
-          1:       pend_next.push_back(force_target);
-          2:       pend_next.push_back(out.pc + 32'd4);
-          default: pend_next.push_back((op_at(out.pc) == OP_BR && $urandom_range(0, 1) == 1)
-                                       ? out.pc + 32'd4 : rand_pc());
-        endcase
+      if (exp_q.size() == 0) begin
+        fail($sformatf("delivered %08x, but nothing was expected", out.pc));
+      end else begin
+        e = exp_q.pop_front();
+        check(out.pc == e.pc, $sformatf("delivered pc %08x, expected %08x", out.pc, e.pc));
+        check(out.insn == e.insn, $sformatf("pc %08x: insn %08x, expected %08x", out.pc, out.insn, e.insn));
+        check(out.pred_taken == e.taken && (!e.taken || out.pred_target == e.target),
+              $sformatf("pc %08x (insn %08x): predicted %0d/%08x, expected %0d/%08x", out.pc, out.insn,
+                        out.pred_taken, out.pred_target, e.taken, e.target));
+        check(out.ghr == e.ghr, $sformatf("pc %08x: history %08x, expected %08x", out.pc, out.ghr, e.ghr));
+        check(out.ras_ptr == e.ras_ptr, $sformatf("pc %08x: return-stack pointer %0d, expected %0d",
+                                                  out.pc, out.ras_ptr, e.ras_ptr));
+        delivered.push_back(out.pc);
+        n_del++;
+        if (is_ctrl_insn(e.insn)) begin
+          n_ctrl++;
+          if (pend.size() == 0) pend_wait = new_wait();
+          pend.push_back(e);
+        end
       end
     end
 
-    prev_hold = out_valid && !out_ready && !did_resume;
+    prev_hold = out_valid && !out_ready && !redirect_valid;
     prev_out  = out;
 
-    // ---- Resume: everything before this point is discarded
-    if (did_resume) begin
-      req_exp   = resume_to;
-      del_exp   = resume_to;
+    // ---- Redirect: everything before this point is discarded
+    if (redirect_valid) begin
+      n_redirect++;
+      req_exp   = redirect_pc;
+      m_ghr     = redirect_ghr;
+      m_ptr     = redirect_ras_ptr;
       prev_hold = 1'b0;
+      exp_q.delete();
+      pend.delete();                        // everything younger was the wrong path
+      foreach (mq_stale[i]) mq_stale[i] = 1'b1;
     end
 
-    if (delivered_now || did_resume || pend_pc.size() > 0) idle = 0;
+    if (delivered_now || redirect_valid || pend.size() > 0) idle = 0;
     else idle++;
     check(idle < 100, "nothing delivered for 100 cycles");
   endtask
-
-  function automatic int new_wait();
-    return (fix_wait >= 0) ? fix_wait : $urandom_range(0, 8);
-  endfunction
 
   task automatic run(int n);
     repeat (n) cycle();
@@ -290,17 +470,23 @@ module fetch_tb;
     p_req_ready  = 100;
     p_out_ready  = 100;
     p_redirect   = 0;
-    taken_mode   = 1;
-    force_target = 32'h400;
+    bp_mode      = 2;
+    btb_mode     = 2;
+    act_mode     = 1;
+    force_target = 32'h800;
     fix_wait     = 3;
     ctrl_pct     = 0;
     seed         = $urandom;
-    force_op.delete();
+    force_insn.delete();
   endtask
 
+  function automatic int pos(word_t pc);    // first delivery of pc, or -1
+    foreach (delivered[i]) if (delivered[i] == pc) return i;
+    return -1;
+  endfunction
+
   function automatic bit saw(word_t pc);
-    foreach (delivered[i]) if (delivered[i] == pc) return 1'b1;
-    return 1'b0;
+    return pos(pc) >= 0;
   endfunction
 
   // ---- Tests ------------------------------------------------------------------------------
@@ -338,57 +524,64 @@ module fetch_tb;
       check(n_del >= 20 / lat - 1, $sformatf("latency %0d, decode released: only %0d delivered", lat, n_del));
     end
 
-    // 3. Control instructions
-    //    taken branch at 0x8 -> 0x400
+    // 3. Predictions
+    //    jal at 0x8 -> 0x400: straight there, nothing to undo
     defaults();
-    force_op[32'h8] = OP_BR;
+    force_insn[32'h8] = enc_jal(5'd0, 32'h3F8);
     do_reset();
     run(30);
-    check(saw(32'h8) && saw(32'h400), "taken branch: never got to the target");
-    check(saw(32'hc), "taken branch: fetch did not run on past it while it was unresolved");
+    check(saw(32'h400) && !saw(32'hc) && n_redirect == 0, "jal: did not go straight to its target");
 
-    //    not-taken branch: continues at 0xc, with redirect_valid = 0
+    //    branch predicted taken, and taken
     defaults();
-    taken_mode      = 2;
-    force_op[32'h8] = OP_BR;
+    bp_mode = 1;
+    force_insn[32'h8] = enc_br(32'h3F8);
     do_reset();
     run(30);
-    check(saw(32'h8) && saw(32'hc), "not-taken branch: did not continue at pc + 4");
+    check(saw(32'h400) && !saw(32'hc) && n_redirect == 0, "branch predicted taken: did not go to its target");
 
-    //    jal, jalr, at latency 3 and with a long wait
-    for (int i = 0; i < 2; i++) begin
+    //    predicted not taken, but taken: the wrong path, then the target
+    defaults();
+    act_mode = 3;
+    force_insn[32'h8] = enc_br(32'h3F8);
+    do_reset();
+    run(30);
+    check(saw(32'hc) && saw(32'h400) && n_redirect == 1, "branch mispredicted: no wrong path, or no redirect");
+
+    //    a call and its return: 0x8 calls 0x400, which returns to 0xc
+    for (int lat = 1; lat <= 3; lat++) begin
       defaults();
-      lat_min          = 3;
-      lat_max          = 3;
-      fix_wait         = 8;
-      force_op[32'h10] = (i == 0) ? OP_JAL : OP_JALR;
+      lat_min = lat;
+      lat_max = lat;
+      force_insn[32'h8]   = enc_jal(5'd1, 32'h3F8);       // jal ra, 0x400
+      force_insn[32'h400] = enc_jalr(5'd0, 5'd1);         // ret
       do_reset();
-      run(60);
-      check(saw(32'h10) && saw(32'h400), "jal/jalr: never got to the target");
+      run(40);
+      check(pos(32'h8) >= 0 && pos(32'h400) == pos(32'h8) + 1 && pos(32'hc) == pos(32'h400) + 1 &&
+            n_redirect == 0, $sformatf("latency %0d: call and return not followed", lat));
     end
 
-    //    the target is another branch, which goes back to 0x400 (a loop)
+    //    jalr through a register with a BTB entry
     defaults();
-    force_op[32'h4]   = OP_JAL;
-    force_op[32'h400] = OP_BR;
-    fix_wait          = 0;
+    btb_mode = 1;
+    force_insn[32'h8] = enc_jalr(5'd0, 5'd6);              // jalr x0, 0(t1)
     do_reset();
-    run(40);
-    check(saw(32'h400), "branch to a branch: never got to 0x400");
-    check(n_del >= 8, $sformatf("branch to a branch: only %0d delivered", n_del));
+    run(30);
+    check(saw(32'h800) && !saw(32'hc) && n_redirect == 0, "jalr: did not go to the BTB target");
 
-    // 4. Not-taken branches cost nothing
+    // 4. Correctly predicted control instructions, taken or not, cost nothing
     defaults();
-    ctrl_pct   = 30;
-    taken_mode = 2;
-    fix_wait   = -1;
+    ctrl_pct = 30;
+    bp_mode  = 0;
+    btb_mode = 0;
+    fix_wait = -1;
     do_reset();
     run(50);
-    check(n_ctrl > 5 && n_del >= 47,
-          $sformatf("not-taken branches: %0d delivered (%0d control) in 50 cycles, expected one per cycle",
+    check(n_ctrl > 5 && n_del >= 47 && n_redirect == 0,
+          $sformatf("predicted right: %0d delivered (%0d control) in 50 cycles, expected one per cycle",
                     n_del, n_ctrl));
 
-    // 5. A redirect at every point of a request (latency 3, decode slow)
+    // 5. A redirect at every point of a request
     for (int lat = 1; lat <= 3; lat++) begin
       for (int at = 0; at < 8; at++) begin
         defaults();
@@ -407,12 +600,14 @@ module fetch_tb;
 
     // 6. Random: control instructions, latency 1..6, slow memory and decode, redirects
     defaults();
-    ctrl_pct    = 20;
+    ctrl_pct    = 25;
     lat_max     = 6;
     p_req_ready = 70;
     p_out_ready = 70;
     p_redirect  = 10;
-    taken_mode  = 0;
+    bp_mode     = 0;
+    btb_mode    = 0;
+    act_mode    = 0;
     fix_wait    = -1;
     do_reset();
     run(2500);
@@ -422,8 +617,8 @@ module fetch_tb;
     check(n_del > 200, $sformatf("random: only %0d delivered after the reset", n_del));
 
     if (errors == 0) begin
-      $display("random (after the reset): %0d requests, %0d delivered, %0d control instructions",
-               n_req, n_del, n_ctrl);
+      $display("random (after the reset): %0d requests, %0d delivered, %0d control instructions, %0d redirects",
+               n_req, n_del, n_ctrl, n_redirect);
       $display("PASS (%0d checks)", checks);
       $finish;
     end else begin

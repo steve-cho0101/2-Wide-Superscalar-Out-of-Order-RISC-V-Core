@@ -16,6 +16,57 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-19: TAGE for branch direction, trained at commit
+
+Context: A 2-bit counter per branch learns only each branch's usual
+direction. It mispredicts every exit of a short loop and every branch whose
+direction depends on the branches before it.
+Options: (a) bimodal only; (b) gshare: one table indexed by PC XOR history;
+(c) TAGE: several tagged tables with geometrically longer histories, the
+longest matching one predicts. And for training: at resolve (out of order,
+including wrong-path branches) or at commit (in order, committed only).
+Decision: (c), with (a) kept as `PRED=1` and no prediction as `PRED=0`, so the
+three can be compared. Four tables of 256 entries, histories 4, 8, 16, 32,
+9-bit tags, 3-bit counters, 2-bit useful counts halved every 2048 branches;
+on a misprediction, a new entry in the first longer table with useful = 0.
+Trained at commit, so the useful counts and allocation see only real
+branches, in order. The tables are read again at commit with the branch's PC
+and history instead of carrying what was read at fetch (an entry may have
+changed in between; that only affects training). Folded histories are
+computed from the full history each time; hardware would keep them in
+registers updated per branch and restore them on a misprediction.
+Left out for now: the "use the alternate prediction for a new entry" counter.
+Result (latency 1, mispredictions per 1000 instructions, then IPC):
+`bp_patterns` 65.5 -> 1.2 and 0.792 -> 0.995 (bimodal -> TAGE; 163.0 and 0.605
+with no prediction); `bp_sort` 27.8 -> 17.3 and 0.861 -> 0.905; `sum` 13.6 for
+both (too few branches to tell them apart). Random programs cannot show the
+difference: their branches depend on random data. At latency 5, fetch caps
+IPC near 0.2 for every predictor (one request in flight), so the predictor
+matters more once caches or more requests in flight raise that cap. Size:
+4 x 256 x 14 bits = 14 Kbit for the tagged tables, against 512 bits for bimodal.
+
+## 2026-12-19: Fetch predicts from the instruction itself; the BTB holds jalr targets only
+
+Context: A branch predictor needs the next PC before the instruction is
+decoded. Usually that is a BTB lookup by PC at request time: it says whether
+there is a taken branch and where it goes.
+Options: (a) a BTB for every taken control instruction; (b) predecode: fetch
+has one request in flight and sends the next in the cycle an instruction
+arrives, so it can look at that instruction: branch and jal targets are
+pc + imm, returns come from the return stack, and only other jalr targets
+need a table.
+Decision: (b). No BTB misses for direct branches and jumps, and the global
+history holds exactly the conditional branches (with a BTB, only the ones it
+knows). The cost is a path from the instruction memory's answer through
+predecode, the predictor and an adder to the next request, which a real
+design would have to fit in a cycle. It stops working once more than one
+request is in flight (or with an I-cache returning several instructions):
+then (a) is needed, and the history must be built from BTB hits.
+Each instruction carries the history before it and the return-stack pointer
+after it, so a misprediction or a flush restores both exactly.
+Result: `sum` IPC 0.507 -> 0.930 with any predictor (its loop branches); a
+call followed by its return costs no cycles (fetch_tb checks this).
+
 ## 2026-12-19: Misprediction recovery: RAT checkpoints, wrong-path uops killed by age
 
 Context: Step 6 lets fetch run past unresolved branches, so a misprediction

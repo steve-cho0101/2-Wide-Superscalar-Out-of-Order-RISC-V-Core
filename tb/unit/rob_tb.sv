@@ -4,7 +4,8 @@
 // Every cycle goes through step(), which drives the inputs and checks
 // alloc_ready, tail_idx, head_idx, commit_valid and commit_uop against a model:
 // a queue of entries, each remembering its tag (carried in pc), its ROB slot,
-// whether it is a store, and whether it is done.
+// whether it is a store, and whether it is done. An entry resolved as a branch
+// must commit with the outcome it was resolved with (commit_br_*).
 //
 //   1. After reset: empty, nothing commits, the first slot is 0
 //   2. Fill all 32 entries; the 33rd allocation is refused
@@ -28,6 +29,8 @@ module rob_tb;
 
   logic        alloc_valid, alloc_ready, commit_valid, store_commit_ready;
   uop_t        alloc_uop, commit_uop;
+  logic        commit_br_taken, commit_br_mispredict;
+  word_t       commit_br_target;
   rob_idx_t    tail_idx, head_idx;
   cdb_t        cdb;
   br_resolve_t br;
@@ -44,6 +47,9 @@ module rob_tb;
     .br                 (br),
     .commit_valid       (commit_valid),
     .commit_uop         (commit_uop),
+    .commit_br_taken    (commit_br_taken),
+    .commit_br_target   (commit_br_target),
+    .commit_br_mispredict (commit_br_mispredict),
     .store_commit_ready (store_commit_ready),
     .flush              (1'b0)
   );
@@ -64,6 +70,10 @@ module rob_tb;
   int tail_slot;                  // slot the next allocation gets
   int next_tag;
   int commits;
+  bit    br_res   [int];          // by tag: resolved as a branch, with this outcome
+  bit    br_tk    [int];
+  word_t br_tg    [int];
+  bit    br_mp    [int];
 
   function automatic int find(int tag);
     for (int i = 0; i < q_tag.size(); i++) if (q_tag[i] == tag) return i;
@@ -109,6 +119,8 @@ module rob_tb;
       br.valid      = 1'b1;
       br.mispredict = br_bad;
       br.rob_idx    = rob_idx_t'(q_slot[bi]);
+      br.taken      = 1'($urandom);
+      br.target     = $urandom;
     end
     #1;
 
@@ -126,9 +138,23 @@ module rob_tb;
                      q_tag.size() > 0 ? q_tag[0] : -1));
     else if (exp_commit && commit_uop.d.pc !== word_t'(q_tag[0] * 4))
       fail($sformatf("committed tag %0d, expected tag %0d", commit_uop.d.pc / 4, q_tag[0]));
+    else if (exp_commit && br_res.exists(q_tag[0])) begin
+      checks++;
+      if (commit_br_taken !== br_tk[q_tag[0]] || commit_br_target !== br_tg[q_tag[0]] ||
+          commit_br_mispredict !== br_mp[q_tag[0]])
+        fail($sformatf("tag %0d committed with branch outcome %0d/%08x/%0d, expected %0d/%08x/%0d",
+                       q_tag[0], commit_br_taken, commit_br_target, commit_br_mispredict,
+                       br_tk[q_tag[0]], br_tg[q_tag[0]], br_mp[q_tag[0]]));
+    end
 
     // What the next rising edge does
     if (ci >= 0) q_done[ci] = 1'b1;
+    if (bi >= 0) begin
+      br_res[br_tag] = 1'b1;
+      br_tk[br_tag]  = br.taken;
+      br_tg[br_tag]  = br.target;
+      br_mp[br_tag]  = br.mispredict;
+    end
     if (exp_commit) begin
       void'(q_tag.pop_front());
       void'(q_slot.pop_front());

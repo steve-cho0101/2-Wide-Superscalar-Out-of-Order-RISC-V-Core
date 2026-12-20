@@ -11,6 +11,7 @@
 //
 // Parameter
 //   MEM_LAT             memory latency in cycles (make sim MEM_LATENCY=30)
+//   PRED                branch predictor: 0 none, 1 bimodal, 2 TAGE (make sim PRED=1)
 //
 // Trace line format (scripts/iss.py writes the same):
 //   <pc> <insn>[ x<rd>=<value>][ mem[<addr>]=<data>]
@@ -18,7 +19,8 @@
 module tb_top
   import core_pkg::*;
 #(
-  parameter int MEM_LAT = core_pkg::MEM_LATENCY
+  parameter int MEM_LAT = core_pkg::MEM_LATENCY,
+  parameter int PRED    = core_pkg::PRED_TAGE
 );
 
   logic          clk;
@@ -32,7 +34,7 @@ module tb_top
     forever #5 clk = ~clk;
   end
 
-  soc_top #(.MEM_LAT(MEM_LAT)) dut (
+  soc_top #(.MEM_LAT(MEM_LAT), .PRED(PRED)) dut (
     .clk       (clk),
     .rst       (rst),
     .halt      (halt),
@@ -46,8 +48,8 @@ module tb_top
   longint cycles;
   longint retired;
   longint flushes;        // load-ordering violations (each refetches from the load)
-  longint branches;       // branches and jumps resolved
-  longint mispredicts;    // ... that went the other way from the prediction
+  longint branches;       // branches and jumps committed
+  longint mispredicts;    // ... that had been mispredicted (direction or target)
   bit     ended;          // the store to TOHOST has committed: the program is over
   logic   to_host;        // this commit is that store
   assign to_host = trace.mem_we && trace.mem_addr == TOHOST_ADDR;
@@ -84,9 +86,11 @@ module tb_top
     if (!rst) begin
       cycles <= cycles + 1;
       if (dut.u_core.flush) flushes <= flushes + 1;
-      if (dut.u_core.br.valid) begin
+      if (dut.u_core.commit_ok && !ended &&
+          (dut.u_core.commit_uop.d.is_branch || dut.u_core.commit_uop.d.is_jal ||
+           dut.u_core.commit_uop.d.is_jalr)) begin
         branches <= branches + 1;
-        if (dut.u_core.br.mispredict) mispredicts <= mispredicts + 1;
+        if (dut.u_core.commit_br_mispredict) mispredicts <= mispredicts + 1;
       end
 
       // Every register rename handed out belongs to an instruction in the ROB.
@@ -138,9 +142,10 @@ module tb_top
       end
 
       if (halt) begin
-        $display("cycles=%0d retired=%0d IPC=%0.3f flushes=%0d branches=%0d mispredicts=%0d (memory latency %0d)",
+        $display("cycles=%0d retired=%0d IPC=%0.3f flushes=%0d branches=%0d mispredicts=%0d MPKI=%0.1f (memory latency %0d, predictor %s)",
                  cycles, retired, cycles == 0 ? 0.0 : real'(retired) / real'(cycles), flushes,
-                 branches, mispredicts, MEM_LAT);
+                 branches, mispredicts, retired == 0 ? 0.0 : 1000.0 * real'(mispredicts) / real'(retired),
+                 MEM_LAT, PRED == PRED_NONE ? "none" : PRED == PRED_BIMODAL ? "bimodal" : "tage");
         if (trace_fd != 0) $fclose(trace_fd);
         if (exit_code == 0) begin
           $display("PASS");

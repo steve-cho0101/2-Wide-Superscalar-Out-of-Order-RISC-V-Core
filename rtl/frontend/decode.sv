@@ -52,6 +52,8 @@ module decode
     out.insn        = insn;
     out.pred_taken  = in.pred_taken;
     out.pred_target = in.pred_target;
+    out.ghr         = in.ghr;
+    out.ras_ptr     = in.ras_ptr;
     out.rs1         = insn[19:15];
     out.rs2         = insn[24:20];
     out.rd          = insn[11:7];

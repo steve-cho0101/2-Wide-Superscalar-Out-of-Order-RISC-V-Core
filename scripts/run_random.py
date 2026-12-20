@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run `make check` on a range of random programs and report which seeds fail.
 
-    python3 scripts/run_random.py --start 1 --count 100 [--latency 5]
+    python3 scripts/run_random.py --start 1 --count 100 [--latency 5] [--pred 1]
     (or: make random N=100 START=1 MEM_LATENCY=5)
 
 Each seed's full output goes to build/random/rand_<seed>.log. A failing seed
@@ -20,6 +20,7 @@ def main() -> None:
     p.add_argument("--start", type=int, default=1)
     p.add_argument("--count", type=int, default=20)
     p.add_argument("--latency", type=int, default=1, help="MEM_LATENCY for the core")
+    p.add_argument("--pred", type=int, default=2, help="PRED: 0 none, 1 bimodal, 2 TAGE")
     a = p.parse_args()
 
     logs = pathlib.Path("build/random")
@@ -28,7 +29,7 @@ def main() -> None:
     for seed in range(a.start, a.start + a.count):
         test = f"rand_{seed}"
         r = subprocess.run(["make", "--no-print-directory", "check", f"TEST={test}",
-                            f"MEM_LATENCY={a.latency}", "MAX_CYCLES=500000"],
+                            f"MEM_LATENCY={a.latency}", f"PRED={a.pred}", "MAX_CYCLES=500000"],
                            capture_output=True, text=True)
         out = r.stdout + r.stderr
         (logs / f"{test}.log").write_text(out)

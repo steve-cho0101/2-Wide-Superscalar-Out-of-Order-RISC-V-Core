@@ -16,9 +16,18 @@ package core_pkg;
   localparam int LQ_DEPTH        = 8;    // load queue
   localparam int SQ_DEPTH        = 8;    // store queue
   localparam int NUM_CKPTS       = 4;    // unresolved branches in flight
-  localparam int BHT_ENTRIES     = 256;  // 2-bit counters
-  localparam int BTB_ENTRIES     = 64;
+  localparam int BHT_ENTRIES     = 256;  // 2-bit counters (TAGE's base table too)
+  localparam int BTB_ENTRIES     = 64;   // jalr targets (other targets come from the instruction)
   localparam int RAS_DEPTH       = 8;
+  localparam int GHR_LEN         = 32;   // global history: directions of the last 32 conditional branches
+  localparam int TAGE_TABLES     = 4;    // tagged tables, history lengths 4, 8, 16, 32
+  localparam int TAGE_ENTRIES    = 256;
+  localparam int TAGE_TAG_W      = 9;
+
+  // Branch predictor (a parameter of the core: make sim PRED=1)
+  localparam int PRED_NONE    = 0;     // everything predicted not taken (pc + 4)
+  localparam int PRED_BIMODAL = 1;     // 2-bit counters per PC, BTB for jalr, return address stack
+  localparam int PRED_TAGE    = 2;     // TAGE for direction; the rest as bimodal
 
   localparam int AREG_W = $clog2(NUM_AREGS);
   localparam int PREG_W = $clog2(NUM_PREGS);
@@ -26,6 +35,7 @@ package core_pkg;
   localparam int LQ_W   = $clog2(LQ_DEPTH);
   localparam int SQ_W   = $clog2(SQ_DEPTH);
   localparam int CKPT_W = $clog2(NUM_CKPTS);
+  localparam int RAS_W  = $clog2(RAS_DEPTH);
 
   // ---------------------------------------------------------------------------
   // Memory map
@@ -43,6 +53,8 @@ package core_pkg;
   typedef logic [PREG_W-1:0]  preg_t;
   typedef logic [ROB_W-1:0]   rob_idx_t;
   typedef logic [CKPT_W-1:0]  ckpt_id_t;
+  typedef logic [GHR_LEN-1:0] ghr_t;      // bit 0 = the most recent branch, 1 = taken
+  typedef logic [RAS_W-1:0]   ras_ptr_t;
 
   // Functional unit a uop is sent to.
   typedef enum logic [1:0] {
@@ -66,11 +78,15 @@ package core_pkg;
   // ---------------------------------------------------------------------------
 
   // Fetch -> decode
+  // ghr and ras_ptr travel with every instruction so that a misprediction or a
+  // flush can put fetch's history and return stack back as they were there.
   typedef struct packed {
-    word_t pc;
-    word_t insn;
-    logic  pred_taken;
-    word_t pred_target;
+    word_t    pc;
+    word_t    insn;
+    logic     pred_taken;
+    word_t    pred_target;
+    ghr_t     ghr;           // global history before this instruction
+    ras_ptr_t ras_ptr;       // return-stack pointer after this instruction
   } fetch_pkt_t;
 
   // Decode -> rename (architectural register names)
@@ -91,6 +107,8 @@ package core_pkg;
     logic       illegal;
     logic       pred_taken;
     word_t      pred_target;
+    ghr_t       ghr;
+    ras_ptr_t   ras_ptr;
   } decoded_t;
 
   // Rename -> dispatch -> issue queue / ROB / LSQ (physical register names)
@@ -124,7 +142,9 @@ package core_pkg;
     logic     taken;
     word_t    pc;
     word_t    target;        // correct next PC
-    logic     is_cond;       // conditional branch (updates the BHT)
+    logic     is_cond;       // conditional branch (enters the global history)
+    ghr_t     ghr;           // fetch's history and return stack at the branch,
+    ras_ptr_t ras_ptr;       // to restore on a misprediction
   } br_resolve_t;
 
   // Age, as distance from the ROB head: smaller is older. Wraps like the ROB.

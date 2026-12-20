@@ -7,9 +7,8 @@ reference model.
 
 **Status: in progress.** The core runs programs end to end and matches the
 reference model, with out-of-order execution, the load/store queue, the
-multiplier and the divider. Fetch runs on past branches, and a mispredicted
-one is undone in one cycle from its rename checkpoint; for now fetch always
-predicts not taken, and the branch predictor is next. See the roadmap in
+multiplier, the divider, and branch prediction (TAGE, a return address stack,
+and one-cycle recovery from rename checkpoints). See the roadmap in
 [docs/spec.md](docs/spec.md#roadmap).
 
 ## Design
@@ -30,7 +29,7 @@ checkpoint taken at that branch.
 | ROB | 32 entries, in-order commit |
 | Issue | Unified 16-entry issue queue, oldest-ready-first, one uop per unit per cycle |
 | Units | ALU (+ branches), pipelined multiplier, iterative divider, load/store |
-| Branches | Bimodal predictor, BTB, return address stack; 4 checkpoints, 1-cycle recovery |
+| Branches | TAGE (4 tagged tables over a bimodal base), BTB for `jalr`, return address stack; 4 checkpoints, 1-cycle recovery |
 | Load/store | 8-entry load queue, 8-entry store queue, store-to-load forwarding, speculative load bypassing |
 | Memory | Request/response interface with variable latency; main memory latency is a parameter |
 | Caches | I-cache and D-cache planned; non-blocking D-cache as a stretch goal |

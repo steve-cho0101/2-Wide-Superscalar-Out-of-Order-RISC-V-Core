@@ -12,6 +12,8 @@
 //   [x] decide how many uops may commit per cycle (start with 1) -> 1
 //   [x] flush: drop every entry; the head does not commit (core_top raises it when
 //       the head is a violated load, and then ignores commit_valid)
+//   [x] record each branch's outcome (taken, target, mispredicted), for training
+//       the predictor at commit and for counting
 
 module rob
   import core_pkg::*;
@@ -33,12 +35,18 @@ module rob
   // Commit
   output logic        commit_valid,
   output uop_t        commit_uop,
+  output logic        commit_br_taken,     // branches and jumps: how it resolved
+  output word_t       commit_br_target,
+  output logic        commit_br_mispredict,
   input  logic        store_commit_ready,  // store queue can accept a committing store
   input  logic        flush                // drop everything; the head does not commit
 );
 
   uop_t           entries [ROB_DEPTH];
   logic           done    [ROB_DEPTH];
+  logic           br_taken  [ROB_DEPTH];
+  word_t          br_target [ROB_DEPTH];
+  logic           br_mispr  [ROB_DEPTH];
   logic [ROB_W:0] head;                         // oldest entry (commits next)
   logic [ROB_W:0] tail;                         // next free entry; both carry a lap bit
 
@@ -64,6 +72,9 @@ module rob
   assign commit_valid = !empty && done[head_idx]
                         && (!head_uop.d.is_store || store_commit_ready);
   assign commit_uop   = head_uop;
+  assign commit_br_taken      = br_taken[head_idx];
+  assign commit_br_target     = br_target[head_idx];
+  assign commit_br_mispredict = br_mispr[head_idx];
 
   // ---- Misprediction ------------------------------------------------------------
   // br.rob_idx has no lap bit. The branch sits between head and tail, so a slot
@@ -80,6 +91,11 @@ module rob
       // Complete. Comes before allocate so that, if a stale result names the
       // slot being reused this cycle, the allocate's clear wins.
       if (cdb.valid) done[cdb.rob_idx] <= 1'b1;
+      if (br.valid) begin
+        br_taken [br.rob_idx] <= br.taken;
+        br_target[br.rob_idx] <= br.target;
+        br_mispr [br.rob_idx] <= br.mispredict;
+      end
 
       // Allocate, or drop everything after a mispredicted branch. Recovery wins:
       // whatever is being dispatched this cycle is on the wrong path too.

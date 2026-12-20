@@ -12,7 +12,8 @@
 module soc_top
   import core_pkg::*;
 #(
-  parameter int MEM_LAT = MEM_LATENCY    // cycles from request to read data
+  parameter int MEM_LAT = MEM_LATENCY,   // cycles from request to read data
+  parameter int PRED    = PRED_TAGE      // branch predictor (core_pkg::PRED_*)
 )(
   input  logic          clk,
   input  logic          rst,
@@ -26,7 +27,7 @@ module soc_top
   logic      imem_req_ready, dmem_req_ready;
   mem_resp_t imem_resp, dmem_resp;
 
-  core_top u_core (
+  core_top #(.PRED(PRED)) u_core (
     .clk            (clk),
     .rst            (rst),
     .imem_req       (imem_req),

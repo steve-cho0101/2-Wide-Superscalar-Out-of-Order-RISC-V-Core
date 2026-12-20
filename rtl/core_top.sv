@@ -24,7 +24,9 @@
 
 module core_top
   import core_pkg::*;
-(
+#(
+  parameter int PRED = PRED_TAGE       // branch predictor: PRED_NONE, PRED_BIMODAL, PRED_TAGE
+)(
   input  logic          clk,
   input  logic          rst,
 
@@ -54,8 +56,10 @@ module core_top
   // fetch -> decode
   logic       f_valid, f_ready;
   fetch_pkt_t f_pkt;
-  word_t      bp_pc, bp_target;
-  logic       bp_taken;
+  word_t      bp_pc, bp_btb_target;
+  ghr_t       bp_ghr;
+  logic       bp_taken, bp_btb_hit;
+  ghr_t       redirect_ghr;
 
   // decode -> rename
   logic       d_valid, d_ready;
@@ -93,6 +97,8 @@ module core_top
   logic  commit_valid;             // the ROB head is ready to commit
   logic  commit_ok;                // ... and does (not flushed)
   uop_t  commit_uop;
+  logic  commit_br_taken, commit_br_mispredict;
+  word_t commit_br_target;
   logic  load_violation;
   logic  store_commit_ready;
   logic  commit_store_valid;
@@ -101,29 +107,52 @@ module core_top
   // ---------------------------------------------------------------------------
   // Front end
   // ---------------------------------------------------------------------------
-  fetch u_fetch (
-    .clk            (clk),
-    .rst            (rst),
-    .redirect_valid (mispredict || flush),
-    .redirect_pc    (flush ? commit_uop.d.pc : br.target),
-    .imem_req       (imem_req),
-    .imem_req_ready (imem_req_ready),
-    .imem_resp      (imem_resp),
-    .bp_pc          (bp_pc),
-    .bp_taken       (bp_taken),
-    .bp_target      (bp_target),
-    .out_valid      (f_valid),
-    .out_ready      (f_ready),
-    .out            (f_pkt)
+  // Redirect: fetch's history goes back to what it was at the branch, with the
+  // branch's real direction shifted in (jumps are not in the history); after a
+  // flush, to what it was at the load.
+  always_comb begin
+    if (flush)           redirect_ghr = commit_uop.d.ghr;
+    else if (br.is_cond) redirect_ghr = {br.ghr[GHR_LEN-2:0], br.taken};
+    else                 redirect_ghr = br.ghr;
+  end
+
+  fetch #(.PRED(PRED)) u_fetch (
+    .clk              (clk),
+    .rst              (rst),
+    .redirect_valid   (mispredict || flush),
+    .redirect_pc      (flush ? commit_uop.d.pc : br.target),
+    .redirect_ghr     (redirect_ghr),
+    .redirect_ras_ptr (flush ? commit_uop.d.ras_ptr : br.ras_ptr),
+    .imem_req         (imem_req),
+    .imem_req_ready   (imem_req_ready),
+    .imem_resp        (imem_resp),
+    .bp_pc            (bp_pc),
+    .bp_ghr           (bp_ghr),
+    .bp_taken         (bp_taken),
+    .bp_btb_hit       (bp_btb_hit),
+    .bp_btb_target    (bp_btb_target),
+    .out_valid        (f_valid),
+    .out_ready        (f_ready),
+    .out              (f_pkt)
   );
 
-  bpred u_bpred (
-    .clk         (clk),
-    .rst         (rst),
-    .lookup_pc   (bp_pc),
-    .pred_taken  (bp_taken),
-    .pred_target (bp_target),
-    .update      (br)
+  // Trained at commit: committed branches only, in program order
+  bpred #(.PRED(PRED)) u_bpred (
+    .clk              (clk),
+    .rst              (rst),
+    .lookup_pc        (bp_pc),
+    .lookup_ghr       (bp_ghr),
+    .pred_taken       (bp_taken),
+    .btb_hit          (bp_btb_hit),
+    .btb_target       (bp_btb_target),
+    .train_valid      (commit_ok && (commit_uop.d.is_branch || commit_uop.d.is_jalr)),
+    .train_pc         (commit_uop.d.pc),
+    .train_ghr        (commit_uop.d.ghr),
+    .train_cond       (commit_uop.d.is_branch),
+    .train_taken      (commit_br_taken),
+    .train_pred_taken (commit_uop.d.pred_taken),
+    .train_jalr       (commit_uop.d.is_jalr),
+    .train_target     (commit_br_target)
   );
 
   decode u_decode (
@@ -316,6 +345,9 @@ module core_top
     .br                 (br),
     .commit_valid       (commit_valid),
     .commit_uop         (commit_uop),
+    .commit_br_taken    (commit_br_taken),
+    .commit_br_target   (commit_br_target),
+    .commit_br_mispredict (commit_br_mispredict),
     .store_commit_ready (store_commit_ready),
     .flush              (flush)
   );
