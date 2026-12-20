@@ -16,6 +16,8 @@
 #                             predictor, memory latency 1 to 50 with and without
 #                             caches (scripts/perf_table.py)
 #   make unit UNIT=alu        run tb/unit/alu_tb.sv
+#   make synth                Yosys: cells, SRAM bits and longest path per block
+#                             (scripts/synth.py; needs yosys and sv2v)
 #   make clean
 
 TEST       ?= smoke
@@ -53,7 +55,7 @@ TESTS  := $(sort $(basename $(notdir $(wildcard sw/tests/*.S sw/tests/*.c))))
 CFLAGS := -march=rv32im_zicsr -mabi=ilp32 -O2 -nostdlib -nostartfiles -ffreestanding \
           -mno-relax -T sw/common/link.ld
 
-.PHONY: all lint sw sim iss check test random perf unit clean
+.PHONY: all lint sw sim iss check test random perf unit synth clean
 .SECONDARY:
 
 all: lint
@@ -136,6 +138,9 @@ random:
 
 perf:
 	$(PYTHON) scripts/perf_table.py
+
+synth:
+	$(PYTHON) scripts/synth.py
 
 clean:
 	rm -rf $(BUILD) wave.vcd

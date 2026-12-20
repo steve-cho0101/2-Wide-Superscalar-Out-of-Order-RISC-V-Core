@@ -16,6 +16,34 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-20: Synthesis with Yosys to generic gates; SRAM as a what-if
+
+Context: Step 11: what do the IPC features cost in area and timing? Yosys
+reads only part of SystemVerilog (no casts like `rob_idx_t'(x)`), and there is
+no cell library or SRAM compiler to map to.
+Options: a real library (an open PDK such as SkyWater 130) for nanoseconds and
+square microns, or generic gates for relative numbers; every array as
+flip-flops, or arrays that could be SRAM counted separately.
+Decision: generic gates, through sv2v (`make synth`, scripts/synth.py): cells
+as relative area, gate levels as depth. Depth is measured on a netlist mapped
+for delay with Kogge-Stone adders, since ABC's area mapping turned a 32-bit
+prefix adder back into a 46-62 level ripple chain (11 levels when mapped for
+delay). Arrays of at least 1 Kbit with one read and one write port count as
+SRAM bits, not gates: without that the 4 KiB caches were 100K cells each,
+mostly flip-flops and the muxes reading them, hiding the logic around them.
+It is a what-if: the cache arrays and the BTB are read in the same cycle,
+where an SRAM answers a cycle later, and the table says so for each array.
+Result: the critical path is one cycle from the LSQ's output through the CDB
+arbiter, issue queue wakeup and select, register read and the ALU's branch
+check: 338 levels, about 240 of them the issue queue's select, which walks
+its 16 entries one after another. A tree select (4 rounds of pairwise
+"older ready entry wins"), tried on a copy, passes issue_queue_tb and cuts
+the issue queue to 60 levels and 21K cells (from 256 and 31K), and the core to
+137 levels. TAGE is half the core (81K of 161K cells): its tables have 8-9
+read ports as written, so they stay flip-flops. 1 to 4 D-cache MSHRs adds 4.3K
+cells and 16 levels to the D-cache. The multiplier stage (38 levels) and the
+PRF bypass (no area, 5 levels on the critical path) are cheap.
+
 ## 2026-12-20: Non-blocking D-cache with MSHRs; memory reads carry an id
 
 Context: Step 10. The blocking D-cache stalls everything behind a miss, and
@@ -215,8 +243,9 @@ unsigned one), so all four variants are one signed 33 x 33 multiply. With the
 operands and the product both registered, the multiply has a full stage to
 itself, which an FPGA's DSP blocks or a synthesis tool can retime. The whole
 pipeline stalls while its result waits for the CDB.
-Result: sum.c and isa_edge's multiply cases match the reference model. The
-depth is worth revisiting at step 11, once Yosys reports timing.
+Result: sum.c and isa_edge's multiply cases match the reference model. At
+step 11, Yosys put the multiply stage at 38 gate levels, against 338 for the
+core's critical path: three stages are plenty.
 
 ## 2026-12-19: Speculative load bypassing, with a flush from the load at commit
 
@@ -302,8 +331,10 @@ before issuing.
 Decision: (a). Dependent ops can issue back to back with no gap, at the cost of
 one comparator and one mux per read port (9 ports). The issue queue may
 therefore issue a uop in the same cycle its last operand appears on the CDB.
-Result: (fill in at step 11: the bypass's share of the PRF area and its effect
-on the longest path)
+Result (step 11, Yosys): no measurable area (the PRF without it came out 3%
+larger, within ABC's noise; the 9 read ports cost 30K cells either way), and
+1 gate level in the PRF alone. On the core's critical path, which runs through
+it, it costs 5 levels once the issue queue select is a tree (137 vs 132).
 
 ## 2026-12-18: Variable-latency memory interface, caches planned
 

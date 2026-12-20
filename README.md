@@ -70,7 +70,7 @@ docs/                spec, design log, ISA reference, block diagram
 
 ## Running
 
-Requires Verilator 5, a RISC-V GCC (`riscv64-unknown-elf-gcc`) and Python 3.
+Requires Verilator 5, a RISC-V GCC (`riscv64-unknown-elf-gcc`) and Python 3; `make synth` also needs Yosys and sv2v (`brew install yosys sv2v`).
 
 ```sh
 make lint               # lint the RTL
@@ -83,6 +83,7 @@ make check TEST=smoke   # both, then compare the traces
 make test               # check every program
 make unit  UNIT=alu     # unit test
 make perf               # IPC, cache and stall tables (predictors; latency 1-50, with and without caches)
+make synth              # Yosys: cells, SRAM bits and longest path per block (needs yosys and sv2v)
 ```
 
 Each run ends with the performance counters: IPC, mispredictions, and where

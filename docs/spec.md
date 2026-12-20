@@ -31,7 +31,7 @@ All in `rtl/core_pkg.sv`.
 |---|---|---|
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
-| Issue queue | 16 entries, unified **(open)** | Split per unit if select logic limits timing |
+| Issue queue | 16 entries, unified **(open)** | Its select logic is the critical path (see [Synthesis](#synthesis)): a tree select fixes most of it before splitting is needed |
 | Load / store queue | 8 + 8 | Committed stores stay in the store queue until they drain to memory; up to 8 loads reading memory at once (the slot is the read's id) |
 | Branch checkpoints | 4 | Rename stalls when all are in use |
 | Branch predictor | TAGE (default), bimodal, or none | `PRED=2/1/0`; compared in [Branch prediction](#branch-prediction) |
@@ -41,7 +41,7 @@ All in `rtl/core_pkg.sv`.
 | BTB | 64 entries | `jalr` targets only: other targets come from the instruction |
 | RAS | 8 entries | Pointer restored on a misprediction |
 | CDB | 1 result per cycle **(open)** | A second CDB is a likely IPC experiment |
-| Multiplier | pipelined, 3 stages | Revisit at step 11 with timing |
+| Multiplier | pipelined, 3 stages | Middle stage 38 gate levels, far from the critical path (see [Synthesis](#synthesis)) |
 | Divider | iterative restoring, 33 cycles | One at a time |
 | Main memory | 64 KiB at 0x0, `MEM_LATENCY` cycles per read (default 1) | Simulation model: words without caches (`mem_model.sv`), 16-byte lines with them (`line_mem.sv`); one request per cycle per port |
 | Caches | off by default (`CACHES=1`) | Compared in [Performance](#performance) |
@@ -305,6 +305,86 @@ What this shows:
   at latency 1 without caches. The program is built around loads that are
   flushed and run again.
 
+## Synthesis
+
+`make synth` (`scripts/synth.py`) synthesizes each block with Yosys to generic
+gates: 2-input gates, muxes and flip-flops, each counted as one cell. sv2v
+converts the SystemVerilog first. There is no cell library, so a cell count is
+relative area and a path length is gate levels, not nanoseconds; both are good
+for comparing blocks and finding the critical path, not for a clock frequency.
+
+- **SRAM**: an array of at least 1 Kbit with one read port and one write port
+  is counted as SRAM bits instead of gates. That is a what-if: most of them
+  (cache data and tags, the BTB) are read in the same cycle the address
+  arrives, where an SRAM gives the data a cycle later, so using SRAM would
+  move a read to a clock edge. Multi-ported arrays stay flip-flops, as they
+  would on a chip: the register file (9 read ports) and the TAGE tables
+  (lookup and update read them in one cycle; 8 or 9 ports as written).
+- **Depth** is measured on a second netlist mapped for delay, with
+  Kogge-Stone adders (the area mapping turns prefix adders back into ripple
+  chains). A path runs from an input, flip-flop or SRAM to an output,
+  flip-flop or SRAM.
+
+Each block on its own (default parameters):
+
+| Block | SRAM bits | Cells | Flip-flops | Longest path (gates) |
+|---|---:|---:|---:|---:|
+| fetch (with RAS) |  | 1834 | 625 | 23 |
+| bpred (TAGE) | 3584 | 81348 | 14923 | 46 |
+| decode |  | 204 | 0 | 10 |
+| rename (with free list, 4 checkpoints) |  | 5406 | 1474 | 16 |
+| issue_queue (16) |  | 31387 | 3840 | 256 |
+| prf (64 x 32, 9 read ports) |  | 32210 | 2048 | 8 |
+| alu |  | 2403 | 155 | 24 |
+| mul |  | 7776 | 203 | 38 |
+| div |  | 1180 | 150 | 23 |
+| lsq (8 + 8) |  | 13114 | 1392 | 62 |
+| cdb_arbiter |  | 486 | 2 | 19 |
+| rob (32) | 8672 | 550 | 113 | 10 |
+| perf_counters |  | 2439 | 801 | 10 |
+| **core_top** (all of the above) | 12256 | 161074 | 23943 | 338 |
+
+Configurations:
+
+| Block | SRAM bits | Cells | Flip-flops | Longest path (gates) |
+|---|---:|---:|---:|---:|
+| core_top, no prediction | 7648 | 76501 | 8190 | 332 |
+| core_top, bimodal | 12256 | 81612 | 9596 | 342 |
+| core_top, TAGE | 12256 | 161074 | 23943 | 338 |
+| icache (4 KiB) | 37888 | 2319 | 392 | 13 |
+| dcache (4 KiB), 1 MSHR | 37888 | 7114 | 1440 | 27 |
+| dcache (4 KiB), 2 MSHRs | 37888 | 8752 | 1956 | 43 |
+| dcache (4 KiB), 4 MSHRs | 37888 | 11462 | 2986 | 43 |
+
+What this shows:
+
+- **The critical path is one cycle from the LSQ to the ALU**, 338 gate levels:
+  the LSQ picks a finished load to send (about 35 levels), the CDB arbiter
+  grants it (about 25), the issue queue wakes up on it and selects (about
+  240), the register file reads it through the CDB bypass (about 10), and the
+  ALU computes a branch target and compares it with the prediction (about
+  25), into `br_out`. Results, wakeup, select, register read and execute are
+  all in one cycle.
+- **The issue queue's select is most of it.** It looks at the 16 entries one
+  after another (a `for` loop, each step comparing with the oldest so far
+  through a 16-to-1 mux): 16 steps of about 15 levels. A tree (pairs of
+  entries, then pairs of winners: 4 rounds) gives the same choice. Tried on
+  a copy (it passes issue_queue_tb unchanged): the issue queue goes from 256
+  to 60 levels and from 31K to 21K cells, and the core's critical path from
+  338 to 137 levels. Not adopted yet.
+- **TAGE is half the core**: 81K of 161K cells, 15K flip-flops for its
+  tables, which have too many read ports for SRAM as written. Bimodal costs
+  5K cells over no prediction; TAGE about 80K more. An SRAM TAGE would need
+  one read port per table: lookup and update at different times, or banked.
+- **The register file** is the next biggest (32K cells): 9 read ports of 64
+  registers each. Its CDB bypass costs no measurable area, and 1 level in the
+  register file alone; with the tree select, 5 of the core's 137 levels.
+- **MSHRs**: 1 to 4 MSHRs adds 4.3K cells to the D-cache (+61% of its logic)
+  and its longest path goes from 27 to 43 levels (the lookup compares the
+  request with every MSHR). Still far below the core's critical path.
+- **The multiplier's middle stage** (a 33 x 33 multiply) is 38 levels: three
+  stages are enough; it is nowhere near the critical path.
+
 ## Recovery
 
 - **Branch misprediction**: one cycle. Every branch and jump takes a checkpoint
@@ -368,4 +448,4 @@ and an IPC comparison with the conservative version.
 - [x] 8. Random-program tests; performance counters and IPC table
 - [x] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
 - [x] 10. Non-blocking D-cache (MSHRs) (stretch)
-- [ ] 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost
+- [x] 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost (see [Synthesis](#synthesis))
