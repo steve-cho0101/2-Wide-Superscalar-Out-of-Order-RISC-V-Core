@@ -66,6 +66,7 @@ and fetches different latencies, and belongs in lsq_tb.
 | Testbench | Block | Checks |
 |---|---|---|
 | [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (with prediction) | 25834 |
+| [bpred_tb](unit/bpred_tb.sv) | [bpred](../rtl/frontend/bpred.sv) (bimodal and TAGE) | 91599 |
 | [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
 | [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2054 |
 | [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
@@ -117,6 +118,45 @@ also returns treated as a return; a `jalr` predicted taken on a BTB miss; a
 wrong branch offset; the stack's top read from the wrong slot. Not caught,
 and not needed: ignoring an arriving instruction in a redirect cycle (the
 redirect overrides everything it would drive).
+
+### bpred_tb: branch predictor (bimodal and TAGE)
+
+Two predictors get the same inputs, one built as bimodal and one as TAGE. Each
+is checked every cycle against a model written separately from the RTL (the
+folding, indexing and update rules coded again from the description in
+`bpred.sv`): the prediction, the BTB hit and target. Every 64 cycles, every
+table entry inside each predictor (counters, tags, useful counts, BTB) is
+compared with the model's, so a wrong update shows up before it changes a
+prediction.
+
+1. After reset: no BTB hits, everything predicted not taken.
+2. Bimodal counter: one taken flips it to taken; after three taken, it takes
+   two not taken to flip back.
+3. BTB: a `jalr`'s target is found; a PC with the same index and another tag
+   misses; a new target replaces the old.
+4. A period-3 pattern: TAGE 100%, bimodal 66% (must be >= 98% and <= 70%).
+5. A loop of 4: TAGE 100%, bimodal 75%.
+6. Correlated branches (a random one, then one going the same way): TAGE 100%,
+   bimodal 49% on the second.
+7. The useful counts halve every 2048 conditional branches.
+8. 12000 random cycles: lookups and training on separate PCs and histories,
+   outcomes partly biased, fetch-time predictions sometimes wrong, a reset.
+9. 6000 random cycles on 8 contexts whose PCs differ by multiples of 0x404:
+   the same index in every table but different tags, so they fight over
+   entries, build useful counts, and a misprediction finds no free entry.
+
+At the end every TAGE update rule must have run many times (provider updates,
+new entries, aging, halving); phase 9 exists because aging otherwise ran once.
+
+Planted bugs, all 16 caught: a 2-bit counter that wraps; bimodal starting
+weakly taken; the base trained under a provider; the shortest history
+providing; the alternate ignoring the tagged tables; useful counted when the
+alternate agrees; a new entry in the provider's own table; new entries always
+weakly taken; no aging; halving every 1024; the fold dropping the oldest
+history bit; the BTB ignoring its tag; training read with the lookup history;
+a new entry replacing a useful one; allocation decided by the re-read
+prediction instead of the fetch-time one; the index leaving out the upper PC
+bits. (No aging is caught only by phase 9.)
 
 ### decode_tb: is every instruction understood correctly?
 
