@@ -354,7 +354,7 @@ and an IPC comparison with the conservative version.
 
 ## Roadmap
 
-- [ ] 1. Spec reviewed and parameters decided (this document)
+- [x] 1. Parameters decided (this document; settled while building, no separate review)
 - [x] 2. Reference model runs `smoke` and `sum` (`make iss`)
 - [x] 3. In order end to end: fetch, decode, rename, ROB, commit, one ALU; no prediction. `smoke` passes `make check`
 - [x] 4. Issue queue and CDB: instructions actually execute out of order
