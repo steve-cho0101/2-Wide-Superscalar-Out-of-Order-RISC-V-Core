@@ -46,22 +46,6 @@
 // flush or a misprediction leaves its slot outside the queue, and what the
 // answer writes there is overwritten at the next dispatch. Dispatch of a load
 // into such a slot waits for the answer.
-//
-// TODO
-//   [x] allocate a load-queue or store-queue entry in program order; give out lq/sq indices
-//   [x] address = rs1 + imm; stores also capture rs2 (data)
-//   [x] a store sends a CDB packet (writes_rd = 0) when its address and data are known
-//   [x] a load forwards, waits on a partial match, or reads memory
-//   [x] speculative load bypassing past unknown store addresses; violation check at
-//       store completion; flush from the load at commit
-//   [x] lb/lbu/lh/lhu/lw: byte select and sign extension
-//   [x] several load reads in flight, answered in any order (id = slot); a dropped
-//       load's slot is not reused until its answer is back
-//   [x] one port: a load read first, a draining store when the store queue is full
-//   [x] completed store buffer: commit moves sq_cmt; stores drain from sq_head
-//   [x] drop entries younger than a mispredicted branch; move the tails back
-//   [ ] younger loads pass an older one that waits for a store
-//   [ ] a predictor so a load that keeps being flushed waits for its store
 
 module lsq
   import core_pkg::*;

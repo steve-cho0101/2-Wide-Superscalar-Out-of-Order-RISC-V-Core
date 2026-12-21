@@ -11,11 +11,8 @@
 // the wrong path are not restored (a wrong-path call after a wrong-path
 // return can replace a live entry); that costs a misprediction at worst.
 //
-// TODO
-//   [x] RAS_DEPTH-entry circular stack with a top pointer
-//   [x] push and pop in the same cycle (a jalr that is both) -> treated as a call
-//       by fetch: push only, target from the BTB
-//   [x] recovery: restore the pointer saved with the instruction
+// A jalr that is both a call and a return is treated as a call by fetch:
+// push only, target from the BTB.
 
 module ras
   import core_pkg::*;

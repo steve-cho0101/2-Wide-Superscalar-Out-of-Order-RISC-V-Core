@@ -43,12 +43,6 @@
 //
 // With MSHRS = 1 the cache handles one miss at a time but still serves hits
 // meanwhile: about what a blocking cache does, for comparison.
-//
-// TODO
-//   [x] tags, valid and dirty bits, data lines; hit in one cycle
-//   [x] MSHRs: miss under miss, hit under miss, reads and writes joining a miss
-//   [x] answers out of order, by id; an answer queue for several at once
-//   [ ] a write buffer for victims, so a write-back does not delay the fill
 
 module dcache
   import core_pkg::*;

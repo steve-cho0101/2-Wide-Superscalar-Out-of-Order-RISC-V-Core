@@ -3,15 +3,9 @@
 // write port per bus).
 // Physical register 0 is always zero (x0 maps to it).
 //
-// TODO
-//   [x] NUM_RD combinational read ports
-//   [x] one write port per CDB (cdb.valid && cdb.writes_rd); two buses never
-//       name the same register in a cycle (two different instructions)
-//   [x] decide whether a read in the same cycle as the write sees the new value
-//       -> yes: the CDB value is bypassed to the read ports
-//   [x] 2*NUM_FUS read ports make this a large flop array with wide muxes;
-//       check its size in Yosys -> 32K cells with 9 read ports and 1 write
-//       (1-wide), 43K with 12 and 2 (2-wide); docs/spec.md, Synthesis
+// A read of a register a CDB is writing this cycle returns the CDB value
+// (bypass), so a uop woken by a broadcast can issue in that same cycle. Two
+// buses never name the same register in a cycle.
 
 module prf
   import core_pkg::*;

@@ -13,22 +13,6 @@
 //   - a violated load (load_violation): at the head it raises flush; further
 //     back it stops the group, and flushes next cycle from the head
 // With WIDTH = 1 none of the group rules can apply.
-//
-// TODO
-//   [x] ROB_DEPTH-entry circular buffer with head (commit) and tail (allocate)
-//   [ ] store only the fields commit needs (rd, prd, prd_old, is_store, pc/insn for the trace)
-//       -> stores the whole uop_t. At WIDTH = 1 its arrays count as SRAM; at 2
-//       (two writes, two reads per cycle) they are flip-flops, 41K cells, most
-//       of what the second lane costs (docs/spec.md, Synthesis)
-//   [ ] bank the arrays by ROB index (even / odd), one port of each per bank
-//   [x] complete: set done for cdb.rob_idx (stores and branches also send a CDB packet)
-//   [x] commit the head when done; for a store, only when store_commit_ready
-//   [x] misprediction: move the tail back to just after the branch (br.rob_idx)
-//   [x] decide how many uops may commit per cycle -> WIDTH, with the group rules above
-//   [x] flush: drop every entry; the head does not commit (raised here when the
-//       head is a done load the LSQ marked violated)
-//   [x] record each branch's outcome (taken, target, mispredicted), for training
-//       the predictor at commit and for counting
 
 module rob
   import core_pkg::*;

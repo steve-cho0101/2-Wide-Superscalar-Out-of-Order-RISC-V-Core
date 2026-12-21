@@ -40,16 +40,6 @@
 // from the full history each time. Hardware would keep the folded values in
 // registers updated one bit per branch, and restore them on a misprediction;
 // in simulation the full history is enough.
-//
-// TODO
-//   [x] BHT: BHT_ENTRIES 2-bit saturating counters indexed by PC bits
-//   [x] BTB: BTB_ENTRIES entries of {valid, tag, target}, for jalr only
-//   [x] lookup: direction from the BHT (or TAGE); jalr target from the BTB
-//   [x] returns: from the RAS (in fetch)
-//   [x] update the BHT and BTB at commit
-//   [x] RAS recovery: pointer carried with each instruction (see ras.sv)
-//   [x] TAGE
-//   [ ] TAGE's "use the alternate for a new entry" counter
 
 module bpred
   import core_pkg::*;

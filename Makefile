@@ -49,8 +49,8 @@ BUILD := build
 # RTL: the package first, then everything else.
 RTL := rtl/core_pkg.sv $(sort $(filter-out rtl/core_pkg.sv,$(shell find rtl -name '*.sv')))
 
-# Unused-signal warnings are off while blocks are still stubs.
-# TODO: remove -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM once the blocks are implemented.
+# Unused-signal warnings are off: blocks take whole shared structs (uop_t,
+# cdb_t, ...) and use only the fields they need.
 VERILATOR_FLAGS := -Wall -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM --timing -j 0
 
 # Programs: sw/tests/<name>.S (standalone) or sw/tests/<name>.c (with crt0)

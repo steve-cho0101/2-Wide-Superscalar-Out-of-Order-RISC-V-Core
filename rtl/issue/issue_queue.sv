@@ -6,20 +6,10 @@
 // entry watches every bus.
 // Entries hold register numbers, not values: the register file is read after issue.
 //
-// TODO
-//   [x] IQ_DEPTH entries of {valid, uop_t}; insert into any free entry
-//   [x] wakeup: set prs*_ready when the CDB broadcasts a matching register
-//   [x] select: for each unit, the oldest ready entry whose unit has fu_ready set
-//       (age by ROB index relative to the ROB head, or an age matrix)
-//       -> ROB index relative to the ROB head
-//   [x] select as a tree (log2(IQ_DEPTH) rounds), not a chain over the entries:
-//       the chain was most of the core's critical path (see the design log)
-//   [x] misprediction: drop entries younger than the branch (by ROB index);
-//       a correct prediction needs nothing
-//   [x] in_ready = at least one free entry
-//   [x] stores: decide whether a store issues when its address is ready or waits
-//       for its data too (affects the LSQ)
-//       -> waits for both for now; issuing on the address alone is a step-5 option
+// Select: for each unit, the oldest ready entry (age = ROB index minus the
+// ROB head), found as a tree in log2(IQ_DEPTH) rounds; the chain over the
+// entries it replaced was most of the core's critical path (see the design
+// log). A store issues once both its address and its data are ready.
 
 module issue_queue
   import core_pkg::*;

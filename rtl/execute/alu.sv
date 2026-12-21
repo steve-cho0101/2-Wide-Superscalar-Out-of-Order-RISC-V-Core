@@ -1,17 +1,10 @@
 // alu.sv
 // Integer ALU. Also resolves branches and jumps.
 //
-// TODO
-//   [x] operand a = pc if uop.d.op1_is_pc else rs1_val; b = imm if op2_is_imm else rs2_val
-//   [x] all alu_op_t operations (shift amount is b[4:0])
-//   [x] branches: evaluate the funct3 condition; result goes to br, not to a register
-//   [x] jal/jalr: result = pc + 4; target = pc + imm, or (rs1 + imm) & ~1 for jalr
-//   [x] mispredict = actual direction or target differs from uop.d.pred_taken / pred_target
-//   [x] output register so the result waits for its CDB slot (out_ready)
-//   [x] drop work younger than a mispredicted branch: the incoming uop, and the
-//       result register. In ALU 0 the result register never needs it (in that
-//       cycle it holds the branch itself, or something older); ALUs 1.. get no
-//       branches, so theirs can hold a younger uop waiting for a bus
+// Misprediction: work younger than a mispredicted branch is dropped, at the
+// input and in the result register. ALU 0's result register never needs it
+// (in that cycle it holds the branch itself, or something older); ALUs 1..
+// get no branches, so theirs can hold a younger uop waiting for a bus.
 
 module alu
   import core_pkg::*;

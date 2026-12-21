@@ -1,14 +1,7 @@
 // decode.sv
 // Turns a 32-bit RV32IM instruction into decoded_t.
 //
-// TODO
-//   [x] opcode / funct3 / funct7 decode for RV32I and the M extension
-//   [x] immediates: I, S, B, U, J formats
-//   [x] select the unit (fu_t) and operation (alu_op_t, mul/div variant)
-//   [x] uses_rs1 / uses_rs2 / writes_rd (writes_rd = 0 when rd is x0)
-//   [x] is_branch, is_jal, is_jalr, is_load, is_store, is_halt (ecall/ebreak)
-//   [x] mark anything else illegal
-//   [ ] decide: combinational, or a pipeline register here (affects the longest path)
+// Combinational: decode adds no pipeline stage.
 
 module decode
   import core_pkg::*;

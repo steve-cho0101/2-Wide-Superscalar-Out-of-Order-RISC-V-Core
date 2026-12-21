@@ -243,7 +243,9 @@ module core_top
 
   // ---------------------------------------------------------------------------
   // Dispatch
-  // TODO: decide what happens to is_halt and illegal uops (ROB only, no issue?).
+  // ecall / ebreak (is_halt) and illegal instructions get no special handling:
+  // they go to an ALU as no-ops. Programs end with a store to TOHOST instead;
+  // exceptions are not implemented.
   // ---------------------------------------------------------------------------
   // Slot k gets the k-th free ROB entry, and the next load or store queue slot
   // after those the loads and stores in slots 0..k-1 take.

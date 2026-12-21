@@ -26,16 +26,6 @@
 //   101     divu   no      quotient
 //   110     rem    yes     remainder
 //   111     remu   no      remainder
-//
-// TODO
-//   [x] radix-2 restoring or non-restoring divider, about 32 cycles -> restoring, 32 steps
-//   [x] RISC-V corner cases: divide by zero (q = -1, r = dividend) and
-//       overflow (-2^31 / -1: q = -2^31, r = 0); no exceptions
-//   [x] signed operations through absolute values and sign fix-up
-//   [x] in_ready only when idle (or when the result leaves this cycle)
-//   [x] abort if the operation is younger than a mispredicted branch
-//   [x] flush: drop everything in flight
-//   [ ] finish early for small dividends (skip leading zero bits)
 
 module div
   import core_pkg::*;

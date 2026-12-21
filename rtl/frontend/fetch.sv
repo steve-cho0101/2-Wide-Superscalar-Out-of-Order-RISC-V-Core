@@ -37,20 +37,6 @@
 //
 // When a branch turns out otherwise, the rest of the core undoes the wrong
 // path and redirect_valid restarts fetch at the correct PC.
-//
-// TODO
-//   [x] PC register, reset to RESET_PC
-//   [x] send a request for the PC when imem_req_ready; advance the PC when it is accepted
-//   [x] next PC = redirect_pc if redirect_valid, else the prediction, else pc + 4
-//   [x] remember the PC (and prediction) of each request in flight, in order, so each
-//       response can be matched to its PC (a small FIFO) -> one in flight, so one register
-//   [x] limit requests in flight to what that FIFO can hold
-//   [x] redirect: responses for requests sent before the redirect are wrong-path and
-//       must be dropped (e.g. count them, or tag requests with an epoch bit) -> drop flag
-//   [x] hold a response that arrives while out_ready is low (or stop requesting early
-//       enough that this cannot happen) -> 2-entry queue, request only with room
-//   [x] two instructions per request (WIDTH = 2): packets, a queue of 2 x WIDTH
-//   [ ] more than one request in flight (then: BTB lookup by PC at request time)
 
 module fetch
   import core_pkg::*;

@@ -503,7 +503,7 @@ and an IPC comparison with the conservative version.
 The core is 2-wide (`WIDTH=2`, the default): up to two instructions per cycle
 are fetched, decoded, renamed, dispatched and committed, with two ALUs and two
 CDBs so the back end keeps up; issue stays out of order, one uop per unit per
-cycle. It was built in steps 12 to 16 of the roadmap.
+cycle. It was built in steps 12 to 16 (see [Build steps](#build-steps)).
 
 **Width is a parameter.** `WIDTH=1` is the scalar core, cycle for cycle: after
 every step the whole of `make perf WIDTH=1` came out the same, the check the
@@ -628,41 +628,63 @@ What this shows:
   extra depth is the CDB arbiter's two grants. Both have known fixes (a
   banked ROB, a shallower two-grant arbiter) if they matter.
 
-## Roadmap
+## Build steps
 
-- [x] 1. Parameters decided (this document; settled while building, no separate review)
-- [x] 2. Reference model runs `smoke` and `sum` (`make iss`)
-- [x] 3. In order end to end: fetch, decode, rename, ROB, commit, one ALU; no prediction. `smoke` passes `make check`
-- [x] 4. Issue queue and CDB: instructions actually execute out of order
-- [x] 5. Loads and stores through the LSQ; `sum` passes (with speculative load bypassing)
-- [x] 6. Branch prediction, checkpoints, age-based recovery
-  - [x] A. Recovery: fetch runs on past branches (always predicts not taken); checkpoints; kill by age
-  - [x] B1. Bimodal predictor, BTB (for `jalr`), return address stack, global history
-  - [x] B2. TAGE
-  - [x] C. Measure: mispredictions and IPC for none / bimodal / TAGE (see [Branch prediction](#branch-prediction))
-- [x] 7. Multiplier and divider (done before step 6: `sum` and `isa_edge` need them)
-- [x] 8. Random-program tests; performance counters and IPC table
-- [x] 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
-- [x] 10. Non-blocking D-cache (MSHRs) (stretch)
-- [x] 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost (see [Synthesis](#synthesis))
+The order the core was built in; the docs and the design log refer to these
+numbers.
 
-Superscalar (see [Superscalar](#superscalar)); every step keeps
-`WIDTH=1` identical to the cycle and adds unit tests for what it widens:
+- 1. Parameters decided (this document; settled while building)
+- 2. Reference model runs `smoke` and `sum` (`make iss`)
+- 3. In order end to end: fetch, decode, rename, ROB, commit, one ALU; no prediction. `smoke` passes `make check`
+- 4. Issue queue and CDB: instructions actually execute out of order
+- 5. Loads and stores through the LSQ; `sum` passes (with speculative load bypassing)
+- 6. Branch prediction, checkpoints, age-based recovery
+  - A. Recovery: fetch runs on past branches (always predicts not taken); checkpoints; kill by age
+  - B1. Bimodal predictor, BTB (for `jalr`), return address stack, global history
+  - B2. TAGE
+  - C. Measure: mispredictions and IPC for none / bimodal / TAGE (see [Branch prediction](#branch-prediction))
+- 7. Multiplier and divider (done before step 6: `sum` and `isa_edge` need them)
+- 8. Random-program tests; performance counters and IPC table
+- 9. Caches: I-cache, then D-cache, in front of a slow memory; IPC with and without them
+- 10. Non-blocking D-cache (MSHRs)
+- 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost (see [Synthesis](#synthesis))
 
-- [x] 12. `WIDTH` parameter; commit up to `WIDTH` per cycle: ROB, free list
+Superscalar (see [Superscalar](#superscalar)); every step kept `WIDTH=1`
+identical to the cycle and added unit tests for what it widened:
+
+- 12. `WIDTH` parameter; commit up to `WIDTH` per cycle: ROB, free list
       (two frees), retirement RAT, store commit (one per cycle), commit trace,
       and the performance counters (`WIDTH` commit slots per cycle; the
       dispatch slots widen with dispatch, in step 14)
-- [x] 13. Second ALU and second CDB: CDB arbiter with two grants, register file
+- 13. Second ALU and second CDB: CDB arbiter with two grants, register file
       write and read ports, wakeup and busy bypass on both CDBs, ROB done
       from both; ALU chosen at dispatch (by ROB index), branches on ALU 0 only
-- [x] 14. Rename and dispatch `WIDTH` per cycle: same-cycle dependency check,
+- 14. Rename and dispatch `WIDTH` per cycle: same-cycle dependency check,
       two free registers, a branch ends the group; two allocation ports into
       the ROB, issue queue and LSQ; `WIDTH` dispatch slots in the counters
-- [x] 15. Fetch and decode `WIDTH` per cycle: two words per request (I-cache,
+- 15. Fetch and decode `WIDTH` per cycle: two words per request (I-cache,
       line memory and word memory), predecode both, a packet ends after a
       branch or jump; fetch queue of pairs (built as a 4-entry instruction
       queue; line memory already returns whole lines)
-- [x] 16. Measure 1-wide vs 2-wide: IPC (`make perf`), where the slots go,
+- 16. Measure 1-wide vs 2-wide: IPC (`make perf`), where the slots go,
       window sizes (ROB, issue queue, checkpoints), the packet and group
-      rules, and the cost (`make synth`); then make 2 the default
+      rules, and the cost (`make synth`); then 2 became the default
+
+## Possible extensions
+
+Not built; each would be measured the same way (`make perf`, `make synth`).
+
+- **Front end**: fetch past a taken branch, or a second request in flight
+  (needs a BTB looked up by PC at request time); I-cache hits under a miss,
+  next-line prefetch. Fetch is what limits the 2-wide core first.
+- **Timing and area**: a two-grant CDB arbiter that finds both winners at
+  once (all of the 21 levels 2-wide added); a ROB banked by index parity, and
+  storing only the fields commit needs, so its arrays count as SRAM again.
+- **Memory**: younger loads passing an older load that waits for a store; a
+  predictor so a load that keeps being flushed waits for its store; a
+  write buffer for D-cache victims.
+- **Prediction and recovery**: TAGE's "use the alternate for a new entry"
+  counter; walk-back recovery as an option, to measure what checkpoints buy.
+- **Units**: a divider that finishes early on small dividends.
+- **ISA**: exceptions and CSRs (ecall, ebreak and illegal instructions now
+  go through as no-ops; programs end with a store to TOHOST).

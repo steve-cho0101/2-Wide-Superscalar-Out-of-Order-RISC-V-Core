@@ -29,21 +29,6 @@
 //   - a branch or jump ends the group: nothing after it goes in that cycle, so
 //     its checkpoint is the RAT after the whole group, never after a younger
 //     instruction (and a group takes at most one checkpoint)
-//
-// TODO
-//   [x] RAT: NUM_AREGS entries of preg_t; x0 always maps to physical register 0
-//   [x] read prs1/prs2 and prd_old; allocate prd from the free list when writes_rd
-//   [x] busy table: set on allocate, clear when the CDB broadcasts that register
-//       (and bypass a broadcast in the same cycle into prs*_ready)
-//   [x] checkpoints: on a branch or jump, copy the RAT (and free-list head) into a
-//       free checkpoint; stall if none are free
-//   [x] on a correct prediction: release the checkpoint
-//   [x] on a misprediction: restore the RAT and free-list head from the checkpoint
-//   [x] return prd_old to the free list at commit
-//   [x] retirement RAT (the committed mapping); a flush copies it into the RAT,
-//       clears the busy table and moves the free-list head back
-//   [x] WIDTH per cycle (superscalar step 14), with the group rules above
-//   [ ] walk-back recovery as an option, to measure what checkpoints buy
 
 module rename
   import core_pkg::*;

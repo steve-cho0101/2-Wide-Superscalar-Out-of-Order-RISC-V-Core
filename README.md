@@ -13,8 +13,9 @@ D-cache, and synthesis numbers from Yosys. It is 2-wide superscalar by
 default: it fetches, renames, dispatches and commits two instructions per
 cycle, 1.4 to 1.5 times the IPC of the 1-wide core (`WIDTH=1`, still
 available) on the longer programs, for 1.3 times the cells. See
-[Superscalar](docs/spec.md#superscalar) and the roadmap in
-[docs/spec.md](docs/spec.md#roadmap).
+[Superscalar](docs/spec.md#superscalar), the
+[build steps](docs/spec.md#build-steps) and
+[possible extensions](docs/spec.md#possible-extensions).
 
 ## Design
 

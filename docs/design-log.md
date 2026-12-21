@@ -1,18 +1,7 @@
 # Design log
 
-One entry per decision or surprise, newest first. Write down what you chose,
-what else you considered, and why. This is what you will want in front of you
-when someone asks "why did you do it that way?"
-
-Template:
-
-```
-## YYYY-MM-DD: <decision>
-Context: what problem came up
-Options: what you considered
-Decision: what you chose, and why
-Result: what happened (IPC, timing, area, bugs), filled in later
-```
+Decisions and surprises, newest first: the problem, the options considered,
+what was chosen and why, and what came of it.
 
 ---
 
@@ -532,10 +521,15 @@ the caches arrive; (b) switch to a request/response interface with variable
 latency before fetch and the LSQ are implemented.
 Decision: (b). `mem_req_t` / `req_ready` / `mem_resp_t` in core_pkg; responses
 return in order; `mem_model.sv` replaces the RAM, with latency as a parameter
-(default 1). Caches go in later (roadmap step 9) between the core and memory
+(default 1). Caches go in later (step 9) between the core and memory
 without changing fetch or the LSQ. Fetch and the LSQ must be tested at a high
 latency (`MEM_LATENCY=30`) as well as at 1.
-Result: (fill in once caches exist: IPC with and without caches, across latencies)
+Result: the caches went in behind this interface (step 9). It grew twice
+since: answers out of order by id for the non-blocking D-cache (step 10), and
+two words per instruction answer for 2-wide fetch (step 15). With TAGE,
+1-wide, at latency 20: IPC 0.05 without caches, 0.65 to 0.97 with them on
+`sum`, `bp_sort`, `bp_patterns` and `stream`; at latency 50, 0.02 against
+0.45 to 0.94 (docs/spec.md, Performance).
 
 ## 2026-12-18: Project set up
 

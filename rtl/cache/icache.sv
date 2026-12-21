@@ -14,11 +14,6 @@
 //
 // Nothing writes code, so the I-cache never has to be told about stores
 // (no self-modifying code; fence.i is not supported).
-//
-// TODO
-//   [x] tags, valid bits, data lines; hit in one cycle
-//   [x] miss: fill, then answer
-//   [ ] with more than one fetch in flight: hits under a miss, next-line prefetch
 
 module icache
   import core_pkg::*;

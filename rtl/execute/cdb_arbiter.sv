@@ -5,13 +5,6 @@
 // the first NUM_CDB requesters found win, the first on bus 0, the next on
 // bus 1, and so on. The last of them goes to the back of the line, so a
 // waiting result gets a bus within N cycles. Why: docs/design-log.md.
-//
-// TODO
-//   [x] grant one requester per cycle
-//   [x] choose a policy (fixed priority, oldest ROB index, round robin) and say why
-//       in docs/design-log.md; make sure no unit can starve
-//   [x] cdb = granted unit's packet, or valid = 0 if none
-//   [x] NUM_CDB grants per cycle (superscalar step 13), any number of units
 
 module cdb_arbiter
   import core_pkg::*;

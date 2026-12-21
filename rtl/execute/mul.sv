@@ -18,15 +18,6 @@
 //
 // The whole pipeline stops while the last stage holds a result the CDB has
 // not taken (out_ready low), so nothing is overwritten.
-//
-// TODO
-//   [x] choose the pipeline depth (start with 3) and note why in docs/design-log.md
-//   [x] signed / unsigned handling for the three mulh variants
-//   [x] carry prd, rob_idx and br_mask down the pipeline with the operands
-//       -> prd, writes_rd, rob_idx (rob_idx also decides what a misprediction kills)
-//   [x] stall the whole pipeline when the last stage is valid and out_ready is low
-//   [x] kill stages younger than a mispredicted branch
-//   [x] flush: drop everything in flight
 
 module mul
   import core_pkg::*;
