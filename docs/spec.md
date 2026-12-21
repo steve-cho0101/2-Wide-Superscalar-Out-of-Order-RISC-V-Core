@@ -20,8 +20,8 @@ superscalar fetch, multicore / coherence.
 
 ![Block diagram](processor-diagram.svg)
 
-One instruction per cycle is fetched; up to `WIDTH` per cycle are decoded,
-renamed and dispatched; up to one per unit per cycle issues out of order; up
+Up to `WIDTH` instructions per cycle are fetched (one request, answered
+with two words), decoded, renamed and dispatched; up to one per unit per cycle issues out of order; up
 to `WIDTH` per cycle commit (1 by default; see
 [Superscalar](#superscalar-plan)).
 
@@ -31,7 +31,7 @@ All in `rtl/core_pkg.sv`.
 
 | Parameter | Value | Notes |
 |---|---|---|
-| Width | `WIDTH=1` (default), 2 | Instructions decoded, renamed, dispatched and committed per cycle, ALUs and CDBs; fetch widens in step 15 (see [Superscalar](#superscalar-plan)) |
+| Width | `WIDTH=1` (default), 2 | Instructions fetched, decoded, renamed, dispatched and committed per cycle, ALUs and CDBs (see [Superscalar](#superscalar-plan)) |
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
 | Issue queue | 16 entries, unified | Oldest-ready select as a tree, 60 gate levels (see [Synthesis](#synthesis)); splitting per unit not needed for timing |
@@ -464,8 +464,8 @@ Per stage, for `WIDTH=2`:
 
 | Stage | Now | 2-wide | Rule that keeps it simple **(open)** |
 |---|---|---|---|
-| Fetch | one word per request, predecoded | two words per request (pc and pc + 4, same 16-byte line), both predecoded | A packet ends after a branch or jump, and at the end of a line: at most one control instruction per packet, so the history and return stack change at most once per cycle |
-| Decode (done, step 14) | one decoder | two, on the fetch queue's two oldest entries | Until step 15 fetch still brings one instruction per cycle, so a pair forms only when the queue has filled behind a stall |
+| Fetch (done, step 15) | one word per request, predecoded | two words per request (pc and pc + 4; the instruction port answers with both, the I-cache 0 for a second word past its line), a 4-entry queue | A packet ends after a branch or jump, and at the end of a 16-byte line: at most one control instruction per packet, and it is the last, so the predictor is looked up once, at that instruction, and the history and return stack change at most once per cycle |
+| Decode (done, step 14) | one decoder | two, on the fetch queue's two oldest entries | |
 | Rename (done, step 14) | RAT lookup, one free register, one checkpoint | two lookups; the second instruction's sources and `prd_old` take the first's `prd` when it writes the same register (and such a source is not ready); two free registers | A branch or jump ends the group: its checkpoint is the RAT after it, never after a younger instruction in the same cycle |
 | Dispatch (done, step 14) | ROB, issue queue, LSQ: one entry each | two allocation ports each | In order: the second goes only if the first does, and each port's ready says whether slots 0..k all fit. In the LSQ a load behind a store in the same group counts that store as older |
 | Issue (done, step 13) | one ALU | two ALUs | Each ALU uop's ALU is fixed at dispatch by its ROB index (`rob_idx % WIDTH`: consecutive instructions, so the two of a dispatch group, go to different ALUs), so each ALU keeps its own select tree; branches and jumps go to ALU 0 only, so there is still one branch resolution per cycle. ALU 1 drops a waiting result younger than a mispredicted branch |
@@ -522,9 +522,10 @@ Superscalar (see [Superscalar (plan)](#superscalar-plan)); every step keeps
 - [x] 14. Rename and dispatch `WIDTH` per cycle: same-cycle dependency check,
       two free registers, a branch ends the group; two allocation ports into
       the ROB, issue queue and LSQ; `WIDTH` dispatch slots in the counters
-- [ ] 15. Fetch and decode `WIDTH` per cycle: two words per request (I-cache,
+- [x] 15. Fetch and decode `WIDTH` per cycle: two words per request (I-cache,
       line memory and word memory), predecode both, a packet ends after a
-      branch or jump; fetch queue of pairs
+      branch or jump; fetch queue of pairs (built as a 4-entry instruction
+      queue; line memory already returns whole lines)
 - [ ] 16. Measure 1-wide vs 2-wide: IPC (`make perf`), where the slots go,
       window sizes (ROB, issue queue, checkpoints), the packet and group
       rules, and the cost (`make synth`); then make 2 the default

@@ -3,7 +3,9 @@
 // and a data port, using the request/response interface in core_pkg.
 //
 // Each port accepts one request per cycle (req_ready is always 1) and returns
-// read data LATENCY cycles later, in order, with the read's id. With LATENCY = 1 it behaves like a
+// read data LATENCY cycles later, in order, with the read's id. The
+// instruction port returns two words, the one asked for and the next
+// (core_pkg::imem_resp_t). With LATENCY = 1 it behaves like a
 // plain synchronous RAM. Raise LATENCY to model slow DRAM, which is what makes
 // the caches and out-of-order execution matter.
 //
@@ -23,7 +25,7 @@ module mem_model
   // Instruction port (reads only)
   input  mem_req_t  i_req,
   output logic      i_req_ready,
-  output mem_resp_t i_resp,
+  output imem_resp_t i_resp,
 
   // Data port
   input  mem_req_t  d_req,
@@ -44,6 +46,8 @@ module mem_model
   wire [ADDR_W-1:0] i_idx    = i_req.addr[ADDR_W+1:2];
   wire [ADDR_W-1:0] d_idx    = d_req.addr[ADDR_W+1:2];
   wire              i_in_ram = i_req.addr < BYTES;
+  wire              i_in_ram2 = i_req.addr + 32'd4 < BYTES;
+  wire [ADDR_W-1:0] i_idx2   = i_idx + 1'b1;
   wire              d_in_ram = d_req.addr < BYTES;
 
   assign i_req_ready = 1'b1;
@@ -58,7 +62,7 @@ module mem_model
   end
 
   // Reads: the data is read now and travels down a LATENCY-deep pipeline.
-  mem_resp_t i_pipe [LATENCY];
+  imem_resp_t i_pipe [LATENCY];
   mem_resp_t d_pipe [LATENCY];
 
   always_ff @(posedge clk) begin
@@ -69,7 +73,8 @@ module mem_model
       end
     end else begin
       i_pipe[0].valid <= i_req.valid && !i_req.we;
-      i_pipe[0].rdata <= i_in_ram ? mem[i_idx] : '0;
+      i_pipe[0].rdata[0] <= i_in_ram  ? mem[i_idx]  : '0;
+      i_pipe[0].rdata[1] <= i_in_ram2 ? mem[i_idx2] : '0;
       i_pipe[0].id    <= i_req.id;
       d_pipe[0].valid <= d_req.valid && !d_req.we;
       d_pipe[0].rdata <= d_in_ram ? mem[d_idx] : '0;

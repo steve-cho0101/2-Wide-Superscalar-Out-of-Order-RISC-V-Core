@@ -4,7 +4,9 @@
 // Checks, at latency 1 and latency 5: read data arrives exactly LATENCY cycles
 // after the request, back-to-back reads come back in order, byte-enable writes
 // change only the selected bytes, a read after a write sees the new data, and
-// each answer carries its read's id.
+// each answer carries its read's id. The instruction port answers with the
+// word asked for and the next one (0 past the end of the RAM), after LATENCY
+// cycles.
 //
 // Then line_mem (the memory behind the caches), at latency 3: word k of a line
 // is the k-th word of the array the testbench loads, a written line reads back
@@ -27,17 +29,19 @@ module mem_model_tb;
   localparam int LAT_B = 5;
 
   mem_req_t  req_a, req_b;
-  mem_resp_t resp_a, resp_b, iresp_a, iresp_b;
-  logic      rdy_a, rdy_b, irdy_a, irdy_b;
+  mem_resp_t  resp_a, resp_b;
+  imem_resp_t iresp_a, iresp_b;
+  mem_req_t   ireq_a, ireq_b;
+  logic       rdy_a, rdy_b, irdy_a, irdy_b;
 
   mem_model #(.BYTES(1024), .LATENCY(LAT_A)) mem_a (
     .clk(clk), .rst(rst),
-    .i_req('0), .i_req_ready(irdy_a), .i_resp(iresp_a),
+    .i_req(ireq_a), .i_req_ready(irdy_a), .i_resp(iresp_a),
     .d_req(req_a), .d_req_ready(rdy_a), .d_resp(resp_a));
 
   mem_model #(.BYTES(1024), .LATENCY(LAT_B)) mem_b (
     .clk(clk), .rst(rst),
-    .i_req('0), .i_req_ready(irdy_b), .i_resp(iresp_b),
+    .i_req(ireq_b), .i_req_ready(irdy_b), .i_resp(iresp_b),
     .d_req(req_b), .d_req_ready(rdy_b), .d_resp(resp_b));
 
   // line_mem, latency 3
@@ -150,10 +154,53 @@ module mem_model_tb;
     end
   endtask
 
+  // Instruction port: read `addrs` back to back on both memories; each answer
+  // must come `lat` cycles later with the word and the next one
+  task automatic check_ifetch(string name, word_t addrs [], word_t w0 [], word_t w1 []);
+    for (int which = 0; which < 2; which++) begin
+      int lat = (which == 0) ? LAT_A : LAT_B;
+      int got = 0, cycle = 0;
+      int sent_at [$];
+      while (got < addrs.size() && cycle < 50) begin
+        mem_req_t   r;
+        imem_resp_t rs;
+        r = '0;
+        if (cycle < addrs.size()) begin
+          r.valid = 1'b1;
+          r.addr  = addrs[cycle];
+          sent_at.push_back(cycle);
+        end
+        if (which == 0) ireq_a = r; else ireq_b = r;
+        @(posedge clk);
+        #1;
+        cycle++;
+        rs = (which == 0) ? iresp_a : iresp_b;
+        if (rs.valid) begin
+          if (cycle - sent_at[got] != lat)
+            begin $display("FAIL %s (latency %0d): fetch %0d answered after %0d cycles", name, lat, got, cycle - sent_at[got]); errors++; end
+          if (rs.rdata[0] !== w0[got] || rs.rdata[1] !== w1[got])
+            begin $display("FAIL %s (latency %0d): fetch %0d got %08x %08x, expected %08x %08x", name, lat, got,
+                           rs.rdata[0], rs.rdata[1], w0[got], w1[got]); errors++; end
+          got++;
+        end
+      end
+      if (got != addrs.size()) begin
+        $display("FAIL %s (latency %0d): %0d of %0d fetches answered", name, lat, got, addrs.size());
+        errors++;
+      end
+      ireq_a = '0;
+      ireq_b = '0;
+      repeat (LAT_B + 1) @(posedge clk);
+      #1;
+    end
+  endtask
+
   initial begin
     rst   = 1'b1;
     req_a = '0;
     req_b = '0;
+    ireq_a = '0;
+    ireq_b = '0;
     li_req = '0;
     ld_req = '0;
     repeat (2) @(posedge clk);
@@ -177,6 +224,13 @@ module mem_model_tb;
 
     // Outside the RAM: reads return 0
     check_reads("out of range", '{32'h1000_0000}, '{32'h0});
+
+    // Instruction port: two words, the second also across a 16-byte line, and
+    // 0 past the end of the RAM (the last word is 0x3fc)
+    send(1'b1, 32'h3fc, 4'b1111, 32'h7777_7777);
+    check_ifetch("instruction port", '{32'h00, 32'h04, 32'h0c, 32'h3f8, 32'h3fc, 32'h1000_0000},
+                 '{32'h1111_1111, 32'hDEAD_BEEF, 32'h1234_0000, 32'h0, 32'h7777_7777, 32'h0},
+                 '{32'hDEAD_BEEF, 32'hAABB_EEDD, 32'h0, 32'h7777_7777, 32'h0, 32'h0});
 
     // ---- line_mem
     for (int i = 0; i < 1024 / 4; i++) mem_l.mem[i] = 32'h100 + i;   // as $readmemh would

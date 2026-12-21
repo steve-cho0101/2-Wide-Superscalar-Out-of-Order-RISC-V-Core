@@ -2,9 +2,13 @@
 // Unit test for fetch: requests, the queue to decode, and prediction. Run with:
 // make unit UNIT=fetch
 //
-// fetch_tester runs every test below on a fetch that offers a given number
-// of queued instructions to decode per cycle; fetch_tb runs it at WIDTH 1 and
-// 2. At WIDTH 2 decode takes slot 1 too about half the times it takes slot 0.
+// fetch_tester runs every test below on a fetch that fetches up to a given
+// number of instructions per request and offers as many to decode per cycle;
+// fetch_tb runs it at WIDTH 1 and 2. Memory answers with the word asked for
+// and the next one (garbage when that is in the next 16-byte line). At WIDTH 2
+// the model builds packets the way fetch should: two instructions unless the
+// first is a branch or jump or the second is in the next line, predicted (and
+// looked up) at the packet's last instruction.
 //
 // The testbench plays everything around fetch:
 //   - memory: answers each accepted request after a random latency, and is not
@@ -49,6 +53,8 @@
 //   6. 5000 random cycles, with a reset in the middle
 //   7. 3000 random cycles with decode often stalled, then taking every slot
 //      it is offered: the queue fills, and at WIDTH 2 pairs go out
+//   8. WIDTH 2 packets: a jump second in a packet, a jump first (alone), a
+//      line's last word alone; two per cycle on straight-line code
 //
 // Inputs change on the falling edge; outputs are checked just after, before
 // the rising edge.
@@ -74,7 +80,7 @@ module fetch_tester
   ghr_t       redirect_ghr, bp_ghr;
   ras_ptr_t   redirect_ras_ptr;
   mem_req_t   imem_req;
-  mem_resp_t  imem_resp;
+  imem_resp_t imem_resp;
   fetch_pkt_t [WIDTH-1:0] out;
 
   fetch #(.PRED(PRED_TAGE), .WIDTH(WIDTH)) dut (
@@ -222,6 +228,7 @@ module fetch_tester
   int       idle;                     // cycles since the last delivery or redirect
   int       n_req, n_del, n_ctrl, n_redirect;
   int       n_two;                    // cycles decode took two
+  int       n_pkt2;                   // packets of two that arrived
   word_t    delivered [$];            // PCs delivered, for directed checks
 
   function automatic void model_reset();
@@ -238,6 +245,7 @@ module fetch_tester
     n_ctrl     = 0;
     n_redirect = 0;
     n_two      = 0;
+    n_pkt2     = 0;
   endfunction
 
   task automatic do_reset();
@@ -367,7 +375,7 @@ module fetch_tester
   // ---- One cycle ------------------------------------------------------------------------
   task automatic cycle();
     bit     resp_kept, delivered_now;
-    int     queued;
+    int     queued, n_arr;
     word_t  a, resp_addr, act;
     int     due;
     pkt_m_t p, e;
@@ -403,7 +411,7 @@ module fetch_tester
 
     // Memory: answer the oldest request if its time has come (garbage data otherwise)
     imem_resp.valid = 1'b0;
-    imem_resp.rdata = $urandom;
+    imem_resp.rdata = {$urandom, $urandom};
     resp_kept = 1'b0;
     resp_addr = '0;
     if (mq_addr.size() > 0 && mq_due[0] <= cyc) begin
@@ -411,10 +419,14 @@ module fetch_tester
       void'(mq_due.pop_front());
       resp_kept       = !mq_stale.pop_front() && !redirect_valid;
       imem_resp.valid = 1'b1;
-      imem_resp.rdata = insn_at(resp_addr);
+      imem_resp.rdata[0] = insn_at(resp_addr);
+      // The next word; past the line's end, garbage that fetch must not use
+      imem_resp.rdata[1] = (resp_addr[3:2] == 2'd3) ? word_t'($urandom) : insn_at(resp_addr + 32'd4);
     end
 
-    // Predictor: answer fetch's lookup (it is for the instruction arriving now)
+    // Predictor: answer fetch's lookup (it is for the arriving packet's last
+    // instruction, so bp_pc depends on the words just driven: let them settle)
+    #1;
     bp_taken      = bp_dir(bp_pc, bp_ghr);
     bp_btb_hit    = btb_hit_of(bp_pc);
     bp_btb_target = btb_tgt_of(bp_pc);
@@ -426,14 +438,26 @@ module fetch_tester
     imem_req_ready = ($urandom_range(0, 99) < p_req_ready);
     #1;
 
-    // ---- Arriving instruction: what fetch should predict for it
+    // ---- Arriving packet: what fetch should predict for it. Two instructions
+    // (WIDTH 2) unless the first is a branch or jump or the second is in the
+    // next line; the last one is looked up and chooses the next PC.
+    n_arr = 0;
     if (resp_kept) begin
-      check(bp_pc == resp_addr, $sformatf("lookup for %08x, but %08x is arriving", bp_pc, resp_addr));
+      a = resp_addr;
+      if (WIDTH > 1 && a[3:2] != 2'd3 && !is_ctrl_insn(insn_at(a))) begin
+        p = predict(a, insn_at(a));                 // not a branch: not taken, no change
+        exp_q.push_back(p);
+        n_arr++;
+        a = a + 32'd4;
+        n_pkt2++;
+      end
+      check(bp_pc == a, $sformatf("lookup for %08x, but the packet at %08x ends at %08x", bp_pc, resp_addr, a));
       check(bp_ghr == m_ghr, $sformatf("lookup at %08x with history %08x, expected %08x",
-                                       resp_addr, bp_ghr, m_ghr));
-      p = predict(resp_addr, insn_at(resp_addr));
+                                       a, bp_ghr, m_ghr));
+      p = predict(a, insn_at(a));
       model_fetch(p);
       exp_q.push_back(p);
+      n_arr++;
       req_exp = pred_next(p);
     end
 
@@ -456,7 +480,7 @@ module fetch_tester
       check(out_valid[0] && out[0] == prev_out, "a packet decode did not take changed or went away");
 
     // Queued in fetch: what the model expects, less the one arriving now
-    queued = exp_q.size() - int'(resp_kept);
+    queued = exp_q.size() - n_arr;
     for (int k = 0; k < WIDTH; k++) begin
       check(out_valid[k] == (queued > k),
             $sformatf("out_valid[%0d]=%0d with %0d queued", k, out_valid[k], queued));
@@ -507,7 +531,7 @@ module fetch_tester
     lat_max      = 1;
     p_req_ready  = 100;
     p_out_ready  = 100;
-    p_two        = 50;
+    p_two        = 100;
     p_redirect   = 0;
     bp_mode      = 2;
     btb_mode     = 2;
@@ -538,15 +562,15 @@ module fetch_tester
     defaults();
     do_reset();
     run(50);
-    check(n_del >= 47, $sformatf("latency 1: %0d delivered in 50 cycles, expected one per cycle", n_del));
+    check(n_del >= 47 * WIDTH, $sformatf("latency 1: %0d delivered in 50 cycles, expected %0d per cycle", n_del, WIDTH));
     for (int lat = 2; lat <= 5; lat++) begin
       defaults();
       lat_min = lat;
       lat_max = lat;
       do_reset();
       run(60);
-      check(n_del >= 60 / lat - 2 && n_del <= 60 / lat,
-            $sformatf("latency %0d: %0d delivered in 60 cycles, expected about %0d", lat, n_del, 60 / lat));
+      check(n_del >= WIDTH * (60 / lat - 2) && n_del <= WIDTH * (60 / lat),
+            $sformatf("latency %0d: %0d delivered in 60 cycles, expected about %0d", lat, n_del, WIDTH * 60 / lat));
     end
 
     // 2. Decode stalled: the queue holds two, and no third request goes out
@@ -645,6 +669,7 @@ module fetch_tester
     p_req_ready = 70;
     p_out_ready = 70;
     p_redirect  = 10;
+    p_two       = 50;
     bp_mode     = 0;
     btb_mode    = 0;
     act_mode    = 0;
@@ -669,6 +694,20 @@ module fetch_tester
     $display("WIDTH=%0d decode stalling: %0d delivered (%0d cycles two), %0d control instructions, %0d redirects",
              WIDTH, n_del, n_two, n_ctrl, n_redirect);
     if (WIDTH > 1) check(n_two > 300, "decode stalling: decode took two too rarely");
+
+    // 8. Packets (WIDTH 2). Straight from 0: 0 4 | 8 c | 10 14 (jal) -> 40 44 | ...
+    if (WIDTH > 1) begin
+      defaults();
+      force_insn[32'h14] = enc_jal(5'd0, 32'h40 - 32'h14);   // jump second in its packet
+      force_insn[32'h48] = enc_jal(5'd0, 32'h8c - 32'h48);   // jump first: alone; 0x4c not fetched
+      do_reset();                                             // 0x8c is a line's last word: alone
+      run(30);
+      check(pos(32'h14) == 5 && pos(32'h40) == 6 && !saw(32'h18), "a jump second in a packet: wrong path fetched");
+      check(saw(32'h48) && pos(32'h8c) == pos(32'h48) + 1 && !saw(32'h4c), "a jump first in a packet: 0x4c fetched");
+      check(pos(32'h90) == pos(32'h8c) + 1, "after a line's last word: not 0x90 next");
+      check(n_del >= 45 && n_redirect == 0,
+            $sformatf("packets: %0d delivered in 30 cycles, expected nearly two a cycle", n_del));
+    end
     finished = 1;
   end
 

@@ -8,7 +8,8 @@
 // checked against a model of the tags, valid bits and state:
 //   - req_ready exactly when the model takes requests
 //   - a hit answers the next cycle, a miss the cycle after its line arrives,
-//     always with the word from memory; nothing else answers
+//     always with the word from memory and the next one in its line (0 past
+//     the line's end); nothing else answers
 //   - a miss reads the right line, once; nothing goes to memory on a hit, and
 //     the I-cache never writes
 //   - addresses outside the RAM answer 0
@@ -35,7 +36,7 @@ module icache_tb;
 
   mem_req_t     req;
   logic         req_ready, m_req_ready;
-  mem_resp_t    resp;
+  imem_resp_t   resp;
   line_req_t    m_req;
   line_resp_t   m_resp;
   cache_stats_t stats;
@@ -76,7 +77,7 @@ module icache_tb;
   word_t pend;
 
   bit    exp_resp;
-  word_t exp_data;
+  word_t exp_data, exp_data2;
   bit    mem_due_v;
   int    mem_due_cyc;
   line_t mem_due_data;
@@ -86,6 +87,11 @@ module icache_tb;
   function automatic int lidx(word_t a);  return int'(a[31:4]) % LINES;  endfunction
   function automatic int lnum(word_t a);  return int'(a[31:4]);  endfunction
   function automatic int wi(word_t a);    return int'(a[31:2]);  endfunction
+
+  // The word after a's in its line, or 0 if a is the line's last word
+  function automatic word_t next_in_line(word_t a);
+    return (a[3:2] == 2'd3) ? 32'd0 : back[wi(a) + 1];
+  endfunction
 
   function automatic line_t back_line(int ln);
     line_t l;
@@ -127,7 +133,8 @@ module icache_tb;
     check(req_ready === (st == S_IDLE), $sformatf("req_ready=%0d in state %s", req_ready, st.name()));
     check(resp.valid === exp_resp, $sformatf("resp.valid=%0d, expected %0d", resp.valid, exp_resp));
     if (exp_resp && resp.valid)
-      check(resp.rdata === exp_data, $sformatf("instruction %08x, expected %08x", resp.rdata, exp_data));
+      check(resp.rdata[0] === exp_data && resp.rdata[1] === exp_data2,
+            $sformatf("instructions %08x %08x, expected %08x %08x", resp.rdata[0], resp.rdata[1], exp_data, exp_data2));
     if (st == S_FILL)
       check(m_req.valid && !m_req.we && m_req.addr == {pend[31:4], 4'b0},
             $sformatf("fill: valid %0d we %0d addr %08x, expected %08x", m_req.valid, m_req.we,
@@ -143,7 +150,8 @@ module icache_tb;
       S_IDLE: if (took) begin
         if (a >= RAM_BYTES) begin
           exp_resp = 1'b1;
-          exp_data = '0;
+          exp_data  = '0;
+          exp_data2 = '0;
         end else begin
           acc_m++;
           i   = lidx(a);
@@ -151,7 +159,8 @@ module icache_tb;
           was_hit = hit;
           if (hit) begin
             exp_resp = 1'b1;
-            exp_data = back[wi(a)];
+            exp_data  = back[wi(a)];
+            exp_data2 = next_in_line(a);
           end else begin
             miss_m++;
             pend = a;
@@ -171,6 +180,7 @@ module icache_tb;
         m_line[i]  = lnum(pend);
         exp_resp   = 1'b1;
         exp_data   = back[wi(pend)];
+        exp_data2  = next_in_line(pend);
         st = S_IDLE;
       end
     endcase

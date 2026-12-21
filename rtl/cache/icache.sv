@@ -1,8 +1,10 @@
 // icache.sv
 // Instruction cache: direct-mapped, blocking, read-only.
 //
-// Toward fetch it has the same word interface as memory, so fetch does not
-// know it is there. Toward main memory it reads whole lines.
+// Toward fetch it has the same interface as memory, so fetch does not know it
+// is there: a word request, answered with that word and the next one in the
+// line (0 past the line's end; core_pkg::imem_resp_t). Toward main memory it
+// reads whole lines.
 //
 //   hit:   the instruction comes back the next cycle, so fetch (one request in
 //          flight) still gets one instruction per cycle
@@ -29,7 +31,7 @@ module icache
   // Core side (word)
   input  mem_req_t     req,
   output logic         req_ready,
-  output mem_resp_t    resp,
+  output imem_resp_t   resp,
 
   // Memory side (line)
   output line_req_t    m_req,
@@ -80,6 +82,12 @@ module icache
   assign p_tag = pend_addr[31 -: TAG_W];
   assign p_ws  = pend_addr[2 +: WS_W];
 
+  // Word ws of a line and the one after it (0 past the end)
+  function automatic logic [1:0][31:0] two_words(line_t l, logic [WS_W-1:0] w);
+    two_words[0] = l[32*w +: 32];
+    two_words[1] = (int'(w) == LINE_WORDS - 1) ? 32'd0 : l[32*(int'(w)+1) +: 32];
+  endfunction
+
   always_comb begin
     m_req = '0;
     if (state == FILL) begin
@@ -108,7 +116,7 @@ module icache
             stats.accesses <= stats.accesses + 1;
             if (hit) begin
               resp.valid <= 1'b1;
-              resp.rdata <= data[idx][32*ws +: 32];
+              resp.rdata <= two_words(data[idx], ws);
             end else begin
               stats.misses <= stats.misses + 1;
               pend_addr    <= req.addr;
@@ -125,7 +133,7 @@ module icache
           tags[p_idx]  <= p_tag;
           valid[p_idx] <= 1'b1;
           resp.valid   <= 1'b1;
-          resp.rdata   <= m_resp.rdata[32*p_ws +: 32];
+          resp.rdata   <= two_words(m_resp.rdata, p_ws);
           resp.id      <= pend_id;
           state        <= IDLE;
         end

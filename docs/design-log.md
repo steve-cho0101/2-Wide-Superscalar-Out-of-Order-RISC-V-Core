@@ -16,6 +16,39 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-20: Fetch two instructions per request, a packet ending at a jump
+
+Context: Step 15. Fetch brought one instruction per cycle, so a 2-wide back
+end could never pass IPC 1 (step 14 left IPC unchanged, half the dispatch
+slots waiting on fetch).
+Options: (a) two requests in flight, which means choosing the next PC before
+the instruction arrives, from the PC alone (a BTB for every taken branch and
+jump); (b) one request answered with two words, keeping predecode. For the
+packet: predict both instructions (two predictor lookups, two history shifts
+and possibly two return-stack changes in a cycle), or end the packet after
+the first branch or jump. For the queue: a queue of pairs, as planned, or a
+queue of instructions twice as deep.
+Decision: (b). The instruction port answers with the word asked for and the
+next one (a new `imem_resp_t`); the I-cache reads one line, so the second
+word counts only inside the same 16-byte line, and the word memory is held to
+the same rule so caches on and off fetch the same packets. A packet ends
+after a branch or jump, so it holds at most one, as its last instruction:
+the predictor is looked up once, at that instruction's PC, and it alone
+chooses the next request, exactly as one instruction did before. The queue
+holds instructions, 2 x `WIDTH` deep, with room kept for a whole packet in
+flight; decode takes from it as before, which a queue of pairs would have
+made harder (a pair split across decode cycles). At `WIDTH=1` the packet is
+one instruction and the queue two, the old fetch to the cycle.
+The cost is on the path: the first word's predecode now picks the lookup PC,
+then the predictor, then the next request. Step 16's synthesis will say how
+long it is.
+Result: `make perf` at `WIDTH=1` is identical (all 80 rows). At `WIDTH=2`,
+memory latency 1, TAGE, IPC goes past 1: bp_patterns 1.519, stream 1.493,
+bp_sort 1.353, sum 1.317 (each about 0.9 before); mem_order 0.611 and
+isa_edge 0.465 move less, held by flushes, mispredictions and checkpoints.
+fetch_tb found one testbench timing bug: it answered the predictor lookup
+before the arriving words had settled, as `bp_pc` was a register before.
+
 ## 2026-12-20: Rename and dispatch WIDTH per cycle, as an in-order prefix
 
 Context: Step 14. Rename is where two instructions in one cycle stop being

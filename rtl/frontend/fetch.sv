@@ -6,8 +6,17 @@
 // Memory answers a variable number of cycles after a request (see mem_req_t in
 // core_pkg), so fetch keeps one request in flight and remembers its PC.
 //
-// Prediction. The next request goes out in the cycle an instruction arrives,
-// so fetch looks at the instruction itself (predecode) to choose it:
+// Packets. Each answer carries two words, the one asked for and the next
+// (imem_resp_t). With WIDTH = 2 fetch keeps both, a packet of two, unless the
+// first is a branch or jump or the second is in the next 16-byte line (the
+// I-cache reads one line). So a packet holds at most one control instruction,
+// and it is the packet's last: the history and the return stack change at
+// most once per cycle, the predictor is looked up once, and the packet's last
+// instruction alone chooses the next PC. With WIDTH = 1 a packet is one
+// instruction and the second word is ignored.
+//
+// Prediction. The next request goes out in the cycle a packet arrives, so
+// fetch looks at its last instruction itself (predecode) to choose it:
 //   conditional branch   taken or not from the predictor (bpred), target pc + imm
 //   jal                  always taken, target pc + imm
 //   return               (jalr, rs1 = x1/x5, rd not x1/x5) target from the return stack
@@ -16,7 +25,7 @@
 // Calls (jal/jalr with rd = x1/x5) push pc + 4 on the return stack.
 // With PRED = PRED_NONE everything goes to pc + 4.
 //
-// This needs no BTB for branch and jal targets, and the global history holds
+// (pc here is that instruction's PC.) This needs no BTB for branch and jal targets, and the global history holds
 // exactly the conditional branches. It works because only one request is in
 // flight: with more, the next PC must be chosen before the instruction
 // arrives, from the PC alone (a BTB lookup).
@@ -40,6 +49,7 @@
 //       must be dropped (e.g. count them, or tag requests with an epoch bit) -> drop flag
 //   [x] hold a response that arrives while out_ready is low (or stop requesting early
 //       enough that this cannot happen) -> 2-entry queue, request only with room
+//   [x] two instructions per request (WIDTH = 2): packets, a queue of 2 x WIDTH
 //   [ ] more than one request in flight (then: BTB lookup by PC at request time)
 
 module fetch
@@ -60,9 +70,9 @@ module fetch
   // Instruction memory (or I-cache): request / response
   output mem_req_t    imem_req,
   input  logic        imem_req_ready,
-  input  mem_resp_t   imem_resp,
+  input  imem_resp_t  imem_resp,
 
-  // Branch predictor lookup for the instruction arriving now
+  // Branch predictor lookup for the arriving packet's last instruction
   output word_t       bp_pc,
   output ghr_t        bp_ghr,
   input  logic        bp_taken,        // direction, if it is a conditional branch
@@ -76,9 +86,11 @@ module fetch
   output fetch_pkt_t [WIDTH-1:0] out
 );
 
-  localparam int QD = 2;                        // instruction queue depth
-  if (WIDTH > QD) begin : g_bad_width
-    $error("fetch: WIDTH must be at most the queue depth (2)");
+  // The queue holds two packets' worth: the in-flight answer, and the next
+  localparam int QD = 2 * WIDTH;                // instruction queue depth
+  localparam int QW = $clog2(QD);
+  if (WIDTH < 1 || WIDTH > 2) begin : g_bad_width
+    $error("fetch: WIDTH must be 1 or 2 (an answer holds two words)");
   end
 
   word_t      pc;                               // next PC to request
@@ -87,11 +99,11 @@ module fetch
   logic       drop;                             // the in-flight response is wrong-path
   ghr_t       ghr;                              // global history, as predicted
 
-  fetch_pkt_t q [QD];                           // fetched instructions waiting for decode
-  logic       q_rd;                             // oldest entry
-  logic [1:0] q_cnt;                            // 0..2 entries
+  fetch_pkt_t     q [QD];                       // fetched instructions waiting for decode
+  logic [QW-1:0]  q_rd;                         // oldest entry
+  logic [QW:0]    q_cnt;                        // 0..QD entries
 
-  logic       resp_now, keep, room, req_fire;
+  logic       resp_now, keep, room, req_fire, two;
   logic [1:0] deq;                              // instructions decode takes this cycle
   word_t      req_addr;
 
@@ -101,6 +113,16 @@ module fetch
   // needed: in a redirect cycle the redirect overrides everything keep drives.)
   assign keep     = resp_now && !drop && !redirect_valid;
 
+  // ---- Packet -------------------------------------------------------------------
+  // Two instructions if WIDTH allows, the first is not a branch or jump, and
+  // the second is in the same line. insn / c_pc: the last one, which predicts.
+  word_t    w0, c_pc;
+  logic     w0_ctrl;
+  assign w0      = imem_resp.rdata[0];
+  assign w0_ctrl = (w0[6:0] == 7'h63) || (w0[6:0] == 7'h6F) || (w0[6:0] == 7'h67);
+  assign two     = (WIDTH > 1) && (busy_pc[3:2] != 2'd3) && !w0_ctrl;
+  assign c_pc    = two ? busy_pc + 32'd4 : busy_pc;
+
   // ---- Predecode and prediction -------------------------------------------------
   word_t    insn, imm_b, imm_j, link;
   logic     is_br, is_jal, is_jalr, link_rd, link_rs1, is_call, is_ret;
@@ -109,10 +131,10 @@ module fetch
   word_t    ras_top;
   ras_ptr_t ras_ptr, ras_ptr_after;
 
-  assign insn     = imem_resp.rdata;
+  assign insn     = two ? imem_resp.rdata[1] : w0;
   assign imm_b    = {{19{insn[31]}}, insn[31], insn[7], insn[30:25], insn[11:8], 1'b0};
   assign imm_j    = {{11{insn[31]}}, insn[31], insn[19:12], insn[20], insn[30:21], 1'b0};
-  assign link     = busy_pc + 32'd4;
+  assign link     = c_pc + 32'd4;
   assign is_br    = (insn[6:0] == 7'h63);
   assign is_jal   = (insn[6:0] == 7'h6F);
   assign is_jalr  = (insn[6:0] == 7'h67);
@@ -121,7 +143,7 @@ module fetch
   assign is_call  = (PRED != PRED_NONE) && (is_jal || is_jalr) && link_rd;
   assign is_ret   = (PRED != PRED_NONE) && is_jalr && link_rs1 && !link_rd;
 
-  assign bp_pc  = busy_pc;
+  assign bp_pc  = c_pc;
   assign bp_ghr = ghr;
 
   always_comb begin
@@ -130,10 +152,10 @@ module fetch
     if (PRED != PRED_NONE) begin
       if (is_br) begin
         p_taken  = bp_taken;
-        p_target = busy_pc + imm_b;
+        p_target = c_pc + imm_b;
       end else if (is_jal) begin
         p_taken  = 1'b1;
-        p_target = busy_pc + imm_j;
+        p_target = c_pc + imm_j;
       end else if (is_ret) begin
         p_taken  = 1'b1;
         p_target = ras_top;
@@ -161,15 +183,16 @@ module fetch
 
   // ---- Request ------------------------------------------------------------------
   // One request in flight; a new one may go in the cycle the previous answer
-  // arrives, and then it is for that instruction's predicted next PC. Only
-  // request if the queue will have room for the answer (the in-flight one and
-  // everything queued count against it), and not while the PC is being changed.
+  // arrives, and then it is for that packet's predicted next PC. Only request
+  // if the queue will have room for its answer, up to WIDTH instructions (the
+  // one in flight, counted as WIDTH, and everything queued count against it),
+  // and not while the PC is being changed.
   always_comb begin
     deq = '0;
     for (int k = 0; k < WIDTH; k++)
       if (out_valid[k] && out_ready[k]) deq = deq + 1'b1;
   end
-  assign room     = (int'(q_cnt) + int'(busy) - int'(deq)) < QD;
+  assign room     = int'(q_cnt) + WIDTH * int'(busy) - int'(deq) + WIDTH <= QD;
   assign req_addr = keep ? p_next : pc;
 
   always_comb begin
@@ -182,8 +205,8 @@ module fetch
 
   // ---- To decode ------------------------------------------------------------------
   for (genvar k = 0; k < WIDTH; k++) begin : g_out
-    assign out_valid[k] = (q_cnt > 2'(k));
-    assign out[k]       = q[q_rd + 1'(k)];
+    assign out_valid[k] = (q_cnt > (QW+1)'(k));
+    assign out[k]       = q[q_rd + QW'(k)];
   end
 
   // ---- State ----------------------------------------------------------------------
@@ -193,7 +216,7 @@ module fetch
       busy    <= 1'b0;
       drop    <= 1'b0;
       ghr     <= '0;
-      q_rd    <= 1'b0;
+      q_rd    <= '0;
       q_cnt   <= '0;
     end else begin
       busy <= (busy && !resp_now) || req_fire;
@@ -214,17 +237,32 @@ module fetch
         if (resp_now) drop <= 1'b0;
         if (keep && is_br) ghr <= {ghr[GHR_LEN-2:0], p_taken};
 
-        // Queue: enqueue the arriving instruction, dequeue what decode took
-        if (keep) begin
-          q[q_rd + 1'(q_cnt)] <= '{pc:          busy_pc,
-                                   insn:        insn,
-                                   pred_taken:  p_taken,
-                                   pred_target: p_target,
-                                   ghr:         ghr,
-                                   ras_ptr:     ras_ptr_after};
+        // Queue: enqueue the arriving packet, dequeue what decode took. In a
+        // packet of two the first is no branch or jump: not taken, and the
+        // history and stack pointer are those before the packet.
+        if (keep && two) begin
+          q[q_rd + QW'(q_cnt)]      <= '{pc:          busy_pc,
+                                         insn:        w0,
+                                         pred_taken:  1'b0,
+                                         pred_target: busy_pc + 32'd4,
+                                         ghr:         ghr,
+                                         ras_ptr:     ras_ptr};
+          q[q_rd + QW'(q_cnt) + 1'b1] <= '{pc:          c_pc,
+                                         insn:        insn,
+                                         pred_taken:  p_taken,
+                                         pred_target: p_target,
+                                         ghr:         ghr,
+                                         ras_ptr:     ras_ptr_after};
+        end else if (keep) begin
+          q[q_rd + QW'(q_cnt)]      <= '{pc:          c_pc,
+                                         insn:        insn,
+                                         pred_taken:  p_taken,
+                                         pred_target: p_target,
+                                         ghr:         ghr,
+                                         ras_ptr:     ras_ptr_after};
         end
-        q_rd  <= q_rd + deq[0];                 // QD = 2: the pointer wraps mod 2
-        q_cnt <= q_cnt + 2'(keep) - deq;
+        q_rd  <= q_rd + QW'(deq);
+        q_cnt <= q_cnt + (QW+1)'(keep) + (QW+1)'(keep && two) - (QW+1)'(deq);
       end
     end
   end

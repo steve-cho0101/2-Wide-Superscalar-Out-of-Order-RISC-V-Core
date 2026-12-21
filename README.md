@@ -11,8 +11,8 @@ multiplier, the divider, and branch prediction (TAGE, a return address stack,
 and one-cycle recovery from rename checkpoints), caches with a non-blocking
 D-cache, and synthesis numbers from Yosys. Now: 2-wide superscalar (fetch,
 rename, dispatch and commit two instructions per cycle), built back to front:
-commit, the second ALU and CDB, and rename and dispatch are done (`WIDTH=2`);
-fetch is next. See the roadmap in
+all of it is done (`WIDTH=2`, IPC up to 1.5); measuring it against 1-wide is
+next. See the roadmap in
 [docs/spec.md](docs/spec.md#roadmap).
 
 ## Design

@@ -56,7 +56,8 @@ the second ALU and CDB (step 13) the same 300 seeds pass again; tb_top also
 checks that two buses never carry the same instruction. With rename and
 dispatch `WIDTH` wide (step 14), 300 more pass: 60 each at latency 1, at
 latency 5, with caches at latency 20, with no prediction, and with the
-bimodal predictor, caches and 1 MSHR at latency 5.
+bimodal predictor, caches and 1 MSHR at latency 5. With fetch two wide (step
+15) the same five sets of 60 pass.
 
 With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
@@ -91,7 +92,7 @@ slot is not reused until its read is answered, so the flag is gone.
 
 | Testbench | Block | Checks |
 |---|---|---|
-| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (with prediction) | 134591 |
+| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (with prediction) | 152051 |
 | [bpred_tb](unit/bpred_tb.sv) | [bpred](../rtl/frontend/bpred.sv) (bimodal and TAGE) | 91599 |
 | [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
 | [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2067 |
@@ -110,9 +111,12 @@ slot is not reused until its read is answered, so the flag is gone.
 
 ### fetch_tb: the right instructions, in order
 
-Runs at `WIDTH` 1 and 2 (queued instructions offered to decode per cycle), as
-two testers side by side; at `WIDTH=2` decode takes slot 1 too about half the
-times it takes slot 0. The testbench plays memory (random latency, not always ready), the program
+Runs at `WIDTH` 1 and 2 (instructions per request, and offered to decode per
+cycle), as two testers side by side. Memory answers with the word asked for
+and the next one (garbage when that is in the next 16-byte line). At
+`WIDTH=2` the model builds packets as fetch should: two instructions, unless
+the first is a branch or jump or the second is in the next line, looked up
+and predicted at the last one. The testbench plays memory (random latency, not always ready), the program
 (the instruction at each address is made from the address; some addresses hold
 a branch, `jal` or `jalr`, often calls and returns), the predictor (it answers
 fetch's lookup with a direction and a BTB entry made from a hash of the PC and
@@ -123,7 +127,8 @@ The model follows fetch: when an instruction arrives, it predicts the next PC
 the way fetch should, with its own copy of the history and the return stack.
 Every cycle is checked: each request is for the predicted next PC (or the
 redirect PC), none goes out in the cycle the PC changes, only one is in
-flight, the lookup is for the arriving instruction with the right history,
+flight, the lookup is for the arriving packet's last instruction with the
+right history,
 each packet has the right PC, instruction, prediction, history and
 return-stack pointer (slot 1's is the one after slot 0's), `out_valid[k]` is
 set exactly when k + 1 instructions are queued, a packet decode has not taken
@@ -141,7 +146,11 @@ stays put, and fetch never goes 100 cycles without progress.
    cycle its answer arrives, with a full queue. The old answer is dropped.
 6. 5000 random cycles with a reset in the middle.
 7. 3000 random cycles with decode stalled 60% of the time and taking every
-   slot otherwise, so the queue fills: at `WIDTH=2` about 360 cycles take two.
+   slot otherwise, so the queue fills: at `WIDTH=2` about 700 cycles take two.
+8. `WIDTH=2` packets: a `jal` second in its packet (nothing after it is
+   fetched), a `jal` first (alone), a line's last word (alone), and nearly two
+   instructions a cycle on straight-line code. Section 1 expects `WIDTH` a
+   cycle at latency 1, and `WIDTH` per `LATENCY` cycles above it.
 
 Planted bugs, all caught: the history not restored on a redirect, or shifting
 in the wrong bit; the return-stack pointer not restored; a call pushing pc
@@ -155,6 +164,14 @@ showing the oldest entry, slot 1 valid with one queued, one dequeued when two
 are taken (3, all caught); the read pointer moving by one when two are taken
 survived and cannot differ: the queue holds two only with nothing in flight,
 so taking both empties it, and an empty queue's pointer does not matter.
+Two words a request (step 15): a packet crossing the line, going on past a
+branch or jump or past a `jalr` first, the lookup or the next PC or a branch
+target from the packet's first instruction, the first carrying the stack
+pointer after the packet, room for one instruction per answer, a packet of
+two counted as one, predecode of the first word only (10, all caught). The
+lookup at the packet's first, and a packet going on past a jump, both pass
+mem_order and 20 random programs at `WIDTH=2`: they only make fetch predict
+worse, and recovery fixes that. Only this testbench sees them.
 
 ### bpred_tb: branch predictor (bimodal and TAGE)
 
@@ -522,7 +539,8 @@ sometimes changed while the cache is busy) and main memory (a line at a time,
 latency 1 to 8, not always ready). Every cycle is checked against a model of
 the tags, valid bits and state: `req_ready` exactly when the cache takes
 requests; a hit answers the next cycle and a miss the cycle after its line
-arrives, with the word from memory; a miss reads the right line once; nothing
+arrives, with the word from memory and the next one in its line (0 past the
+line's end); a miss reads the right line once; nothing
 goes to memory on a hit; outside the RAM reads 0; the counters.
 
 1. A miss, then hits on every word of the line, back to back.
@@ -569,7 +587,8 @@ written (golden) and what main memory holds.
 At latency 1 and 5: read data arrives exactly `LATENCY` cycles after the
 request, back-to-back reads come back in order with their ids, byte-enable writes change only
 the selected bytes, a read after a write sees the new data, and reads outside
-memory return 0.
+memory return 0. The instruction port answers with the word asked for and
+the next one, also across a 16-byte line, and 0 past the end of the RAM.
 
 Then `line_mem` (the memory behind the caches) at latency 3: word k of a line
 is the k-th word of the array the testbench loads (so `$readmemh` works the
@@ -610,6 +629,10 @@ fails. For example:
   the head's branch outcome (12, all caught)
 - Retirement RAT with two commits: the older one winning, slot 0 only (2,
   both caught)
+- Instruction port with two words (step 15): the I-cache's second word
+  wrapping around the line, repeating the first, a miss answering one word
+  (3, all caught); the memory model's second word repeating the first, or
+  not 0 past the RAM (2, both caught)
 - Rename and dispatch `WIDTH` wide (step 14). Rename: a source or `prd_old`
   not taken from an older slot, a source from the group marked ready, an
   older slot that does not write taken as the source, a branch not ending

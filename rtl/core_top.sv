@@ -48,7 +48,7 @@ module core_top
   // Instruction memory (or I-cache)
   output mem_req_t      imem_req,
   input  logic          imem_req_ready,
-  input  mem_resp_t     imem_resp,
+  input  imem_resp_t    imem_resp,
 
   // Data memory (or D-cache)
   output mem_req_t      dmem_req,

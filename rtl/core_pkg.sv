@@ -212,6 +212,16 @@ package core_pkg;
     mem_id_t id;           // the read's id
   } mem_resp_t;
 
+  // The instruction port answers with two words: rdata[0] is the word asked
+  // for, rdata[1] the one after it. rdata[1] is meaningful only inside the
+  // same 16-byte line (the I-cache answers 0 past the line's end); fetch only
+  // uses it there, and only when WIDTH > 1.
+  typedef struct packed {
+    logic        valid;
+    word_t [1:0] rdata;
+    mem_id_t     id;
+  } imem_resp_t;
+
   // ---------------------------------------------------------------------------
   // Caches and the memory behind them (CACHES = 1 in soc_top)
   //
