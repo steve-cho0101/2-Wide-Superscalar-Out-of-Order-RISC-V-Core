@@ -28,8 +28,11 @@
 //
 // When a store completes (commits), it checks the finished loads: a load that
 // skipped this store and reads any byte it writes has a stale value. It is
-// marked violated. When it reaches the ROB head it does not commit: core_top
+// marked violated. When it reaches the ROB head it does not commit: the ROB
 // flushes everything and fetch restarts at the load (load_violation, flush).
+// Up to WIDTH loads commit per cycle, and at most one store; the ROB keeps a
+// load from committing in the same cycle as an older store, so it always sees
+// the violation that store's check sets.
 //
 // A mispredicted branch drops the loads and stores younger than it. Both
 // queues are in program order, so those form the end of each queue: the tails
@@ -62,7 +65,9 @@
 
 module lsq
   import core_pkg::*;
-(
+#(
+  parameter int WIDTH = 1                    // commits per cycle
+)(
   input  logic            clk,
   input  logic            rst,
 
@@ -87,12 +92,12 @@ module lsq
 
   // Commit
   input  logic            commit_store,
-  input  logic            commit_load,
+  input  logic [$clog2(WIDTH+1)-1:0] commit_loads,  // loads committing this cycle
   output logic            store_commit_ready,
   output logic            commit_store_valid,   // for the commit trace
   output word_t           commit_store_addr,
   output word_t           commit_store_data,
-  output logic            load_violation,       // the oldest load read a stale value
+  output logic [WIDTH-1:0] load_violation,     // bit j: the j-th oldest load read a stale value
   input  logic            flush,                // drop everything not committed
 
   input  br_resolve_t     br,                   // a misprediction drops younger entries
@@ -203,7 +208,8 @@ module lsq
 
   // ---- Commit -----------------------------------------------------------------------
   // A store: the oldest uncommitted one becomes completed.
-  // A load: the oldest one leaves, unless it is violated (then core_top flushes).
+  // Loads: the oldest ones leave; a violated one does not commit (the ROB
+  // stops there, or flushes if it is the oldest).
   sq_entry_t sq_c, sq_h;
   assign sq_c               = sq[sq_cmt[SQ_W-1:0]];
   assign sq_h               = sq[sq_head[SQ_W-1:0]];
@@ -213,7 +219,13 @@ module lsq
   // For the trace: the bytes the store writes (sb: 8 bits, sh: 16), zero-extended
   assign commit_store_data  = (sq_c.funct3[1:0] == 2'b00) ? {24'b0, sq_c.data[7:0]}  :
                               (sq_c.funct3[1:0] == 2'b01) ? {16'b0, sq_c.data[15:0]} : sq_c.data;
-  assign load_violation     = (lq_tl != lq_head) && lq[lq_head[LQ_W-1:0]].violated;
+  always_comb begin
+    logic [LQ_W:0] lp;
+    for (int j = 0; j < WIDTH; j++) begin
+      lp = lq_head + (LQ_W+1)'(j);
+      load_violation[j] = ((LQ_W+1)'(j) < (lq_tl - lq_head)) && lq[lp[LQ_W-1:0]].violated;
+    end
+  end
 
   // ---- Loads: the oldest load with an address checks older stores ------------------
   logic                ld_found, ld_wait, ld_fwd, ld_mem;
@@ -475,8 +487,8 @@ module lsq
           sq_cmt <= sq_cmt + 1'b1;
         end
 
-        // Load commit: it leaves the finished load buffer
-        if (commit_load) lq_head <= lq_head + 1'b1;
+        // Load commit: they leave the finished load buffer
+        lq_head <= lq_head + (LQ_W+1)'(commit_loads);
 
         // Misprediction: drop the younger entries (dispatch is held back this
         // cycle, so these do not race an allocation). A read in flight for a

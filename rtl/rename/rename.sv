@@ -36,7 +36,9 @@
 
 module rename
   import core_pkg::*;
-(
+#(
+  parameter int WIDTH = 1                    // commits per cycle
+)(
   input  logic        clk,
   input  logic        rst,
 
@@ -56,11 +58,12 @@ module rename
   input  rob_idx_t    rob_tail,  // ROB index the uop being renamed will get
   input  rob_idx_t    rob_head,  // oldest uop in flight, for age comparisons
 
-  // Commit: free the previous mapping, record the committed one
-  input  logic        commit_free_valid,  // a committing instruction that writes rd
-  input  preg_t       commit_free_preg,   // its prd_old
-  input  areg_t       commit_rd,
-  input  preg_t       commit_prd,
+  // Commit, per commit slot (oldest first): free the previous mapping, record
+  // the committed one
+  input  logic  [WIDTH-1:0] commit_free_valid,  // a committing instruction that writes rd
+  input  preg_t [WIDTH-1:0] commit_free_preg,   // its prd_old
+  input  areg_t [WIDTH-1:0] commit_rd,
+  input  preg_t [WIDTH-1:0] commit_prd,
 
   // Drop everything not committed (a load-ordering violation at the ROB head)
   input  logic        flush,
@@ -118,7 +121,7 @@ module rename
       end
   end
 
-  free_list u_free_list (
+  free_list #(.WIDTH(WIDTH)) u_free_list (
     .clk             (clk),
     .rst             (rst),
     .alloc           (do_alloc),
@@ -161,7 +164,9 @@ module rename
       for (int i = 0; i < NUM_PREGS; i++) busy[i] <= 1'b0;         // reset values all exist (zero)
       for (int c = 0; c < NUM_CKPTS; c++) ckpt_valid[c] <= 1'b0;
     end else begin
-      if (commit_free_valid) rrat[commit_rd] <= commit_prd;
+      // In slot order, so the youngest of a group writing the same rd wins
+      for (int k = 0; k < WIDTH; k++)
+        if (commit_free_valid[k]) rrat[commit_rd[k]] <= commit_prd[k];
 
       if (flush) begin
         // Back to the committed state. (Nothing commits in a flush cycle.)

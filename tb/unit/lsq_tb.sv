@@ -19,6 +19,13 @@
 //   - memory: random latency, not always ready, several reads outstanding,
 //     answered in any order (each with its read's id)
 //
+// The LSQ is built with WIDTH=2 (commits per cycle), though this ROB commits
+// one op per cycle. That checks load_violation[1], the second-oldest load's
+// bit, which a 2-wide ROB uses: when the oldest load commits (and nothing is
+// dropped that cycle), the next cycle's load_violation[0] must equal this
+// cycle's load_violation[1]. Only a committing store marks loads violated,
+// and none commits in that cycle.
+//
 // Checked against a golden memory (bytes, updated as stores commit, in order):
 //   - every committed load has the value the golden memory gives at that point
 //     (so a stale load that is not flushed is caught)
@@ -66,7 +73,8 @@ module lsq_tb;
 
   logic            alloc_valid, alloc_ready, in_valid, in_ready, out_valid, out_ready;
   logic            commit_store, commit_load, store_commit_ready, commit_store_valid;
-  logic            load_violation, flush, dmem_req_ready;
+  logic [1:0]      load_violation;
+  logic            flush, dmem_req_ready;
   uop_t            alloc_uop, uop;
   word_t           rs1_val, rs2_val, commit_store_addr, commit_store_data;
   cdb_t            out;
@@ -77,7 +85,7 @@ module lsq_tb;
   br_resolve_t     br;
   rob_idx_t        rob_head;
 
-  lsq dut (
+  lsq #(.WIDTH(2)) dut (
     .clk                (clk),
     .rst                (rst),
     .alloc_valid        (alloc_valid),
@@ -94,7 +102,7 @@ module lsq_tb;
     .out_ready          (out_ready),
     .out                (out),
     .commit_store       (commit_store),
-    .commit_load        (commit_load),
+    .commit_loads       ({1'b0, commit_load}),
     .store_commit_ready (store_commit_ready),
     .commit_store_valid (commit_store_valid),
     .commit_store_addr  (commit_store_addr),
@@ -222,6 +230,8 @@ module lsq_tb;
 
   int    cyc, seq_next, pi_next, lq_t, sq_t, idle;
   int    n_ld, n_st, n_flush, n_flush_busy, n_reads, n_br, n_br_busy, n_killed;
+  bit    shift_chk, shift_v1;     // check load_violation[1] next cycle (see the top)
+  int    n_shift, n_shift_viol;
   int    n_slot_wait, max_reads, n_ooo;
 
   // ---- Knobs -------------------------------------------------------------------------------
@@ -245,6 +255,7 @@ module lsq_tb;
   task automatic do_reset();
     @(negedge clk);
     rst            = 1'b1;
+    shift_chk      = 1'b0;
     alloc_valid    = 1'b0;
     in_valid       = 1'b0;
     commit_store   = 1'b0;
@@ -316,8 +327,17 @@ module lsq_tb;
       mq_addr.delete(k);  mq_due.delete(k);  mq_id.delete(k);
     end
 
+    // The second-oldest load's violation bit, one cycle on (see the top)
+    if (shift_chk) begin
+      check(load_violation[0] === shift_v1,
+            $sformatf("load_violation[1] was %0d, but the load behind the one that committed now shows %0d",
+                      shift_v1, load_violation[0]));
+      n_shift++;
+      n_shift_viol += int'(shift_v1);
+    end
+
     // ROB: flush on a violated load at the head, else commit the head if done
-    do_flush  = (fl.size() > 0) && fl[0].o.ld && fl[0].got && load_violation;
+    do_flush  = (fl.size() > 0) && fl[0].o.ld && fl[0].got && load_violation[0];
 
     // A branch: mispredicted after the first `cut` ops in flight (never with a flush)
     cut = -1;
@@ -350,6 +370,8 @@ module lsq_tb;
     flush        = do_flush;
     commit_store = do_commit && !fl[0].o.ld;
     commit_load  = do_commit && fl[0].o.ld;
+    shift_chk    = commit_load && !bad;
+    shift_v1     = load_violation[1];
 
     // Dispatch the next op (in a flush cycle: a junk one, which must be ignored)
     disp        = (pi_next < prog.size()) && ($urandom_range(0, 99) < p_disp) && !bad;
@@ -750,6 +772,9 @@ module lsq_tb;
       check(n_flush > 20 && n_flush_busy > 0, "random: too few flushes to mean anything");
       check(n_br > 20 && n_killed > 50, "random: too few mispredictions to mean anything");
     end
+
+    $display("load_violation[1]: checked %0d times, %0d of them set", n_shift, n_shift_viol);
+    check(n_shift_viol >= 5, "load_violation[1]: too few violated loads behind a committing one");
 
     if (errors == 0) begin
       $display("PASS (%0d checks)", checks);

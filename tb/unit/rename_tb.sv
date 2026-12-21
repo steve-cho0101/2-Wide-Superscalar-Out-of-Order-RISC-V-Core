@@ -2,6 +2,8 @@
 // Unit test for rename. Run with:
 // make unit UNIT=rename
 //
+// rename_tester runs every test below on a rename stage that commits a given
+// number of instructions per cycle; rename_tb runs it at WIDTH 1 and 2.
 // Every cycle goes through step(), which drives the inputs and checks the
 // handshake, the stall reasons and every renamed field against a model: a
 // RAT, a retirement RAT, busy bits, a queue for the free list, the
@@ -32,33 +34,39 @@
 //      branch's checkpoint and the younger ones, not the older one
 //   9. Flush: the RAT comes from the retirement RAT, the free list from the
 //      last commit, every checkpoint is freed
-//  10. 20000 random cycles with branches, jumps, mispredictions and flushes
+//  10. 20000 random cycles with branches, jumps, mispredictions and flushes;
+//      up to WIDTH commits a cycle, often two writing the same register (the
+//      retirement RAT must keep the younger one, which every flush checks)
 //
 // Inputs change on the falling edge; outputs are checked just after, before
 // the rising edge.
 
-module rename_tb;
+/* verilator lint_off DECLFILENAME */   // two modules in this file: the tester and the top
+module rename_tester
   import core_pkg::*;
+#(
+  parameter int WIDTH = 1
+)(
+  input  logic clk,
+  output bit   finished,
+  output int   errors,
+  output int   checks
+);
 
-  logic clk, rst;
-  initial begin
-    clk = 1'b0;
-    forever #5 clk = ~clk;
-  end
+  logic              rst;
+  logic              in_valid, in_ready, out_valid, out_ready;
+  logic  [WIDTH-1:0] commit_free_valid;
+  decoded_t          in;
+  uop_t              out;
+  cdb_t              cdb;
+  br_resolve_t       br;
+  preg_t [WIDTH-1:0] commit_free_preg, commit_prd;
+  rob_idx_t          rob_tail, rob_head;
+  areg_t [WIDTH-1:0] commit_rd;
+  logic              flush;
+  logic              stall_preg, stall_ckpt;
 
-  logic        in_valid, in_ready, out_valid, out_ready, commit_free_valid;
-  decoded_t    in;
-  uop_t        out;
-  cdb_t        cdb;
-  br_resolve_t br;
-  preg_t       commit_free_preg;
-  rob_idx_t    rob_tail, rob_head;
-  areg_t       commit_rd;
-  preg_t       commit_prd;
-  logic        flush;
-  logic        stall_preg, stall_ckpt;
-
-  rename dut (
+  rename #(.WIDTH(WIDTH)) dut (
     .clk               (clk),
     .rst               (rst),
     .in_valid          (in_valid),
@@ -80,11 +88,8 @@ module rename_tb;
     .stall_ckpt        (stall_ckpt)
   );
 
-  int errors = 0;
-  int checks = 0;
-
   task automatic fail(string msg);
-    $display("FAIL %s", msg);
+    $display("FAIL [WIDTH=%0d] %s", WIDTH, msg);
     errors++;
   endtask
 
@@ -151,9 +156,17 @@ module rename_tb;
     return -1;
   endfunction
 
-  // The oldest in flight may commit: its result is in and, if a branch, it has resolved
-  function automatic bit can_commit();
-    return fl_prd.size() > 0 && fl_res[0] && (!fl_wr[0] || !busy_m[fl_prd[0]]);
+  // The in-flight instruction at position k may commit: its result is in and,
+  // if a branch, it has resolved
+  function automatic bit done_at(int k);
+    return fl_prd.size() > k && fl_res[k] && (!fl_wr[k] || !busy_m[fl_prd[k]]);
+  endfunction
+
+  // How many of the oldest may commit together, up to WIDTH (in order, like the ROB)
+  function automatic int can_commit();
+    int n = 0;
+    while (n < WIDTH && done_at(n)) n++;
+    return n;
   endfunction
 
   // Put back the registers of the in-flight instructions from position k on
@@ -176,7 +189,7 @@ module rename_tb;
   // ordy:    dispatch ready (out_ready)
   // cdb_p:   register broadcast on the CDB (-1: none)
   // cdb_wr:  0 = a branch or store result: writes_rd = 0, its prd field is junk
-  // commit:  the oldest in-flight instruction commits (frees its prd_old)
+  // commit:  this many of the oldest in-flight instructions commit (each frees its prd_old)
   // res:     ROB position (fl_seq) of a branch or jump that resolves (-1: none)
   // bad:     ... mispredicted
   // fsh:     flush
@@ -184,9 +197,9 @@ module rename_tb;
   bit   got_fire;                 // the last step() renamed its instruction
   int   got_seq;                  // ... at this ROB position
 
-  task automatic step(bit iv, decoded_t d, bit ordy = 1, int cdb_p = -1, bit commit = 0,
+  task automatic step(bit iv, decoded_t d, bit ordy = 1, int cdb_p = -1, int commit = 0,
                       bit cdb_wr = 1, int res = -1, bit bad = 0, bit fsh = 0);
-    bit had_free, go, cw, ctl, ordy_e;
+    bit had_free, go, cw, ctl, ordy_e, bad_cm;
     int p1, p2, p, k, ckf, cid;
 
     @(negedge clk);
@@ -216,19 +229,21 @@ module rename_tb;
       cdb.prd       = preg_t'(cdb_p);
       cdb.value     = $urandom;
     end
-    commit_free_valid = 1'b0;
+    commit_free_valid = '0;
     commit_free_preg  = '0;
     commit_rd         = '0;
     commit_prd        = '0;
-    if (commit) begin
-      if (fl_prd.size() == 0 || !fl_res[0] || fsh) fail("testbench bug: commit with nothing ready");
-      else if (fl_wr[0]) begin
-        commit_free_valid = 1'b1;
-        commit_free_preg  = preg_t'(fl_old[0]);
-        commit_rd         = areg_t'(fl_rd[0]);
-        commit_prd        = preg_t'(fl_prd[0]);
-      end
-    end
+    bad_cm = commit > WIDTH || (commit > 0 && fsh);
+    for (int j = 0; j < commit; j++) if (fl_prd.size() <= j || !fl_res[j]) bad_cm = 1;
+    if (bad_cm) fail("testbench bug: commit with nothing ready");
+    else
+      for (int j = 0; j < commit; j++)
+        if (fl_wr[j]) begin
+          commit_free_valid[j] = 1'b1;
+          commit_free_preg[j]  = preg_t'(fl_old[j]);
+          commit_rd[j]         = areg_t'(fl_rd[j]);
+          commit_prd[j]        = preg_t'(fl_prd[j]);
+        end
     #1;
 
     // ---- Check, against the state before this edge
@@ -265,7 +280,7 @@ module rename_tb;
 
     // ---- What the edge does
     if (cw && !fsh) busy_m[cdb_p] = 1'b0;
-    if (commit && fl_prd.size() > 0 && fl_res[0] && !fsh) begin
+    for (int j = 0; j < commit && fl_prd.size() > 0 && !fsh; j++) begin   // oldest first
       if (fl_wr[0]) begin
         in_use[fl_old[0]] = 1'b0;
         fl.push_back(fl_old[0]);
@@ -329,7 +344,7 @@ module rename_tb;
   task automatic do_reset();
     @(negedge clk);
     rst = 1'b1;
-    in_valid = 1'b0;  cdb = '0;  commit_free_valid = 1'b0;  br = '0;  flush = 1'b0;
+    in_valid = 1'b0;  cdb = '0;  commit_free_valid = '0;  br = '0;  flush = 1'b0;
     @(negedge clk);
     rst = 1'b0;
     model_reset();
@@ -351,15 +366,16 @@ module rename_tb;
   endtask
 
   int n_fire, n_stall_reg, n_stall_disp, n_bypass, n_nowrite, n_commit;
-  int n_mispr, n_right, n_flush, n_stall_ck;
+  int n_mispr, n_right, n_flush, n_stall_ck, n_pairs, n_same_rd;
   int head, b1;
   int bs [NUM_CKPTS];
   int writers [$];
 
   initial begin
+    finished = 0;  errors = 0;  checks = 0;
     rst = 1'b1;
     in_valid = 1'b0;  in = '0;  out_ready = 1'b1;  cdb = '0;  br = '0;
-    commit_free_valid = 1'b0;  commit_free_preg = '0;  commit_rd = '0;  commit_prd = '0;
+    commit_free_valid = '0;  commit_free_preg = '0;  commit_rd = '0;  commit_prd = '0;
     rob_tail = '0;  rob_head = '0;  flush = 1'b0;
     model_reset();
     repeat (2) @(negedge clk);
@@ -502,13 +518,14 @@ module rename_tb;
     do_reset();
     n_killed = 0;
     for (int cyc = 0; cyc < 20000 && errors < 10; cyc++) begin
-      bit iv, ordy, wr, cm, cwr, bad, fsh;
-      int rd, cp, ctl, res, k;
+      bit iv, ordy, wr, cwr, bad, fsh;
+      int rd, cp, ctl, res, k, cm;
       int open_br [$];
       iv   = ($urandom_range(0, 3) != 0) && (fl_prd.size() < ROB_DEPTH);   // the ROB has room
       ordy = ($urandom_range(0, 3) != 0);
       ctl  = ($urandom_range(0, 2) == 0) ? $urandom_range(1, 3) : 0;
-      rd   = (ctl >= 2 && $urandom_range(0, 1) == 1) ? 1 : $urandom_range(0, NUM_AREGS - 1);
+      rd   = (ctl >= 2 && $urandom_range(0, 1) == 1) ? 1 :
+             ($urandom_range(0, 1) == 1) ? $urandom_range(1, 3) : $urandom_range(0, NUM_AREGS - 1);
       wr   = (rd != 0) && (ctl != 1) && ($urandom_range(0, 4) != 0);
 
       // Broadcast a random result that is still outstanding (completion out of order)
@@ -530,14 +547,18 @@ module rename_tb;
       end
       fsh = (res < 0) && ($urandom_range(0, 299) == 0);
 
-      // Commit the oldest once it has completed (in order, like the ROB)
-      cm = !fsh && can_commit() && ($urandom_range(0, 2) != 0);
+      // Commit the oldest ones that have completed (in order, like the ROB)
+      cm = fsh ? 0 : $urandom_range(0, can_commit());
+      if (cm == 2) begin
+        n_pairs++;
+        if (fl_wr[0] && fl_wr[1] && fl_rd[0] == fl_rd[1]) n_same_rd++;
+      end
 
       if (iv && wr && fl.size() == 0) n_stall_reg++;
       if (iv && !ordy)                 n_stall_disp++;
       if (cp >= 0 && cwr)              n_bypass++;
       if (cp >= 0 && !cwr)             n_nowrite++;
-      if (cm)                          n_commit++;
+      n_commit += cm;
       if (iv && ctl != 0 && ck_lowest() < 0) n_stall_ck++;
       if (res >= 0 && bad)             n_mispr++;
       if (res >= 0 && !bad)            n_right++;
@@ -550,16 +571,41 @@ module rename_tb;
     end
 
     expect_true(n_mispr > 300 && n_flush > 20 && n_stall_ck > 500, "random: too few recoveries to mean anything");
+    if (WIDTH > 1) expect_true(n_pairs > 1000 && n_same_rd > 100, "random: too few double commits");
 
-    if (errors == 0) begin
-      $display("random: %0d renamed, %0d commits, %0d CDB results (+%0d with writes_rd = 0), %0d stalls for a register, %0d for dispatch",
-               n_fire, n_commit, n_bypass, n_nowrite, n_stall_reg, n_stall_disp);
+    begin
+      $display("WIDTH=%0d random: %0d renamed, %0d commits, %0d CDB results (+%0d with writes_rd = 0), %0d stalls for a register, %0d for dispatch",
+               WIDTH, n_fire, n_commit, n_bypass, n_nowrite, n_stall_reg, n_stall_disp);
       $display("        %0d mispredictions (%0d dropped), %0d right, %0d flushes, %0d stalls for a checkpoint",
                n_mispr, n_killed, n_right, n_flush, n_stall_ck);
-      $display("PASS (%0d checks)", checks);
+      $display("        %0d cycles with two commits (%0d of them both writing the same register)", n_pairs, n_same_rd);
+    end
+    finished = 1;
+  end
+
+endmodule
+/* verilator lint_on DECLFILENAME */
+
+module rename_tb;
+  logic clk;
+  initial begin
+    clk = 1'b0;
+    forever #5 clk = ~clk;
+  end
+
+  bit done1, done2;
+  int err1, err2, chk1, chk2;
+
+  rename_tester #(.WIDTH(1)) w1 (.clk(clk), .finished(done1), .errors(err1), .checks(chk1));
+  rename_tester #(.WIDTH(2)) w2 (.clk(clk), .finished(done2), .errors(err2), .checks(chk2));
+
+  initial begin
+    wait (done1 && done2);
+    if (err1 + err2 == 0) begin
+      $display("PASS (%0d checks)", chk1 + chk2);
       $finish;
     end else begin
-      $fatal(1, "%0d failure(s) in %0d checks", errors, checks);
+      $fatal(1, "%0d failure(s) in %0d checks", err1 + err2, chk1 + chk2);
     end
   end
 

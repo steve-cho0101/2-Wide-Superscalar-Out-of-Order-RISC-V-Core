@@ -16,6 +16,42 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-20: Commit WIDTH per cycle, with three group rules
+
+Context: Step 12, the first superscalar step, built back to front: commit
+must drain two per cycle before anything upstream can supply two. Committing
+two at once is not just two copies of commit: some things one commit did
+alone now happen twice in a cycle, or one before the other in the same cycle.
+Options: give every shared resource `WIDTH` ports (two store-queue commits, a
+second predictor training port, a combinational violation check from a
+committing store to the loads behind it in the group), or let a commit group
+stop early in the rare cases where two instructions would need the same port.
+Decision: stop the group. Slot k commits only if slot k-1 does, and it stops
+before (1) a load or store after a store: one store per cycle into the store
+queue's completed part, and a store's violation check runs as it commits,
+so a younger load must commit a cycle later to see its violated bit; (2) a
+branch or `jalr` after another: the predictor trains one per cycle; (3) a
+violated load: at the head it flushes, as before; further back it stops the
+group and flushes from the head the next cycle. The ROB now raises `flush`
+itself, since it has the LSQ's violation bits for the oldest `WIDTH` loads.
+Everything else widened directly: free list (`WIDTH` frees, in slot order),
+retirement RAT (`WIDTH` writes, the youngest wins), LSQ (`WIDTH` loads leave),
+trace (`WIDTH` register-file read ports). The ports are packed arrays, so at
+`WIDTH=1` every port has its old width and the old testbenches connect
+unchanged.
+Performance counters: a cycle now has `WIDTH` commit slots. Slots that commit
+count as commits; the rest all count under the reason the first one did not
+(a new bucket, `group rule`, for the three stops). The dispatch slots widen
+with dispatch, in step 14.
+Result: `make perf` at `WIDTH=1` is identical to before in all 80 table rows.
+At `WIDTH=2` (dispatch still 1 per cycle) IPC is unchanged on most programs, as
+expected; isa_edge goes 0.403 -> 0.435, the ROB backed up behind a divide
+draining two per cycle. Group rules cost 0-3% of the slots in the programs
+(mem_order 3.0%, bp_sort 1.8%). 300 random programs pass at `WIDTH=2` in five
+configurations. They first failed in 69 seeds, all in the testbench: the
+counters stop before the cycle the end-of-program store commits, and at
+`WIDTH=2` an instruction can commit in that cycle ahead of it.
+
 ## 2026-12-20: Issue queue select as a tree
 
 Context: Synthesis (step 11) put the core's critical path at 338 gate levels,

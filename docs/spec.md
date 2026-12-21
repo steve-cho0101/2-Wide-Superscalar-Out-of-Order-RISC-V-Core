@@ -20,8 +20,9 @@ superscalar fetch, multicore / coherence.
 
 ![Block diagram](processor-diagram.svg)
 
-One instruction per cycle enters and leaves the pipeline; up to one per unit per
-cycle issues out of order.
+One instruction per cycle enters the pipeline; up to one per unit per cycle
+issues out of order; up to `WIDTH` per cycle commit (1 by default; see
+[Superscalar](#superscalar-plan)).
 
 ## Parameters
 
@@ -29,6 +30,7 @@ All in `rtl/core_pkg.sv`.
 
 | Parameter | Value | Notes |
 |---|---|---|
+| Width | `WIDTH=1` (default), 2 | Instructions committed per cycle; fetch, rename and dispatch widen in steps 14-15 (see [Superscalar](#superscalar-plan)) |
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
 | Issue queue | 16 entries, unified | Oldest-ready select as a tree, 60 gate levels (see [Synthesis](#synthesis)); splitting per unit not needed for timing |
@@ -62,10 +64,10 @@ transfer when both are high. A stage must not make `valid` depend on `ready`.
 | ALU → everyone | `br_resolve_t br` | A branch or jump resolved. If `mispredict`: fetch redirects, rename restores checkpoint `ckpt_id`, every structure drops the uops younger than the branch (`core_pkg::br_kills`, by ROB index). If not: rename frees the checkpoint; nothing else changes |
 | ROB → rename, issue queue, units, LSQ | `rob_head` | The oldest uop in flight; ages are ROB index minus `rob_head` |
 | Units → arbiter → everyone | `cdb_t cdb` | A result: writes the PRF, wakes up the issue queue, sets the busy table, marks the ROB entry done |
-| ROB → rename | commit + `prd_old`, `rd`, `prd` | Return the previous mapping to the free list; update the retirement RAT |
-| ROB → LSQ | `commit_store`, `commit_load` | A store becomes completed (it drains to memory later); a load leaves the load queue |
-| LSQ → core | `load_violation` | The oldest load read a stale value: at the ROB head it raises `flush` instead of committing |
-| Core → everyone | `flush` | Drop everything not committed; rename copies the retirement RAT; fetch restarts at the load |
+| ROB → rename | per commit slot: commit + `prd_old`, `rd`, `prd` | Return the previous mappings to the free list; update the retirement RAT (in slot order) |
+| ROB → LSQ | `commit_store`, `commit_loads` | A store becomes completed (it drains to memory later; at most one per cycle); that many loads leave the load queue |
+| LSQ → ROB | `load_violation[WIDTH]` | Bit j: the j-th oldest load read a stale value. It does not commit: at the ROB head the ROB raises `flush`, further back the commit group stops before it |
+| ROB → everyone | `flush` | Drop everything not committed; rename copies the retirement RAT; fetch restarts at the load |
 | Fetch → memory, LSQ → memory | `mem_req_t` / `req_ready` / `mem_resp_t` | See [Memory interface](#memory-interface) |
 
 ## Memory interface
@@ -173,13 +175,18 @@ in flight, five cycles each): `bp_patterns` goes 0.172 / 0.188 / 0.200.
 
 ## Performance
 
-`rtl/perf_counters.sv` counts, every cycle, what the commit slot did and what
-the dispatch slot did (one instruction each per cycle), so each set of
-counters adds up to the cycle count:
+`rtl/perf_counters.sv` counts, every cycle, what each of the `WIDTH` commit
+slots did and what the dispatch slot did (dispatch is one per cycle until step
+14), so the commit counters add up to `WIDTH` times the cycle count and the
+dispatch counters to the cycle count:
 
-- **Commit slot**: an instruction committed; a flush; the ROB was empty; or the
-  head was not done yet, by kind: load, store (waiting for its address),
-  multiply, divide, other (ALU). This says which instructions are slow.
+- **Commit slots**: an instruction committed; a flush; the ROB had no more
+  entries; a group rule (`WIDTH` > 1 only, see Superscalar); or the entry was
+  not done yet, by kind: load, store (waiting for its address), multiply,
+  divide, other (ALU). Slots that commit count as commits; the others all
+  count under the reason the first of them did not commit, since an
+  instruction holding up the group holds up every slot after it. This says
+  which instructions are slow.
 - **Dispatch slot**: an instruction went into the ROB (right path or not); a
   misprediction or flush cycle; nothing to dispatch since a redirect (refill);
   nothing to dispatch otherwise (fetch: waiting for instruction memory); or
@@ -429,7 +436,7 @@ and an IPC comparison with the conservative version.
    (ALU, divider, free list, LSQ).
 4. **Programs**: hand-written assembly for specific hazards, C programs for
    coverage, then randomly generated programs (`scripts/gen_random.py`; `make random N=100`).
-5. **Performance counters**: where each cycle's commit and dispatch slot went,
+5. **Performance counters**: where each cycle's commit and dispatch slots went,
    plus mispredictions and flushes; IPC tables with `make perf` (see
    [Performance](#performance)).
 
@@ -460,7 +467,7 @@ Per stage, for `WIDTH=2`:
 | Dispatch | ROB, issue queue, LSQ: one entry each | two allocation ports each | In order: the second goes only if the first does |
 | Issue | one ALU | two ALUs | Each ALU uop is assigned an ALU at dispatch (its slot in the group); branches and jumps go to ALU 0 only, so there is still one branch resolution per cycle |
 | CDB | one result per cycle | two | Two winners per cycle from the arbiter; the register file gets a second write port, wakeup and the busy bypass compare against both |
-| Commit | one instruction | two | The second commits only if the first does; at most one store per cycle (one write port into the store queue's completed part) |
+| Commit (done, step 12) | one instruction | two | The second commits only if the first does. A group stops before: a load or store after a store (one write port into the store queue's completed part, and a store's violation check runs as it commits, so a younger load must see its result a cycle later); a branch or `jalr` after another (the predictor trains one per cycle); a violated load (it flushes from the head next cycle) |
 | Register file | 9 read ports, 1 write | 12 read (two per unit, five units, one per committed instruction for the trace), 2 write | The trace reads could come from the ROB instead, if the ports cost too much |
 
 Kept as they are: the memory side (one load or store to memory per cycle; the
@@ -502,15 +509,16 @@ What to watch:
 Superscalar (see [Superscalar (plan)](#superscalar-plan)); every step keeps
 `WIDTH=1` identical to the cycle and adds unit tests for what it widens:
 
-- [ ] 12. `WIDTH` parameter; commit up to `WIDTH` per cycle: ROB, free list
+- [x] 12. `WIDTH` parameter; commit up to `WIDTH` per cycle: ROB, free list
       (two frees), retirement RAT, store commit (one per cycle), commit trace,
-      and the performance counters (`WIDTH` commit and dispatch slots per cycle)
+      and the performance counters (`WIDTH` commit slots per cycle; the
+      dispatch slots widen with dispatch, in step 14)
 - [ ] 13. Second ALU and second CDB: CDB arbiter with two grants, register file
       write and read ports, wakeup and busy bypass on both CDBs, ROB done
       from both; ALU chosen at dispatch, branches on ALU 0 only
 - [ ] 14. Rename and dispatch `WIDTH` per cycle: same-cycle dependency check,
       two free registers, a branch ends the group; two allocation ports into
-      the ROB, issue queue and LSQ
+      the ROB, issue queue and LSQ; `WIDTH` dispatch slots in the counters
 - [ ] 15. Fetch and decode `WIDTH` per cycle: two words per request (I-cache,
       line memory and word memory), predecode both, a packet ends after a
       branch or jump; fetch queue of pairs

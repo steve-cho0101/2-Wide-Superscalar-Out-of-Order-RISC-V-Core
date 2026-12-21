@@ -7,6 +7,10 @@
 //                                    |
 //                                 commit -> free list, store queue, commit trace
 //
+// WIDTH: instructions committed per cycle (the other stages are still one per
+// cycle; see docs/spec.md, Superscalar). With WIDTH = 1 the core is the same,
+// cycle for cycle, as before the parameter existed.
+//
 // Misprediction: fetch goes on at pc + 4 past every branch. When the ALU finds
 // a branch went the other way (br.mispredict), in that same cycle every block
 // drops the uops younger than it (core_pkg::br_kills, by ROB index), rename
@@ -15,7 +19,8 @@
 //
 // Flush: a load that read a stale value (an older store to the same bytes got
 // its address after the load bypassed it) is marked violated in the LSQ. When
-// it reaches the ROB head it does not commit: every block drops everything not
+// it reaches the ROB head it does not commit, and the ROB raises flush: every
+// block drops everything not
 // committed, rename goes back to the committed mapping, and fetch restarts at
 // the load.
 //
@@ -25,7 +30,8 @@
 module core_top
   import core_pkg::*;
 #(
-  parameter int PRED = PRED_TAGE       // branch predictor: PRED_NONE, PRED_BIMODAL, PRED_TAGE
+  parameter int PRED  = PRED_TAGE,     // branch predictor: PRED_NONE, PRED_BIMODAL, PRED_TAGE
+  parameter int WIDTH = 1              // instructions committed per cycle
 )(
   input  logic          clk,
   input  logic          rst,
@@ -40,8 +46,8 @@ module core_top
   input  logic          dmem_req_ready,
   input  mem_resp_t     dmem_resp,
 
-  // One retired instruction per cycle, for verification
-  output commit_trace_t trace
+  // Retired instructions, for verification: up to WIDTH per cycle, slot 0 oldest
+  output commit_trace_t [WIDTH-1:0] trace
 );
 
   // ---------------------------------------------------------------------------
@@ -84,8 +90,8 @@ module core_top
   logic [NUM_FUS-1:0] fu_ready, issue_valid;
   uop_t               issue_uop [NUM_FUS];
 
-  // register reads: two per unit, one for the commit trace
-  localparam int NUM_RD   = 2 * NUM_FUS + 1;
+  // register reads: two per unit, one per commit slot for the commit trace
+  localparam int NUM_RD   = 2 * NUM_FUS + WIDTH;
   localparam int TRACE_RD = 2 * NUM_FUS;
   preg_t rd_addr [NUM_RD];
   word_t rd_data [NUM_RD];
@@ -94,16 +100,37 @@ module core_top
   logic [NUM_FUS-1:0] unit_out_valid, unit_out_grant;
   cdb_t               unit_out [NUM_FUS];
 
-  // commit
-  logic  commit_valid;             // the ROB head is ready to commit
-  logic  commit_ok;                // ... and does (not flushed)
-  uop_t  commit_uop;
-  logic  commit_br_taken, commit_br_mispredict;
-  word_t commit_br_target;
-  logic  load_violation;
+  // commit, per slot (slot 0 is the ROB head)
+  logic  [WIDTH-1:0] commit_ok;              // these slots commit (a prefix)
+  uop_t  [WIDTH-1:0] commit_uop;
+  logic  [WIDTH-1:0] commit_br_taken, commit_br_mispredict;
+  word_t [WIDTH-1:0] commit_br_target;
+  logic  [WIDTH-1:0] slot_avail, slot_viol, slot_group;
+  logic  [WIDTH-1:0] load_violation;
+  logic  [WIDTH-1:0] c_writes, c_store, c_load, c_train;
+  logic  [$clog2(WIDTH+1)-1:0] n_loads;
+  uop_t              train_uop;              // the branch or jalr committing (at most one)
+  logic              train_taken;
+  word_t             train_target;
   logic  store_commit_ready;
   logic  commit_store_valid;
   word_t commit_store_addr, commit_store_data;
+
+  always_comb begin
+    train_uop = '0;  train_taken = 1'b0;  train_target = '0;  n_loads = '0;
+    for (int k = 0; k < WIDTH; k++) begin
+      c_writes[k] = commit_ok[k] && commit_uop[k].d.writes_rd;
+      c_store[k]  = commit_ok[k] && commit_uop[k].d.is_store;
+      c_load[k]   = commit_ok[k] && commit_uop[k].d.is_load;
+      c_train[k]  = commit_ok[k] && (commit_uop[k].d.is_branch || commit_uop[k].d.is_jalr);
+      if (c_load[k]) n_loads = n_loads + 1'b1;
+      if (c_train[k]) begin
+        train_uop    = commit_uop[k];
+        train_taken  = commit_br_taken[k];
+        train_target = commit_br_target[k];
+      end
+    end
+  end
 
   // ---------------------------------------------------------------------------
   // Front end
@@ -112,7 +139,7 @@ module core_top
   // branch's real direction shifted in (jumps are not in the history); after a
   // flush, to what it was at the load.
   always_comb begin
-    if (flush)           redirect_ghr = commit_uop.d.ghr;
+    if (flush)           redirect_ghr = commit_uop[0].d.ghr;
     else if (br.is_cond) redirect_ghr = {br.ghr[GHR_LEN-2:0], br.taken};
     else                 redirect_ghr = br.ghr;
   end
@@ -121,9 +148,9 @@ module core_top
     .clk              (clk),
     .rst              (rst),
     .redirect_valid   (mispredict || flush),
-    .redirect_pc      (flush ? commit_uop.d.pc : br.target),
+    .redirect_pc      (flush ? commit_uop[0].d.pc : br.target),
     .redirect_ghr     (redirect_ghr),
-    .redirect_ras_ptr (flush ? commit_uop.d.ras_ptr : br.ras_ptr),
+    .redirect_ras_ptr (flush ? commit_uop[0].d.ras_ptr : br.ras_ptr),
     .imem_req         (imem_req),
     .imem_req_ready   (imem_req_ready),
     .imem_resp        (imem_resp),
@@ -137,7 +164,8 @@ module core_top
     .out              (f_pkt)
   );
 
-  // Trained at commit: committed branches only, in program order
+  // Trained at commit: committed branches only, in program order. The ROB
+  // commits at most one branch or jalr per cycle.
   bpred #(.PRED(PRED)) u_bpred (
     .clk              (clk),
     .rst              (rst),
@@ -146,14 +174,14 @@ module core_top
     .pred_taken       (bp_taken),
     .btb_hit          (bp_btb_hit),
     .btb_target       (bp_btb_target),
-    .train_valid      (commit_ok && (commit_uop.d.is_branch || commit_uop.d.is_jalr)),
-    .train_pc         (commit_uop.d.pc),
-    .train_ghr        (commit_uop.d.ghr),
-    .train_cond       (commit_uop.d.is_branch),
-    .train_taken      (commit_br_taken),
-    .train_pred_taken (commit_uop.d.pred_taken),
-    .train_jalr       (commit_uop.d.is_jalr),
-    .train_target     (commit_br_target)
+    .train_valid      (|c_train),
+    .train_pc         (train_uop.d.pc),
+    .train_ghr        (train_uop.d.ghr),
+    .train_cond       (train_uop.d.is_branch),
+    .train_taken      (train_taken),
+    .train_pred_taken (train_uop.d.pred_taken),
+    .train_jalr       (train_uop.d.is_jalr),
+    .train_target     (train_target)
   );
 
   decode u_decode (
@@ -168,7 +196,16 @@ module core_top
     .out       (d_inst)
   );
 
-  rename u_rename (
+  preg_t [WIDTH-1:0] prd_olds, prds;
+  areg_t [WIDTH-1:0] rds;
+  always_comb
+    for (int k = 0; k < WIDTH; k++) begin
+      prd_olds[k] = commit_uop[k].prd_old;
+      prds[k]     = commit_uop[k].prd;
+      rds[k]      = commit_uop[k].d.rd;
+    end
+
+  rename #(.WIDTH(WIDTH)) u_rename (
     .clk               (clk),
     .rst               (rst),
     .in_valid          (d_valid),
@@ -181,10 +218,10 @@ module core_top
     .br                (br),
     .rob_tail          (rob_tail),
     .rob_head          (rob_head),
-    .commit_free_valid (commit_ok && commit_uop.d.writes_rd),
-    .commit_free_preg  (commit_uop.prd_old),
-    .commit_rd         (commit_uop.d.rd),
-    .commit_prd        (commit_uop.prd),
+    .commit_free_valid (c_writes),
+    .commit_free_preg  (prd_olds),
+    .commit_rd         (rds),
+    .commit_prd        (prds),
     .flush             (flush),
     .stall_preg        (stall_preg),
     .stall_ckpt        (stall_ckpt)
@@ -230,7 +267,7 @@ module core_top
       rd_addr[2*i]   = issue_uop[i].prs1;
       rd_addr[2*i+1] = issue_uop[i].prs2;
     end
-    rd_addr[TRACE_RD] = commit_uop.prd;
+    for (int k = 0; k < WIDTH; k++) rd_addr[TRACE_RD + k] = commit_uop[k].prd;
   end
 
   prf #(.NUM_RD(NUM_RD)) u_prf (
@@ -293,7 +330,7 @@ module core_top
     .flush     (flush)
   );
 
-  lsq u_lsq (
+  lsq #(.WIDTH(WIDTH)) u_lsq (
     .clk                (clk),
     .rst                (rst),
     .alloc_valid        (disp_fire && disp_needs_lsq),
@@ -309,8 +346,8 @@ module core_top
     .out_valid          (unit_out_valid[FU_LSU]),
     .out_ready          (unit_out_grant[FU_LSU]),
     .out                (unit_out[FU_LSU]),
-    .commit_store       (commit_ok && commit_uop.d.is_store),
-    .commit_load        (commit_ok && commit_uop.d.is_load),
+    .commit_store       (|c_store),
+    .commit_loads       (n_loads),
     .store_commit_ready (store_commit_ready),
     .commit_store_valid (commit_store_valid),
     .commit_store_addr  (commit_store_addr),
@@ -336,7 +373,7 @@ module core_top
   // ---------------------------------------------------------------------------
   // Reorder buffer and commit
   // ---------------------------------------------------------------------------
-  rob u_rob (
+  rob #(.WIDTH(WIDTH)) u_rob (
     .clk                (clk),
     .rst                (rst),
     .alloc_valid        (disp_fire),
@@ -346,31 +383,29 @@ module core_top
     .head_idx           (rob_head),
     .cdb                (cdb),
     .br                 (br),
-    .commit_valid       (commit_valid),
+    .commit_valid       (commit_ok),
     .commit_uop         (commit_uop),
     .commit_br_taken    (commit_br_taken),
     .commit_br_target   (commit_br_target),
     .commit_br_mispredict (commit_br_mispredict),
     .store_commit_ready (store_commit_ready),
-    .flush              (flush)
+    .load_violation     (load_violation),
+    .flush              (flush),
+    .slot_avail         (slot_avail),
+    .slot_viol          (slot_viol),
+    .slot_group         (slot_group)
   );
-
-  // The oldest load is always the LSQ's oldest, so its violation bit applies
-  assign flush     = commit_valid && commit_uop.d.is_load && load_violation;
-  assign commit_ok = commit_valid && !flush;
 
   // ---------------------------------------------------------------------------
   // Performance counters (read by tb_top)
   // ---------------------------------------------------------------------------
   // The ROB is empty when head and tail meet and it is not full
-  logic           rob_empty;
   logic [ROB_W:0] rob_count;
   perf_t          perf;
-  assign rob_empty = (rob_head == rob_tail) && rob_alloc_ready;
   assign rob_count = (rob_head == rob_tail) ? (rob_alloc_ready ? '0 : (ROB_W+1)'(ROB_DEPTH))
                                             : {1'b0, rob_idx_t'(rob_tail - rob_head)};
 
-  perf_counters u_perf (
+  perf_counters #(.WIDTH(WIDTH)) u_perf (
     .clk               (clk),
     .rst               (rst),
     .disp_fire         (disp_fire),
@@ -382,26 +417,31 @@ module core_top
     .d_valid           (d_valid),
     .stall_preg        (stall_preg),
     .stall_ckpt        (stall_ckpt),
-    .rob_empty         (rob_empty),
     .rob_count         (rob_count),
     .commit_ok         (commit_ok),
     .flush             (flush),
-    .head              (commit_uop),
+    .slot_avail        (slot_avail),
+    .slot_viol         (slot_viol),
+    .slot_group        (slot_group),
+    .slot_uop          (commit_uop),
     .commit_mispredict (commit_br_mispredict),
     .perf              (perf)
   );
 
+  // The store committing (at most one) gets the store queue's address and data
   always_comb begin
-    trace           = '0;
-    trace.valid     = commit_ok;
-    trace.pc        = commit_uop.d.pc;
-    trace.insn      = commit_uop.d.insn;
-    trace.rd_we     = commit_uop.d.writes_rd;
-    trace.rd        = commit_uop.d.rd;
-    trace.rd_val    = rd_data[TRACE_RD];
-    trace.mem_we    = commit_store_valid;
-    trace.mem_addr  = commit_store_addr;
-    trace.mem_wdata = commit_store_data;
+    trace = '0;
+    for (int k = 0; k < WIDTH; k++) begin
+      trace[k].valid     = commit_ok[k];
+      trace[k].pc        = commit_uop[k].d.pc;
+      trace[k].insn      = commit_uop[k].d.insn;
+      trace[k].rd_we     = commit_uop[k].d.writes_rd;
+      trace[k].rd        = commit_uop[k].d.rd;
+      trace[k].rd_val    = rd_data[TRACE_RD + k];
+      trace[k].mem_we    = c_store[k] && commit_store_valid;
+      trace[k].mem_addr  = commit_store_addr;
+      trace[k].mem_wdata = commit_store_data;
+    end
   end
 
 endmodule

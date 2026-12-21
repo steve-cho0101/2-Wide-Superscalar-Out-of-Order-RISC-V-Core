@@ -43,8 +43,15 @@ Besides the trace comparison, [tb_top](tb_top.sv) checks every cycle that:
   is taken (nothing leaked by a flush or a misprediction)
 
 and at the end that the performance counters agree with it: as many commits
-counted as lines in the trace, and the commit-slot and dispatch-slot buckets
-each adding up to the cycle count.
+counted as lines in the trace, the commit-slot buckets adding up to `WIDTH`
+times the cycle count and the dispatch-slot buckets to the cycle count.
+
+At `WIDTH=2` (commit only, step 12), 300 seeds pass: 100 at latency 1, 60 at
+latency 5, 60 with caches of 64 and 32 bytes at latency 3, 40 with the bimodal
+predictor at latency 2, 40 with no prediction, 128-byte caches and 1 MSHR at
+latency 9 (`make random WIDTH=2`). The first run failed 69 of them, all in
+tb_top: the counters stop before the cycle the end-of-program store commits,
+and at `WIDTH=2` an instruction can commit in that cycle ahead of it.
 
 With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
@@ -224,6 +231,7 @@ Every operation also checks that the result carries its own `prd` and
 
 ### free_list_tb: free physical registers
 
+Runs at `WIDTH` 1 and 2 (frees per cycle), as two testers side by side.
 Every cycle is checked against a model built from a plain queue and a log of
 allocations (no pointer arithmetic), which also fails if a register is handed
 out while still in use. Frees follow the rule the real core obeys: only
@@ -238,6 +246,12 @@ registers from instructions older than every unresolved branch are freed.
    own register.
 6. Nested checkpoints, restore beating an allocate, restore together with a free.
 7. 5000 random cycles of allocates, frees, saves, releases and restores.
+8. `WIDTH=2`: two frees in one cycle, and slot 1 alone, come back in slot order.
+9. From reset, 5000 random cycles driven as the core drives it: each commit
+   frees a register and pops the commit head (up to `WIDTH` a cycle), with
+   allocates, saves, restores and about 100 flushes. A flush must return every
+   allocation not yet committed, oldest first. (Sections 1-8 free without
+   popping, which no real commit does, so they never flush.)
 
 ### mul_tb: the pipelined multiplier
 
@@ -293,10 +307,16 @@ must be high only when idle or when the result leaves that cycle.
 
 ### rob_tb: reorder buffer
 
+Runs at `WIDTH` 1 and 2 (commits per cycle), as two testers side by side.
 Every cycle is checked against a model: a queue of entries, each remembering
-its tag (carried in `pc`), slot, store flag and done bit. An entry resolved as
-a branch must commit with the outcome it was resolved with (taken, target,
-mispredicted), which the predictor trains on.
+its tag (carried in `pc`), slot, kind (ALU, store, load, branch, jal, jalr),
+done bit and, for loads, whether the LSQ marked it violated. The model works
+out the commit group from the rules in rob.sv and checks `commit_valid`,
+`flush` and the `slot_*` outputs the counters use; separately, every group
+that commits is checked against the rules directly (in order, all done, one
+store, no load or store after a store, one branch or `jalr`, no violated
+load). An entry resolved as a branch must commit with the outcome it was
+resolved with (taken, target, mispredicted), which the predictor trains on.
 
 1. After reset: empty, nothing commits.
 2. Fill all 32 entries; the 33rd allocation is refused.
@@ -307,10 +327,20 @@ mispredicted), which the predictor trains on.
    younger entry and the next allocation reuses the slot after the branch;
    recovery beats an allocation; a branch whose slot has wrapped below the
    head's.
-6. 5000 random cycles of allocates, completions, stores and branches.
+6. Group rules: two stores, a store then a load, and any two of branch and
+   `jalr` take two cycles; ALU pairs, a load then a store, two loads, two
+   jals, a branch then a jal, a store then an ALU op or a branch take one at
+   `WIDTH=2` (two at 1).
+7. Violated load: at the head it flushes, commits nothing and refuses that
+   cycle's allocation, and the ROB works on afterwards; behind the head the
+   group stops before it and it flushes the next cycle.
+8. 20000 random cycles of every kind, completions, mispredictions and
+   violations; at `WIDTH=2` about 1800 cycles commit two, about 780 stop at a
+   group rule and about 40 at a violated load behind the head.
 
 ### rename_tb: register renaming and checkpoints
 
+Runs at `WIDTH` 1 and 2 (commits per cycle), as two testers side by side.
 Every cycle is checked against a model: a RAT, a retirement RAT, busy bits, a
 queue for the free list, the four checkpoints, and the in-flight instructions
 in order, whose `prd_old` is freed at commit. It also fails if a register is
@@ -341,7 +371,10 @@ a mispredict or flush cycle.
 9. Flush: the RAT comes from the retirement RAT, the free list restarts from
    the last commit, nothing is busy, every checkpoint is free.
 10. 20000 random cycles with out-of-order completion and resolution, in-order
-    commit, branches, jumps, mispredictions (about 800) and flushes.
+    commit, branches, jumps, mispredictions (about 800) and flushes. Up to
+    `WIDTH` commits a cycle; half the destinations are x1-x3, so at `WIDTH=2`
+    about 120 of the 1500 double commits write the same register, and the
+    retirement RAT must keep the younger (every flush checks it).
 
 ### issue_queue_tb: wakeup and select
 
@@ -390,6 +423,10 @@ keeps a golden memory, bytes updated as stores commit, and checks:
 - after a misprediction, `lq_tail` / `sq_tail` are back at the first dropped
   load / store, and no CDB packet comes for a dropped op
 - no deadlock: something commits at least every 300 cycles
+- `load_violation[1]`, the second-oldest load's bit (the LSQ is built with
+  `WIDTH=2`, though this ROB commits one op per cycle): when the oldest load
+  commits, the next cycle's `load_violation[0]` must equal it (about 3000
+  times a run, 80 of them set)
 
 1. Forwarding from a store still in the store queue: no memory read.
 2. A load under a byte store waits until the store is in memory.
@@ -407,7 +444,7 @@ keeps a golden memory, bytes updated as stores commit, and checks:
 9. Two random programs of 3000 ops (about 70 flushes and 110 mispredictions
    each), with a reset between. Memory latency 1 to 8: up to 5 reads in
    flight, about 330 answered out of order and 90 loads waiting for their
-   slot per program (121330 checks).
+   slot per program (124322 checks).
 
 ### icache_tb: instruction cache
 
@@ -481,9 +518,20 @@ fails. For example:
   lasting two cycles (10 bugs, all caught). Mispredictions: no input kill, a
   dropped branch still resolving, older uops killed, no wrap (4, all caught)
 - Free list: no lap bit, checkpoint ignoring the `jalr`'s allocation, restore
-  ignored (6, all caught)
+  ignored (6, all caught). Several frees a cycle: the tail moving once,
+  every free into the same slot, only slot 0 freeing, the commit head moving
+  once (4, all caught); a flush going back to the commit head after this
+  cycle's commits survived and cannot differ, since nothing commits in a
+  flush cycle
 - ROB: no lap-bit fix for a wrapped branch, a store committing early, `done`
-  not cleared on reuse (8, all caught)
+  not cleared on reuse (8, all caught). Commit groups: a load or a store
+  allowed after a store, a `jalr` after a branch, no group rules at all, the
+  violation bit of the oldest load used for every load, commits not a prefix,
+  the store rule only when the store commits, the head moving one, a flush
+  from any slot, an empty slot shown as holding an entry, every slot given
+  the head's branch outcome (12, all caught)
+- Retirement RAT with two commits: the older one winning, slot 0 only (2,
+  both caught)
 - Rename: no busy bypass, state changing while stalled, a branch's CDB packet
   waking a register (9, all caught). Checkpoints: RAT or free-list head not
   restored, younger checkpoints not freed, ages compared without the wrap, a
@@ -501,7 +549,16 @@ fails. For example:
   no id sent, the wrong slot freed by an answer, one read at a time (4, all
   caught); "an answer for a dropped load not ignored" survived and cannot
   differ, since a slot with its read out is never reused, so the check was
-  removed from the LSQ
+  removed from the LSQ. Commit `WIDTH`: every bit of `load_violation` taken
+  from the oldest load (caught); a bit set for a load that is not in the queue
+  survived and cannot matter, since the ROB only reads the bit of a load it
+  holds (the 1-wide guard was the same). The core with `WIDTH=2`, mem_order
+  plus 20 random seeds: one load leaving per cycle (10 of 20 seeds fail),
+  every slot's trace showing the store, every slot's trace reading slot 0's
+  register port, a load committing after a store (mem_order and 20 of 20
+  fail each); the oldest load's bit for all passed everything, as two loads
+  committing together with only the second violated is rare, which is why
+  lsq_tb checks the bit directly
 - Multiplier: `mulhsu` with the wrong operand signed, `mulhu` taking the low
   half, no sign extension, input taken during a CDB stall, a flush that keeps a
   stage, only two stages (11, all caught). Mispredictions: no kill at the

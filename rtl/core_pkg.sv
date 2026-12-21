@@ -234,9 +234,9 @@ package core_pkg;
     word_t mem_wdata;
   } commit_trace_t;
 
-  // Performance counters (perf_counters.sv). Each cycle goes into exactly one
-  // c_* bucket (what the commit slot did) and one d_* bucket (what the
-  // dispatch slot did), so each set adds up to cycles.
+  // Performance counters (perf_counters.sv). Each cycle goes WIDTH times into
+  // the c_* buckets (what each commit slot did) and once into a d_* bucket
+  // (what the dispatch slot did), so they add up to WIDTH x cycles and cycles.
   typedef logic [31:0] count_t;
 
   // Cache counters (soc_top -> tb_top)
@@ -256,8 +256,9 @@ package core_pkg;
     count_t rob_occ;              // sum over cycles of entries in the ROB
     // Commit slot
     count_t c_commit;             // an instruction committed
-    count_t c_flush;              // the head is a violated load: flushed
-    count_t c_empty;              // the ROB is empty
+    count_t c_flush;              // a violated load: flushed (now, or next cycle from the head)
+    count_t c_empty;              // the ROB has no more entries
+    count_t c_group;              // a group rule: one store, one branch trained, no load after a store
     count_t c_load, c_store;      // the head is waiting: for a load's value,
     count_t c_mul, c_div, c_alu;  // a store's address, or a result
     // Dispatch slot

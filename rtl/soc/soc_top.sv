@@ -24,14 +24,15 @@ module soc_top
   parameter int CACHES   = 0,            // 1: I-cache and D-cache in front of memory
   parameter int IC_BYTES = ICACHE_BYTES,
   parameter int DC_BYTES = DCACHE_BYTES,
-  parameter int MSHRS    = DCACHE_MSHRS  // D-cache misses at once (1: about blocking)
+  parameter int MSHRS    = DCACHE_MSHRS, // D-cache misses at once (1: about blocking)
+  parameter int WIDTH    = 1             // instructions committed per cycle
 )(
   input  logic          clk,
   input  logic          rst,
 
   output logic          halt,
   output word_t         exit_code,
-  output commit_trace_t trace,
+  output commit_trace_t [WIDTH-1:0] trace,  // slot 0 oldest
   output cache_stats_t  ic_stats,       // all zero without caches
   output cache_stats_t  dc_stats
 );
@@ -40,7 +41,7 @@ module soc_top
   logic      imem_req_ready, dmem_req_ready;
   mem_resp_t imem_resp, dmem_resp;
 
-  core_top #(.PRED(PRED)) u_core (
+  core_top #(.PRED(PRED), .WIDTH(WIDTH)) u_core (
     .clk            (clk),
     .rst            (rst),
     .imem_req       (imem_req),

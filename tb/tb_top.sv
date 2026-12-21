@@ -15,14 +15,15 @@
 //   CACHES              1: I-cache and D-cache in front of memory (make sim CACHES=1)
 //   IC_BYTES, DC_BYTES  their sizes (make sim CACHES=1 ICACHE=256 DCACHE=256)
 //   MSHRS               D-cache misses outstanding at once (make sim CACHES=1 MSHRS=1)
+//   WIDTH               instructions committed per cycle (make sim WIDTH=2)
 //
 // Trace line format (scripts/iss.py writes the same):
 //   <pc> <insn>[ x<rd>=<value>][ mem[<addr>]=<data>]
 //
 // At the end it prints the performance counters (rtl/perf_counters.sv) as they
 // were when the store to TOHOST committed, so they cover exactly the program:
-// where the commit slot and the dispatch slot went, as a share of the cycles,
-// and one "PERF key=value ..." line for scripts/perf_table.py.
+// where the commit slots (WIDTH per cycle) and the dispatch slot went, as a
+// share of the slots, and one "PERF key=value ..." line for scripts/perf_table.py.
 
 module tb_top
   import core_pkg::*;
@@ -32,14 +33,15 @@ module tb_top
   parameter int CACHES   = 0,
   parameter int IC_BYTES = core_pkg::ICACHE_BYTES,
   parameter int DC_BYTES = core_pkg::DCACHE_BYTES,
-  parameter int MSHRS    = core_pkg::DCACHE_MSHRS
+  parameter int MSHRS    = core_pkg::DCACHE_MSHRS,
+  parameter int WIDTH    = 1
 );
 
   logic          clk;
   logic          rst;
   logic          halt;
   word_t         exit_code;
-  commit_trace_t trace;
+  commit_trace_t [WIDTH-1:0] trace;
   cache_stats_t  ic_stats, dc_stats;
 
   initial begin
@@ -48,7 +50,7 @@ module tb_top
   end
 
   soc_top #(.MEM_LAT(MEM_LAT), .PRED(PRED), .CACHES(CACHES), .IC_BYTES(IC_BYTES),
-            .DC_BYTES(DC_BYTES), .MSHRS(MSHRS)) dut (
+            .DC_BYTES(DC_BYTES), .MSHRS(MSHRS), .WIDTH(WIDTH)) dut (
     .clk       (clk),
     .rst       (rst),
     .halt      (halt),
@@ -66,8 +68,13 @@ module tb_top
   perf_t  pf;             // the performance counters when the program ended
   cache_stats_t ics, dcs;  // ... and the caches'
   bit     ended;          // the store to TOHOST has committed: the program is over
-  logic   to_host;        // this commit is that store
-  assign to_host = trace.mem_we && trace.mem_addr == TOHOST_ADDR;
+  longint last_n;         // instructions that committed with it, before it (WIDTH > 1)
+  logic   to_host;        // it commits this cycle
+  always_comb begin
+    to_host = 1'b0;
+    for (int k = 0; k < WIDTH; k++)
+      if (trace[k].valid && trace[k].mem_we && trace[k].mem_addr == TOHOST_ADDR) to_host = 1'b1;
+  end
 
   initial begin
     rst      = 1'b1;
@@ -78,6 +85,7 @@ module tb_top
     ics      = '0;
     dcs      = '0;
     ended    = 1'b0;
+    last_n   = 0;
     if (!$value$plusargs("HEX=%s", hex_file))
       $fatal(1, "missing +HEX=<program.hex>");
     if (!$value$plusargs("MAX_CYCLES=%d", max_cycles))
@@ -97,30 +105,45 @@ module tb_top
     rst <= 1'b0;
   end
 
-  function automatic string pct(count_t n);
-    return $sformatf("%0.1f%%", pf.cycles == 0 ? 0.0 : 100.0 * real'(n) / real'(pf.cycles));
+  // Share of the dispatch slots (one per cycle) or of the commit slots (WIDTH)
+  function automatic string pct(count_t n, int per_cycle = 1);
+    real slots;
+    slots = real'(pf.cycles) * real'(per_cycle);
+    return $sformatf("%0.1f%%", slots == 0.0 ? 0.0 : 100.0 * real'(n) / slots);
+  endfunction
+  function automatic string cpct(count_t n);
+    return pct(n, WIDTH);
   endfunction
 
   task automatic report();
     count_t c_sum, d_sum;
     string  pred_name;
     pred_name = (PRED == PRED_NONE) ? "none" : (PRED == PRED_BIMODAL) ? "bimodal" : "tage";
-    c_sum = pf.c_commit + pf.c_flush + pf.c_empty + pf.c_load + pf.c_store + pf.c_mul + pf.c_div + pf.c_alu;
+    c_sum = pf.c_commit + pf.c_flush + pf.c_empty + pf.c_group + pf.c_load + pf.c_store + pf.c_mul +
+            pf.c_div + pf.c_alu;
     d_sum = pf.d_disp + pf.d_recover + pf.d_rob + pf.d_iq + pf.d_lq + pf.d_sq + pf.d_preg + pf.d_ckpt +
             pf.d_refill + pf.d_fetch;
-    if (pf.c_commit != count_t'(retired))
-      $fatal(1, "performance counters: %0d commits counted, %0d in the trace", pf.c_commit, retired);
-    if (c_sum != pf.cycles || d_sum != pf.cycles)
-      $fatal(1, "performance counters: commit slots add up to %0d, dispatch slots to %0d, cycles %0d",
-             c_sum, d_sum, pf.cycles);
+    // The counters stop before the cycle the store to TOHOST commits; the trace
+    // also has the instructions that committed in that cycle ahead of it.
+    if (longint'(pf.c_commit) + last_n != retired)
+      $fatal(1, "performance counters: %0d commits counted (+%0d in the last cycle), %0d in the trace",
+             pf.c_commit, last_n, retired);
+    if (c_sum != count_t'(WIDTH) * pf.cycles || d_sum != pf.cycles)
+      $fatal(1, "performance counters: commit slots add up to %0d, dispatch slots to %0d, cycles %0d, width %0d",
+             c_sum, d_sum, pf.cycles, WIDTH);
 
     $display("cycles=%0d retired=%0d IPC=%0.3f flushes=%0d branches=%0d mispredicts=%0d MPKI=%0.1f (memory latency %0d, predictor %s)",
              pf.cycles, retired, pf.cycles == 0 ? 0.0 : real'(retired) / real'(pf.cycles), pf.flushes,
              pf.branches, pf.mispredicts, retired == 0 ? 0.0 : 1000.0 * real'(pf.mispredicts) / real'(retired),
              MEM_LAT, pred_name);
-    $display("  commit slot:   commit %s, ROB empty %s, waiting for: load %s, store %s, mul %s, div %s, alu %s; flush %s",
-             pct(pf.c_commit), pct(pf.c_empty), pct(pf.c_load), pct(pf.c_store), pct(pf.c_mul),
-             pct(pf.c_div), pct(pf.c_alu), pct(pf.c_flush));
+    if (WIDTH == 1)
+      $display("  commit slot:   commit %s, ROB empty %s, waiting for: load %s, store %s, mul %s, div %s, alu %s; flush %s",
+               cpct(pf.c_commit), cpct(pf.c_empty), cpct(pf.c_load), cpct(pf.c_store), cpct(pf.c_mul),
+               cpct(pf.c_div), cpct(pf.c_alu), cpct(pf.c_flush));
+    else
+      $display("  commit slots (%0d per cycle): commit %s, ROB empty %s, waiting for: load %s, store %s, mul %s, div %s, alu %s; flush %s, group rule %s",
+               WIDTH, cpct(pf.c_commit), cpct(pf.c_empty), cpct(pf.c_load), cpct(pf.c_store), cpct(pf.c_mul),
+               cpct(pf.c_div), cpct(pf.c_alu), cpct(pf.c_flush), cpct(pf.c_group));
     $display("  dispatch slot: dispatch %s (%0d never committed), recovery %s, refill %s, fetch %s, full: ROB %s, IQ %s, LQ %s, SQ %s; no register %s, no checkpoint %s",
              pct(pf.d_disp), pf.d_disp - pf.c_commit, pct(pf.d_recover), pct(pf.d_refill), pct(pf.d_fetch),
              pct(pf.d_rob), pct(pf.d_iq), pct(pf.d_lq), pct(pf.d_sq), pct(pf.d_preg), pct(pf.d_ckpt));
@@ -132,10 +155,10 @@ module tb_top
                ics.accesses == 0 ? 0.0 : 100.0 * real'(ics.misses) / real'(ics.accesses),
                DC_BYTES, MSHRS, dcs.accesses, dcs.misses,
                dcs.accesses == 0 ? 0.0 : 100.0 * real'(dcs.misses) / real'(dcs.accesses), dcs.joins, dcs.writebacks);
-    $display("PERF lat=%0d pred=%0d caches=%0d mshrs=%0d ic_bytes=%0d dc_bytes=%0d ic_acc=%0d ic_miss=%0d dc_acc=%0d dc_miss=%0d dc_join=%0d dc_wb=%0d cycles=%0d retired=%0d loads=%0d stores=%0d branches=%0d mispredicts=%0d flushes=%0d rob_occ=%0d c_commit=%0d c_flush=%0d c_empty=%0d c_load=%0d c_store=%0d c_mul=%0d c_div=%0d c_alu=%0d d_disp=%0d d_recover=%0d d_rob=%0d d_iq=%0d d_lq=%0d d_sq=%0d d_preg=%0d d_ckpt=%0d d_refill=%0d d_fetch=%0d",
-             MEM_LAT, PRED, CACHES, MSHRS, IC_BYTES, DC_BYTES, ics.accesses, ics.misses, dcs.accesses, dcs.misses,
+    $display("PERF width=%0d lat=%0d pred=%0d caches=%0d mshrs=%0d ic_bytes=%0d dc_bytes=%0d ic_acc=%0d ic_miss=%0d dc_acc=%0d dc_miss=%0d dc_join=%0d dc_wb=%0d cycles=%0d retired=%0d loads=%0d stores=%0d branches=%0d mispredicts=%0d flushes=%0d rob_occ=%0d c_commit=%0d c_flush=%0d c_empty=%0d c_group=%0d c_load=%0d c_store=%0d c_mul=%0d c_div=%0d c_alu=%0d d_disp=%0d d_recover=%0d d_rob=%0d d_iq=%0d d_lq=%0d d_sq=%0d d_preg=%0d d_ckpt=%0d d_refill=%0d d_fetch=%0d",
+             WIDTH, MEM_LAT, PRED, CACHES, MSHRS, IC_BYTES, DC_BYTES, ics.accesses, ics.misses, dcs.accesses, dcs.misses,
              dcs.joins, dcs.writebacks, pf.cycles, retired, pf.loads, pf.stores, pf.branches, pf.mispredicts, pf.flushes,
-             pf.rob_occ, pf.c_commit, pf.c_flush, pf.c_empty, pf.c_load, pf.c_store, pf.c_mul, pf.c_div,
+             pf.rob_occ, pf.c_commit, pf.c_flush, pf.c_empty, pf.c_group, pf.c_load, pf.c_store, pf.c_mul, pf.c_div,
              pf.c_alu, pf.d_disp, pf.d_recover, pf.d_rob, pf.d_iq, pf.d_lq, pf.d_sq, pf.d_preg, pf.d_ckpt,
              pf.d_refill, pf.d_fetch);
   endtask
@@ -185,18 +208,28 @@ module tb_top
       // The store to TOHOST ends the program. It reaches memory (and raises
       // halt) a few cycles after it commits, so anything committing after it
       // is not part of the program, and it is not in the reference trace either.
-      if (trace.valid && to_host) ended <= 1'b1;
+      // Slots in program order; the ones after that store are not counted either.
+      if (to_host) ended <= 1'b1;
 
-      if (trace.valid && !ended && !to_host) begin
-        retired <= retired + 1;
-        if (trace_fd != 0) begin
-          $fwrite(trace_fd, "%08x %08x", trace.pc, trace.insn);
-          if (trace.rd_we && trace.rd != 0)
-            $fwrite(trace_fd, " x%0d=%08x", trace.rd, trace.rd_val);
-          if (trace.mem_we)
-            $fwrite(trace_fd, " mem[%08x]=%08x", trace.mem_addr, trace.mem_wdata);
-          $fwrite(trace_fd, "\n");
+      begin
+        automatic bit     done_now = ended;
+        automatic longint n = 0;
+        for (int k = 0; k < WIDTH; k++) begin
+          if (trace[k].valid && trace[k].mem_we && trace[k].mem_addr == TOHOST_ADDR) done_now = 1'b1;
+          if (trace[k].valid && !done_now) begin
+            n++;
+            if (trace_fd != 0) begin
+              $fwrite(trace_fd, "%08x %08x", trace[k].pc, trace[k].insn);
+              if (trace[k].rd_we && trace[k].rd != 0)
+                $fwrite(trace_fd, " x%0d=%08x", trace[k].rd, trace[k].rd_val);
+              if (trace[k].mem_we)
+                $fwrite(trace_fd, " mem[%08x]=%08x", trace[k].mem_addr, trace[k].mem_wdata);
+              $fwrite(trace_fd, "\n");
+            end
+          end
         end
+        retired <= retired + n;
+        if (to_host && !ended) last_n <= n;
       end
 
       if (halt) begin

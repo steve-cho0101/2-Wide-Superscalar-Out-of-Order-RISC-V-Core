@@ -1,7 +1,9 @@
 // free_list_tb.sv
 // Unit test for the free list. Run with: make unit UNIT=free_list
 //
-// Every cycle goes through step(), which drives the inputs, updates a model of
+// free_list_tester runs every test below on a free list that takes a given
+// number of frees per cycle; free_list_tb runs it at WIDTH 1 and 2. Every
+// cycle goes through step(), which drives the inputs, updates a model of
 // the free list, and checks can_alloc / alloc_preg against it. The model is a
 // plain queue plus a log of allocations, not a circular buffer, so it does not
 // share the DUT's pointer arithmetic. It also flags any register handed out
@@ -14,26 +16,39 @@
 //   5. A jalr that saves and allocates in one cycle keeps its own register
 //   6. Nested checkpoints; restore wins over an allocate; restore with a free
 //   7. 5000 random cycles of allocates, frees, saves, releases and restores
+//   8. WIDTH > 1: two frees in one cycle come back in slot order; slot 1 alone
+//   9. From reset, 5000 random cycles as the core drives it: each commit
+//      frees a register and pops the commit head (up to WIDTH a cycle), plus
+//      allocates, saves, restores and flushes. A flush returns every
+//      allocation not yet committed, oldest first.
 //
 // Frees follow the rule the real core obeys: only instructions older than
 // every unresolved branch commit, so only registers allocated before the
 // oldest live checkpoint (or at reset) are freed, and never more of them than
-// were allocated before that checkpoint.
+// were allocated before that checkpoint. Sections 1-8 free without popping
+// the commit head (as no real commit would), so they never flush; section 9
+// starts from reset and always pairs them.
 
-module free_list_tb;
+/* verilator lint_off DECLFILENAME */   // two modules in this file: the tester and the top
+module free_list_tester
   import core_pkg::*;
+#(
+  parameter int WIDTH = 1
+)(
+  input  logic clk,
+  output bit   finished,
+  output int   errors,
+  output int   checks
+);
 
-  logic clk, rst;
-  initial begin
-    clk = 1'b0;
-    forever #5 clk = ~clk;
-  end
+  logic              rst;
+  logic              alloc, can_alloc, ckpt_save, ckpt_restore, flush;
+  logic  [WIDTH-1:0] free_valid, commit_pop;
+  preg_t             alloc_preg;
+  preg_t [WIDTH-1:0] free_preg;
+  ckpt_id_t          ckpt_save_id, ckpt_restore_id;
 
-  logic     alloc, can_alloc, free_valid, ckpt_save, ckpt_restore;
-  preg_t    alloc_preg, free_preg;
-  ckpt_id_t ckpt_save_id, ckpt_restore_id;
-
-  free_list dut (
+  free_list #(.WIDTH(WIDTH)) dut (
     .clk             (clk),
     .rst             (rst),
     .alloc           (alloc),
@@ -41,19 +56,16 @@ module free_list_tb;
     .can_alloc       (can_alloc),
     .free_valid      (free_valid),
     .free_preg       (free_preg),
-    .commit_pop      (1'b0),
-    .flush           (1'b0),
+    .commit_pop      (commit_pop),
+    .flush           (flush),
     .ckpt_save       (ckpt_save),
     .ckpt_save_id    (ckpt_save_id),
     .ckpt_restore    (ckpt_restore),
     .ckpt_restore_id (ckpt_restore_id)
   );
 
-  int errors = 0;
-  int checks = 0;
-
   task automatic fail(string msg);
-    $display("FAIL %s", msg);
+    $display("FAIL [WIDTH=%0d] %s", WIDTH, msg);
     errors++;
   endtask
 
@@ -67,12 +79,14 @@ module free_list_tb;
   int ck_seq [NUM_CKPTS];         // alloc_log size when it was saved
   int ck_order [NUM_CKPTS];       // save order, to find younger checkpoints
   int save_count;
+  int n_cmt;                      // allocations committed (a prefix of alloc_log), section 9
 
   function automatic void model_reset();
     q.delete();
     alloc_log.delete();
     frees      = 0;
     save_count = 0;
+    n_cmt      = 0;
     for (int p = 0; p < NUM_PREGS; p++) begin
       in_use[p]  = (p < NUM_AREGS);
       reg_seq[p] = -1;
@@ -95,13 +109,24 @@ module free_list_tb;
            && frees < oldest_live_seq();
   endfunction
 
+  // Section 9: a register a committing instruction may free (its prd_old):
+  // in use, and mapped by a committed instruction or at reset
+  function automatic bit can_free_cmt(int p);
+    return p != 0 && in_use[p] && reg_seq[p] < n_cmt;
+  endfunction
+
   // ---- One cycle --------------------------------------------------------------
   int got_preg;                   // alloc_preg seen in the last step()
   bit had_free;
   bit got_valid;                  // the last step() actually allocated
 
+  // f / fr: slot 0 frees fr; fr2 >= 0: slot 1 frees fr2 (WIDTH > 1).
+  // commit: every slot that frees also pops the commit head (section 9).
+  // fl: flush.
   task automatic step(bit a, bit f = 0, int fr = 0,
-                      bit s = 0, int sid = 0, bit r = 0, int rid = 0);
+                      bit s = 0, int sid = 0, bit r = 0, int rid = 0,
+                      int fr2 = -1, bit commit = 0, bit fl = 0);
+    int frs [$];
     @(negedge clk);
 
     // Outputs show the state before this cycle's edge
@@ -112,9 +137,14 @@ module free_list_tb;
       fail($sformatf("alloc_preg=p%0d, expected p%0d", alloc_preg, q[0]));
     got_preg = int'(alloc_preg);
 
+    if (fr2 >= 0 && WIDTH < 2) fail("testbench bug: a second free at WIDTH 1");
     alloc           = a;
-    free_valid      = f;
-    free_preg       = preg_t'(fr);
+    free_valid      = '0;
+    free_preg       = '0;
+    if (f) begin free_valid[0] = 1'b1; free_preg[0] = preg_t'(fr); frs.push_back(fr); end
+    if (fr2 >= 0) begin free_valid[1 % WIDTH] = 1'b1; free_preg[1 % WIDTH] = preg_t'(fr2); frs.push_back(fr2); end
+    commit_pop      = commit ? free_valid : '0;
+    flush           = fl;
     ckpt_save       = s;
     ckpt_save_id    = ckpt_id_t'(sid);
     ckpt_restore    = r;
@@ -123,14 +153,24 @@ module free_list_tb;
     // What the next rising edge does. An allocate sees the list as it was
     // before this edge: a register freed in the same cycle is not yet available.
     had_free = (q.size() > 0);
-    if (f) begin
-      if (!can_free(fr)) fail($sformatf("testbench bug: p%0d cannot be freed now", fr));
-      in_use[fr] = 1'b0;
+    foreach (frs[i]) begin
+      if (commit ? !can_free_cmt(frs[i]) : !can_free(frs[i]))
+        fail($sformatf("testbench bug: p%0d cannot be freed now", frs[i]));
+      in_use[frs[i]] = 1'b0;
       frees++;
-      q.push_back(fr);
+      q.push_back(frs[i]);
     end
-    got_valid = a && had_free && !r;
-    if (r) begin                                    // restore wins over an allocate
+    if (commit) n_cmt += frs.size();
+    got_valid = a && had_free && !r && !fl;
+    if (fl) begin                                   // flush wins over everything
+      if (commit && frs.size() > 0) fail("testbench bug: a commit in a flush cycle");
+      for (int i = alloc_log.size() - 1; i >= n_cmt; i--) begin
+        in_use[alloc_log[i]] = 1'b0;
+        q.push_front(alloc_log[i]);
+      end
+      while (alloc_log.size() > n_cmt) void'(alloc_log.pop_back());
+      for (int k = 0; k < NUM_CKPTS; k++) live[k] = 1'b0;
+    end else if (r) begin                           // restore wins over an allocate
       for (int i = alloc_log.size() - 1; i >= ck_seq[rid]; i--) begin
         in_use[alloc_log[i]] = 1'b0;
         q.push_front(alloc_log[i]);
@@ -146,7 +186,7 @@ module free_list_tb;
       reg_seq[p] = alloc_log.size();
       alloc_log.push_back(p);
     end
-    if (s) begin                                    // after this cycle's allocation
+    if (s && !fl) begin                             // after this cycle's allocation
       live[sid]     = 1'b1;
       ck_seq[sid]   = alloc_log.size();
       ck_order[sid] = save_count++;
@@ -160,18 +200,25 @@ module free_list_tb;
   endtask
 
   int n_alloc, n_free, n_save, n_restore, n_empty;   // random section: what it exercised
+  int n_flush, n_pairs;
   int jalr_reg;
   int wrong [4];
   int r_fr, r_k;
   int cands [$];
 
-  initial begin
+  task automatic do_reset();
     rst = 1'b1;
-    {alloc, free_valid, ckpt_save, ckpt_restore} = '0;
+    {alloc, ckpt_save, ckpt_restore, flush} = '0;
+    free_valid = '0;  commit_pop = '0;
     free_preg = '0;  ckpt_save_id = '0;  ckpt_restore_id = '0;
     model_reset();
     repeat (2) @(negedge clk);
     rst = 1'b0;
+  endtask
+
+  initial begin
+    finished = 0;  errors = 0;  checks = 0;
+    do_reset();
 
     // ---- 1. After reset ---------------------------------------------------------
     for (int i = 0; i < NUM_PREGS - NUM_AREGS; i++) begin
@@ -278,14 +325,90 @@ module free_list_tb;
       n_empty   += int'(!had_free);
     end
     step(0);
+    $display("WIDTH=%0d random: %0d allocates, %0d frees, %0d saves, %0d restores, %0d cycles empty",
+             WIDTH, n_alloc, n_free, n_save, n_restore, n_empty);
 
-    if (errors == 0) begin
-      $display("random: %0d allocates, %0d frees, %0d saves, %0d restores, %0d cycles empty",
-               n_alloc, n_free, n_save, n_restore, n_empty);
-      $display("PASS (%0d checks)", checks);
+    // ---- 8. Two frees in one cycle ---------------------------------------------------
+    if (WIDTH > 1) begin
+      for (int k = 0; k < NUM_CKPTS; k++) live[k] = 1'b0;   // every branch resolved right
+      while (q.size() > 0) step(1);                 // empty, so the order is easy to see
+      cands.delete();
+      for (int p = 1; p < NUM_PREGS; p++) if (can_free(p)) cands.push_back(p);
+      if (cands.size() < 5 || frees + 5 > oldest_live_seq()) fail("testbench bug: section 8 has too few to free");
+      step(0, 1, cands[0], 0, 0, 0, 0, cands[1]);   // slot 0 and slot 1
+      step(0, 0, 0, 0, 0, 0, 0, cands[2]);          // slot 1 alone
+      step(0, 1, cands[3], 0, 0, 0, 0, cands[4]);
+      for (int i = 0; i < 5; i++) begin step(1); expect_got(cands[i], "two frees a cycle, in slot order"); end
+    end
+
+    // ---- 9. Commit and flush, from reset -----------------------------------------------
+    do_reset();
+    for (int cyc = 0; cyc < 5000 && errors < 10; cyc++) begin
+      bit a, s, r, fl, f;
+      int sid, rid, fr, fr2, nc, lim;
+      a = ($urandom_range(0, 2) != 0);
+      s = 0;  r = 0;  fl = 0;  f = 0;  sid = 0;  rid = 0;  fr = 0;  fr2 = -1;
+
+      if ($urandom_range(0, 49) == 0) fl = 1;
+      r_k = $urandom_range(0, NUM_CKPTS - 1);
+      if (!fl && live[r_k] && $urandom_range(0, 5) == 0) begin
+        if ($urandom_range(0, 1) == 1) begin r = 1; rid = r_k; end
+        else live[r_k] = 1'b0;
+      end
+      if (!fl && !r && $urandom_range(0, 4) == 0) begin
+        r_k = $urandom_range(0, NUM_CKPTS - 1);
+        if (!live[r_k]) begin s = 1; sid = r_k; end
+      end
+
+      // Commits: up to WIDTH of the allocations older than every unresolved branch
+      lim = oldest_live_seq() - n_cmt;
+      nc  = fl ? 0 : $urandom_range(0, WIDTH);
+      if (nc > lim) nc = lim;
+      cands.delete();
+      for (int p = 1; p < NUM_PREGS; p++) if (can_free_cmt(p)) cands.push_back(p);
+      cands.shuffle();
+      if (nc > cands.size()) nc = cands.size();
+      if (nc >= 1) begin f = 1; fr = cands[0]; end
+      if (nc >= 2) fr2 = cands[1];
+      if (nc == 1 && WIDTH > 1 && $urandom_range(0, 2) == 0) begin f = 0; fr2 = cands[0]; end   // slot 1 alone
+
+      step(a, f, fr, s, sid, r, rid, fr2, 1, fl);
+      n_flush += int'(fl);
+      n_pairs += int'(nc == 2);
+    end
+    step(0);
+    $display("WIDTH=%0d commit and flush: %0d flushes, %0d cycles with two commits, %0d committed allocations",
+             WIDTH, n_flush, n_pairs, n_cmt);
+    if (WIDTH > 1) begin
+      checks++;
+      if (n_pairs < 100 || n_flush < 50) fail("section 9: too few double commits or flushes");
+    end
+    finished = 1;
+  end
+
+endmodule
+/* verilator lint_on DECLFILENAME */
+
+module free_list_tb;
+  logic clk;
+  initial begin
+    clk = 1'b0;
+    forever #5 clk = ~clk;
+  end
+
+  bit done1, done2;
+  int err1, err2, chk1, chk2;
+
+  free_list_tester #(.WIDTH(1)) w1 (.clk(clk), .finished(done1), .errors(err1), .checks(chk1));
+  free_list_tester #(.WIDTH(2)) w2 (.clk(clk), .finished(done2), .errors(err2), .checks(chk2));
+
+  initial begin
+    wait (done1 && done2);
+    if (err1 + err2 == 0) begin
+      $display("PASS (%0d checks)", chk1 + chk2);
       $finish;
     end else begin
-      $fatal(1, "%0d failure(s) in %0d checks", errors, checks);
+      $fatal(1, "%0d failure(s) in %0d checks", err1 + err2, chk1 + chk2);
     end
   end
 

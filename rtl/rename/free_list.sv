@@ -2,10 +2,15 @@
 // FIFO of free physical registers. Starts holding registers NUM_AREGS..NUM_PREGS-1
 // (registers 0..31 hold the initial architectural state).
 //
+// Up to WIDTH registers come back per cycle (one per committing instruction
+// that writes rd); they go in at the tail in program order.
+//
 
 module free_list
   import core_pkg::*;
-(
+#(
+  parameter int WIDTH = 1                    // frees per cycle
+)(
   input  logic     clk,
   input  logic     rst,
 
@@ -13,12 +18,13 @@ module free_list
   output preg_t    alloc_preg,
   output logic     can_alloc,
 
-  input  logic     free_valid,
-  input  preg_t    free_preg,
+  // Bit k: commit slot k frees free_preg[k]. Any subset, kept in slot order.
+  input  logic  [WIDTH-1:0] free_valid,
+  input  preg_t [WIDTH-1:0] free_preg,
 
   // Commit-time recovery: a committed instruction that allocated moves the
   // commit head; a flush puts head back there (everything after is returned).
-  input  logic     commit_pop,
+  input  logic  [WIDTH-1:0] commit_pop,
   input  logic     flush,
 
   input  logic     ckpt_save,
@@ -47,6 +53,7 @@ module free_list
   assign do_alloc   = alloc && can_alloc;
 
   always_ff @(posedge clk) begin
+    logic [PTR_W:0] t, c;
     if (rst) begin
       for (int i = 0; i < DEPTH; i++)
         slots[i] <= preg_t'(NUM_AREGS + i);       // p32..p63 start free
@@ -54,21 +61,27 @@ module free_list
       cmt_head <= '0;
       tail     <= {1'b1, PTR_W'(0)};              // one lap ahead: full
     end else begin
-      // Free (commit): append at the tail
-      if (free_valid) begin
-        slots[tail[PTR_W-1:0]] <= free_preg;
-        tail <= tail + 1'b1;
-      end
+      // Free (commit): append at the tail, in slot order
+      t = tail;
+      for (int k = 0; k < WIDTH; k++)
+        if (free_valid[k]) begin
+          slots[t[PTR_W-1:0]] <= free_preg[k];
+          t = t + 1'b1;
+        end
+      tail <= t;
 
       // Allocations and commits are both in program order, so the k-th
       // committed allocation took the k-th register handed out.
-      if (commit_pop) cmt_head <= cmt_head + 1'b1;
+      c = cmt_head;
+      for (int k = 0; k < WIDTH; k++)
+        if (commit_pop[k]) c = c + 1'b1;
+      cmt_head <= c;
 
       // Allocate (rename), restore (misprediction) or flush. A flush or restore
       // wins: whatever is being renamed in that cycle is on the wrong path.
       // The registers between cmt_head and head are still in their slots: free
       // plus in-flight registers always number DEPTH, so the tail is exactly one
-      // lap ahead of cmt_head and only overwrites the slot of the instruction
+      // lap ahead of cmt_head and only overwrites the slots of the instructions
       // committing in that same cycle.
       if (flush) head <= cmt_head;
       else if (ckpt_restore) head <= saved_head[ckpt_restore_id];
