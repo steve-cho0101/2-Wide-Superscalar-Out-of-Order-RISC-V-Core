@@ -568,17 +568,27 @@ Where the slots go at latency 1 (% of the 2 x cycles slots; blank is zero):
 | `mem_order` | 62.4 | 8.4 | 16.6 | 12.6 |  |  |  |  |  |
 | `stream` | 74.8 | 0.1 | 0.1 | 18.7 |  |  |  | 4.3 | 2.1 |
 
-Fetch packets at latency 1 (tb_top counts every packet fetch keeps): how
-many hold two instructions, and why the others hold one:
+Fetch packets at latency 1. Each cycle, fetch gets at most one packet from
+memory: normally **2 instructions**, but only **1** when the first is a branch
+or jump (the next instruction may be somewhere else) or when the second would
+be in the next 16-byte cache line. The three percentages add up to 100%, and
+the average per packet is the most IPC fetch can supply:
 
-| Program | packets | two | one: branch or jump first | one: line end | instructions per packet |
-|---|---|---|---|---|---|
-| `sum` | 322 | 46.6% | 22.7% | 30.7% | 1.47 |
-| `bp_patterns` | 7900 | 76.7% | 15.5% | 7.8% | 1.77 |
-| `bp_sort` | 10461 | 62.1% | 30.6% | 7.3% | 1.62 |
-| `isa_edge` | 120 | 55.8% | 28.3% | 15.8% | 1.56 |
-| `mem_order` | 158 | 69.6% | 24.1% | 6.3% | 1.70 |
-| `stream` | 17973 | 60.0% | 25.7% | 14.3% | 1.60 |
+| Program | Packets | 2 instructions | 1: branch or jump | 1: cache line ends | Average per packet (IPC limit) | Actual IPC |
+|---|---|---|---|---|---|---|
+| `sum` | 322 | 46.6% | 22.7% | 30.7% | 1.47 | 1.317 |
+| `bp_patterns` | 7900 | 76.7% | 15.5% | 7.8% | 1.77 | 1.519 |
+| `bp_sort` | 10461 | 62.1% | 30.6% | 7.3% | 1.62 | 1.353 |
+| `isa_edge` | 120 | 55.8% | 28.3% | 15.8% | 1.56 | 0.465 |
+| `mem_order` | 158 | 69.6% | 24.1% | 6.3% | 1.70 | 0.611 |
+| `stream` | 17973 | 60.0% | 25.7% | 14.3% | 1.60 | 1.493 |
+
+Example: in `bp_sort`, 62% of packets are full, 31% stop at a branch and 7%
+at a line end, so a packet averages 1.62 instructions, and the program runs
+at 1.353. Only the second instruction of a packet can be a branch, so a loop
+ending in `addi` + `bne` still fetches full packets. `isa_edge` and
+`mem_order` are far below their limit because of the divider and of flushes,
+not fetch.
 
 Window sizes at 2-wide (`ROB 64` also has 96 physical registers, so the
 free list keeps up; all other programs and latency 20 with caches came out

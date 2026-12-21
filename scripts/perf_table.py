@@ -155,15 +155,17 @@ def main() -> None:
         print(table(["Program"] + [n for _, n in dispatch], rows))
 
     if a.width > 1:
-        print("\nFetch packets (latency 1, TAGE): % of two instructions; of one, after a branch or jump, "
-              "or at a line end\n")
+        print("\nFetch packets (latency 1, TAGE). Each cycle fetch gets at most one packet: 2 instructions,\n"
+              "or only 1 when the first is a branch or jump, or the second is in the next cache line.\n"
+              "The average per packet is the most IPC fetch can supply.\n")
         rows = []
         for t in a.tests:
             p = get(t, 1, 2, 0)
-            rows.append([t, p["f_pkt"], pct(p["f_two"], p["f_pkt"]), pct(p["f_ctrl"], p["f_pkt"]),
-                         pct(p["f_line"], p["f_pkt"]), f"{(p['f_pkt'] + p['f_two']) / p['f_pkt']:.2f}"])
-        print(table(["Program", "packets", "two", "one: jump", "one: line end",
-                     "instructions per packet"], rows))
+            rows.append([t, p["f_pkt"], pct(p["f_two"], p["f_pkt"]) + "%", pct(p["f_ctrl"], p["f_pkt"]) + "%",
+                         pct(p["f_line"], p["f_pkt"]) + "%", f"{(p['f_pkt'] + p['f_two']) / p['f_pkt']:.2f}",
+                         ipc(p)])
+        print(table(["Program", "Packets", "2 instructions", "1: branch or jump", "1: cache line ends",
+                     "Average per packet (IPC limit)", "Actual IPC"], rows))
 
 
 if __name__ == "__main__":
