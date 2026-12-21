@@ -4,31 +4,6 @@ Decisions and surprises, newest first. Each entry: the problem, the options,
 what was chosen and why, and what came of it. Step numbers refer to the
 [build steps](spec.md#build-steps).
 
-## At a glance
-
-| Step | Decision | Main result |
-|---|---|---|
-| 16 | [2-wide is the default; window unchanged](#2-wide-is-the-default-the-window-stays-as-it-is) | 1.41–1.53x IPC for 1.31x cells; fetch, not the window, is the limit |
-| 15 | [Fetch two words per request; a packet ends at a jump](#fetch-two-instructions-per-request-a-packet-ending-at-a-jump) | IPC passes 1 (up to 1.519) |
-| 14 | [Rename and dispatch as an in-order prefix](#rename-and-dispatch-width-per-cycle-as-an-in-order-prefix) | Correct at 2-wide; IPC waits on fetch |
-| 13 | [Two ALUs, ALU picked by ROB index](#width-alus-and-cdbs-the-alu-picked-by-rob-index) | No second select needed |
-| 12 | [Commit two per cycle, with three group rules](#commit-width-per-cycle-with-three-group-rules) | Group rules cost 0–3% of slots |
-| 11 | [Issue queue select as a tree](#issue-queue-select-as-a-tree) | Critical path 338 → 140 levels, same IPC |
-| 11 | [Yosys to generic gates; SRAM as a what-if](#synthesis-with-yosys-to-generic-gates-sram-as-a-what-if) | Found the select chain; TAGE is half the core |
-| 10 | [Non-blocking D-cache; reads carry an id](#non-blocking-d-cache-with-mshrs-memory-reads-carry-an-id) | `stream` 0.620 → 0.956 IPC at latency 20 |
-| 9 | [Blocking direct-mapped caches](#blocking-direct-mapped-caches-compared-at-the-same-memory-latency) | `bp_patterns` 0.050 → 0.972 IPC at latency 20 |
-| 8 | [Counters count slots, not events](#performance-counters-count-slots-not-events) | Every cycle has exactly one cause |
-| 6 | [TAGE, trained at commit](#tage-for-branch-direction-trained-at-commit) | `bp_patterns` 65.5 → 1.2 mispredictions / 1000 |
-| 6 | [Predict from the instruction (predecode)](#fetch-predicts-from-the-instruction-itself-the-btb-holds-jalr-targets-only) | No BTB misses for direct branches |
-| 6 | [Checkpoints, kill by age](#misprediction-recovery-rat-checkpoints-wrong-path-uops-killed-by-age) | One-cycle recovery |
-| 7 | [Iterative divider](#divider-is-iterative-one-quotient-bit-per-cycle) | 33 cycles, corner cases for free |
-| 7 | [3-stage multiplier](#multiplier-is-a-3-stage-pipeline) | One per cycle, far from the critical path |
-| 5 | [Speculative load bypassing](#speculative-load-bypassing-with-a-flush-from-the-load-at-commit) | Flush from the load at commit |
-| 4 | [Round-robin CDB arbiter](#cdb-arbiter-uses-round-robin) | No unit starves |
-| 4 | [Free list restores only its head](#free-list-recovers-from-a-misprediction-by-restoring-only-its-head) | 6 bits per checkpoint |
-| 4 | [PRF bypasses the CDB](#register-file-bypasses-the-cdb-value-to-its-read-ports) | Back-to-back dependent ops, no area cost |
-| 3 | [Variable-latency memory interface](#variable-latency-memory-interface-caches-planned) | Caches went in without rewriting fetch or the LSQ |
-
 ---
 
 ## 2-wide is the default; the window stays as it is
