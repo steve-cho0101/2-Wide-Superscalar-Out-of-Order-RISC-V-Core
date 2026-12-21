@@ -36,7 +36,7 @@ All in `rtl/core_pkg.sv`.
 | Width | `WIDTH=2` (default), 1 | Instructions fetched, decoded, renamed, dispatched and committed per cycle, ALUs and CDBs (see [Superscalar](#superscalar)) |
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
-| Issue queue | 16 entries, unified | Oldest-ready select as a tree, 60 gate levels (see [Synthesis](#synthesis)); splitting per unit not needed for timing |
+| Issue queue | 16 entries, unified | Oldest-ready select as a tree, one per unit, 57 gate levels (see [Synthesis](#synthesis)); splitting per unit not needed for timing |
 | Load / store queue | 8 + 8 | Committed stores stay in the store queue until they drain to memory; up to 8 loads reading memory at once (the slot is the read's id) |
 | Branch checkpoints | 4 | Rename stalls when all are in use |
 | Branch predictor | TAGE (default), bimodal, or none | `PRED=2/1/0`; compared in [Branch prediction](#branch-prediction) |
@@ -58,7 +58,10 @@ All in `rtl/core_pkg.sv`.
 ## Interfaces
 
 Payload types (`fetch_pkt_t`, `decoded_t`, `uop_t`, `cdb_t`, `br_resolve_t`,
-`mem_req_t`, `mem_resp_t`, `commit_trace_t`) are defined in `core_pkg.sv`.
+`mem_req_t`, `mem_resp_t`, `imem_resp_t`, `commit_trace_t`) are defined in
+`core_pkg.sv`. Stages that are `WIDTH` wide pass `WIDTH` of them, slot 0
+oldest, with a valid and a ready per slot; slot k goes only if slot k-1
+does.
 
 Stage-to-stage handshake: `valid` from the producer, `ready` from the consumer,
 transfer when both are high. A stage must not make `valid` depend on `ready`.
@@ -72,7 +75,7 @@ transfer when both are high. A stage must not make `valid` depend on `ready`.
 | ROB → LSQ | `commit_store`, `commit_loads` | A store becomes completed (it drains to memory later; at most one per cycle); that many loads leave the load queue |
 | LSQ → ROB | `load_violation[WIDTH]` | Bit j: the j-th oldest load read a stale value. It does not commit: at the ROB head the ROB raises `flush`, further back the commit group stops before it |
 | ROB → everyone | `flush` | Drop everything not committed; rename copies the retirement RAT; fetch restarts at the load |
-| Fetch → memory, LSQ → memory | `mem_req_t` / `req_ready` / `mem_resp_t` | See [Memory interface](#memory-interface) |
+| Fetch → memory, LSQ → memory | `mem_req_t` / `req_ready` / `imem_resp_t` (fetch), `mem_resp_t` (LSQ) | See [Memory interface](#memory-interface) |
 
 ## Memory interface
 
@@ -83,7 +86,9 @@ caches can be inserted later without changing them:
   accepted on a cycle where `req.valid && req_ready`. `req_ready` may depend on the
   request (the D-cache takes a hit while it refuses a miss).
 - Every read gets exactly one response (`mem_resp_t`: data and the read's id) some
-  cycles later. Responses may come back **in any order**; the id says which read
+  cycles later. The instruction port answers with two words (`imem_resp_t`):
+  the one asked for and the next, or 0 for a second word past the end of the
+  RAM or, from the I-cache, past the end of the line. Responses may come back **in any order**; the id says which read
   it answers. A requester keeps the ids of its reads in flight distinct
   (`MEM_ID_W` = 3 bits, so 8 at most). Writes get no response.
 - The number of cycles is **not fixed**: without caches it is `MEM_LATENCY`; with
@@ -103,11 +108,13 @@ With `CACHES=1`, soc_top puts an I-cache in front of fetch and a D-cache in
 front of the LSQ, and main memory becomes `line_mem`, which moves a 16-byte
 line per request. Memory latency (`MEM_LATENCY`) is the same with and without
 caches, so the two can be compared directly. Fetch and the LSQ see the same
-word interface either way: a hit simply answers the next cycle.
+interface either way (two words for fetch, one for the LSQ): a hit simply
+answers the next cycle.
 
 1. **I-cache** (`rtl/cache/icache.sv`): direct-mapped, blocking. On a miss
-   `req_ready` goes low, the line is read, and the instruction comes back the
-   cycle after it arrives. Nothing writes code (no self-modifying code; no
+   `req_ready` goes low, the line is read, and the two words come back the
+   cycle after it arrives. A hit answers the next cycle, so fetch gets one
+   packet per cycle. Nothing writes code (no self-modifying code; no
    `fence.i`), so the I-cache never sees stores.
 2. **D-cache** (`rtl/cache/dcache.sv`): direct-mapped, non-blocking,
    write-back, write-allocate, a dirty bit per line. Addresses outside the RAM
@@ -142,8 +149,11 @@ joins meanwhile.
 
 ## Branch prediction
 
-Fetch has one request in flight and sends the next one in the cycle an
-instruction arrives, so it predicts from the instruction itself (predecode):
+Fetch has one request in flight and sends the next one in the cycle a packet
+arrives (up to two instructions; a packet ends after a branch or jump, see
+[Superscalar](#superscalar)), so it predicts from the packet's last
+instruction itself (predecode); the one before it, if any, is never a control
+instruction and goes on to pc + 4:
 
 - conditional branch: direction from the predictor, target pc + imm
 - `jal`: taken, target pc + imm
@@ -445,6 +455,8 @@ What this shows:
   by age (ROB index minus the ROB head), in that same cycle; the ROB tail moves
   back to just after the branch; fetch restarts at the correct PC. Nothing is
   dispatched in that cycle. A correct prediction only frees the checkpoint.
+  A branch or jump ends its rename group, so a checkpoint is never taken in
+  the middle of one, and branches resolve on ALU 0 only: one per cycle.
   Killing by age rather than a per-uop branch mask means a correct prediction
   touches nothing else (see the design log).
 - **Load-ordering violation**: recovered at commit. The violated load does not
@@ -474,8 +486,12 @@ and an IPC comparison with the conservative version.
 1. **Reference model**: `scripts/iss.py`, an in-order RV32IM simulator.
 2. **Commit-trace comparison**: the core and the model write one line per retired
    instruction (`pc insn [x<rd>=value] [mem[addr]=data]`); `make check` compares them.
-3. **Unit tests**: `tb/unit/<block>_tb.sv` for blocks with tricky corners
-   (ALU, divider, free list, LSQ).
+3. **Unit tests**: `tb/unit/<block>_tb.sv`, 16 of them (`make unit
+   UNIT=<block>`, one at a time): fetch, decode, bpred, rename,
+   free list, issue queue, CDB arbiter, register file, ALU, multiplier,
+   divider, LSQ, ROB, I-cache, D-cache and the memory model, each against a
+   model. The blocks that change with `WIDTH` are tested at 1 and 2. See
+   [tb/README.md](../tb/README.md).
 4. **Programs**: hand-written assembly for specific hazards, C programs for
    coverage, then randomly generated programs (`scripts/gen_random.py`; `make random N=100`).
 5. **Performance counters**: where each cycle's commit and dispatch slots went,

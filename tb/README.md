@@ -61,7 +61,8 @@ bimodal predictor, caches and 1 MSHR at latency 5. With fetch two wide (step
 (`make random` runs it; `WIDTH=1` for the scalar core), and 40 more seeds
 pass with the defaults.
 
-With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
+Before the superscalar steps (1-wide), with TAGE, 200 seeds at memory
+latency 1 and 60 at latency 5 passed; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
 PRED=1`). With caches (`CACHES=1`), 230 passed with the blocking D-cache: 100 at
 latency 3 with a 64-byte I-cache and 32-byte D-cache, 60 at latency 20 with

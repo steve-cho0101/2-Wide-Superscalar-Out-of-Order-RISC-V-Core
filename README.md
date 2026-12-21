@@ -18,7 +18,7 @@ available) on the longer programs, for 1.3 times the cells. See
 
 ## Design
 
-![Block diagram of the processor](docs/processor-diagram.svg?v=2)
+![Block diagram of the processor](docs/processor-diagram.svg?v=3)
 
 Instructions are fetched, decoded and renamed in order, wait in the issue queue until
 their operands are ready, execute out of order, and broadcast results on the common
@@ -69,7 +69,10 @@ sw/
 scripts/
   iss.py             reference model (in-order RV32IM simulator)
   compare_trace.py   compares core and reference traces
+  gen_random.py      random test programs from a seed
+  run_random.py      runs a range of random programs (make random)
   perf_table.py      IPC and stall tables over programs, latencies, predictors
+  synth.py           Yosys synthesis: cells, SRAM bits, longest path per block
   bin2hex.py         program image for $readmemh
 docs/                spec, design log, ISA reference, block diagram
 ```
@@ -86,7 +89,8 @@ make check TEST=sum MEM_LATENCY=30   # same, with 30-cycle memory
 make check TEST=sum MEM_LATENCY=30 CACHES=1   # ... with the I-cache and D-cache in front
 make iss   TEST=smoke   # run it on the reference model
 make check TEST=smoke   # both, then compare the traces
-make test               # check every program
+make test               # check every program (2-wide; add WIDTH=1 for the scalar core)
+make random N=100       # 100 random programs vs. the reference model
 make unit  UNIT=alu     # unit test
 make perf               # IPC, cache and stall tables (predictors; latency 1-50, with and without caches; WIDTH=1 for 1-wide)
 make synth              # Yosys: cells, SRAM bits and longest path per block, 1-wide vs 2-wide (needs yosys and sv2v)

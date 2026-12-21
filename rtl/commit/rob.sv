@@ -17,7 +17,10 @@
 // TODO
 //   [x] ROB_DEPTH-entry circular buffer with head (commit) and tail (allocate)
 //   [ ] store only the fields commit needs (rd, prd, prd_old, is_store, pc/insn for the trace)
-//       -> stores the whole uop_t for now; trim at step 11 once Yosys shows the size
+//       -> stores the whole uop_t. At WIDTH = 1 its arrays count as SRAM; at 2
+//       (two writes, two reads per cycle) they are flip-flops, 41K cells, most
+//       of what the second lane costs (docs/spec.md, Synthesis)
+//   [ ] bank the arrays by ROB index (even / odd), one port of each per bank
 //   [x] complete: set done for cdb.rob_idx (stores and branches also send a CDB packet)
 //   [x] commit the head when done; for a store, only when store_commit_ready
 //   [x] misprediction: move the tail back to just after the branch (br.rob_idx)

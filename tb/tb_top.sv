@@ -113,7 +113,7 @@ module tb_top
     rst <= 1'b0;
   end
 
-  // Share of the dispatch slots (one per cycle) or of the commit slots (WIDTH)
+  // Share of the commit or dispatch slots: WIDTH of each per cycle
   function automatic string pct(count_t n, int per_cycle = 1);
     real slots;
     slots = real'(pf.cycles) * real'(per_cycle);

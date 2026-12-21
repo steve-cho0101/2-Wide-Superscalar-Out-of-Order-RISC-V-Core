@@ -9,8 +9,9 @@
 //       name the same register in a cycle (two different instructions)
 //   [x] decide whether a read in the same cycle as the write sees the new value
 //       -> yes: the CDB value is bypassed to the read ports
-//   [ ] 2*NUM_FUS read ports make this a large flop array with wide muxes;
-//       check its size in Yosys and note it in docs/design-log.md
+//   [x] 2*NUM_FUS read ports make this a large flop array with wide muxes;
+//       check its size in Yosys -> 32K cells with 9 read ports and 1 write
+//       (1-wide), 43K with 12 and 2 (2-wide); docs/spec.md, Synthesis
 
 module prf
   import core_pkg::*;

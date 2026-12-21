@@ -6,9 +6,9 @@
 // line (0 past the line's end; core_pkg::imem_resp_t). Toward main memory it
 // reads whole lines.
 //
-//   hit:   the instruction comes back the next cycle, so fetch (one request in
-//          flight) still gets one instruction per cycle
-//   miss:  req_ready goes low, the line is read, then the instruction comes
+//   hit:   the two words come back the next cycle, so fetch (one request in
+//          flight) gets one packet, up to two instructions, per cycle
+//   miss:  req_ready goes low, the line is read, then the two words come
 //          back and req_ready goes high again
 //   outside the RAM: answers 0 the next cycle
 //

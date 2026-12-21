@@ -12,10 +12,10 @@
     </pattern>
     <style>
       .box    { fill: #fff; stroke: #111; stroke-width: 1.2; }
-      .plan   { fill: #fff; stroke: #111; stroke-width: 1; stroke-dasharray: 2 2; }
       .mem    { fill: #f2f2f2; }
       .title  { font-size: 16px; fill: #111; text-anchor: middle; }
       .legend { font-size: 13px; fill: #111; font-style: italic; }
+      .unit   { font-size: 14px; fill: #111; text-anchor: middle; }
       .wire   { fill: none; stroke: #111; stroke-width: 1; marker-end: url(#arrow); }
       .both   { marker-start: url(#arrow); }
       .commit { fill: none; stroke: #111; stroke-width: 2.4; marker-end: url(#arrow-thick); }
@@ -34,7 +34,7 @@
   <rect class="box front" x="290" y="40" width="200" height="56"/>
   <text class="title" x="390" y="73">Fetch</text>
 
-  <rect class="plan" x="560" y="40" width="80" height="56"/>
+  <rect class="box" x="560" y="40" width="80" height="56"/>
   <text class="title" x="600" y="73">I-cache</text>
 
   <rect class="box mem" x="680" y="40" width="80" height="56"/>
@@ -113,42 +113,51 @@
     <rect class="full-e" x="446" y="480" width="12" height="10"/>
   </g>
 
-  <rect class="plan" x="560" y="452" width="80" height="48"/>
+  <rect class="box" x="560" y="452" width="80" height="48"/>
   <text class="title" x="600" y="481">D-cache</text>
 
   <rect class="box mem" x="680" y="452" width="80" height="48"/>
   <text class="title" x="720" y="481">Memory</text>
 
-  <rect class="box exec" x="290" y="540" width="60" height="52"/>
-  <text class="title" x="320" y="571">ALU</text>
-  <rect class="box exec" x="360" y="540" width="60" height="52"/>
-  <text class="title" x="390" y="571">MUL</text>
-  <rect class="box exec" x="430" y="540" width="60" height="52"/>
-  <text class="title" x="460" y="571">DIV</text>
+  <rect class="box exec" x="282" y="540" width="52" height="52"/>
+  <text class="unit" x="308" y="571">ALU 0</text>
+  <rect class="box exec" x="338" y="540" width="52" height="52"/>
+  <text class="unit" x="364" y="571">ALU 1</text>
+  <rect class="box exec" x="394" y="540" width="48" height="52"/>
+  <text class="unit" x="418" y="571">MUL</text>
+  <rect class="box exec" x="446" y="540" width="48" height="52"/>
+  <text class="unit" x="470" y="571">DIV</text>
 
   <!-- Common data bus -->
+  <rect x="46" y="634" width="750" height="24" fill="#fff" stroke="#111" stroke-width="2"/>
   <rect x="40" y="628" width="750" height="24" fill="#fff" stroke="#111" stroke-width="2"/>
-  <text x="415" y="645" font-size="15" fill="#111" text-anchor="middle" font-variant="small-caps">Common data bus</text>
+  <text x="415" y="645" font-size="15" fill="#111" text-anchor="middle" font-variant="small-caps">Common data buses (2)</text>
 
   <!-- ===================== Wires ===================== -->
   <!-- front end -->
   <path class="wire both" d="M232,68 H288"/>
   <path class="wire both" d="M492,68 H558"/>
   <path class="wire both" d="M642,68 H678"/>
-  <path class="wire" d="M390,96 V134"/>
-  <path class="wire" d="M390,184 V222"/>
+  <path class="wire" d="M384,96 V134"/>
+  <path class="wire" d="M396,96 V134"/>
+  <path class="wire" d="M384,184 V222"/>
+  <path class="wire" d="M396,184 V222"/>
 
   <!-- dispatch to ROB, issue queue, LSQ -->
-  <path fill="none" stroke="#111" stroke-width="1" d="M390,288 V318 M135,318 H660"/>
-  <path class="wire" d="M135,318 V346"/>
-  <path class="wire" d="M390,318 V346"/>
-  <path class="wire" d="M660,318 V346"/>
+  <path fill="none" stroke="#111" stroke-width="1" d="M384,288 V318 M396,288 V318 M129,318 H666"/>
+  <path class="wire" d="M129,318 V346"/>
+  <path class="wire" d="M141,318 V346"/>
+  <path class="wire" d="M384,318 V346"/>
+  <path class="wire" d="M396,318 V346"/>
+  <path class="wire" d="M654,318 V346"/>
+  <path class="wire" d="M666,318 V346"/>
 
   <!-- issue, register read, execute -->
   <path class="wire" d="M390,412 V450"/>
-  <path class="wire" d="M320,500 V538"/>
-  <path class="wire" d="M390,500 V538"/>
-  <path class="wire" d="M460,500 V538"/>
+  <path class="wire" d="M308,500 V538"/>
+  <path class="wire" d="M364,500 V538"/>
+  <path class="wire" d="M418,500 V538"/>
+  <path class="wire" d="M470,500 V538"/>
   <path class="wire" d="M490,476 H530 V380 H558"/>
 
   <!-- memory side of the LSQ -->
@@ -156,18 +165,20 @@
   <path class="wire both" d="M642,476 H678"/>
 
   <!-- results onto the CDB, CDB to the ROB -->
-  <path class="wire" d="M320,592 V626"/>
-  <path class="wire" d="M390,592 V626"/>
-  <path class="wire" d="M460,592 V626"/>
+  <path class="wire" d="M308,592 V626"/>
+  <path class="wire" d="M364,592 V626"/>
+  <path class="wire" d="M418,592 V626"/>
+  <path class="wire" d="M470,592 V626"/>
   <path class="wire" d="M760,380 H780 V626"/>
   <path class="wire" d="M135,628 V554"/>
 
   <!-- commit (green): free old register, release stores -->
-  <path class="commit" d="M170,348 V272 H288"/>
+  <path class="commit" d="M158,348 V282 H288"/>
+  <path class="commit" d="M172,348 V268 H288"/>
   <path class="commit" d="M190,436 H545 V400 H558"/>
 
   <!-- branch recovery (red) -->
-  <path class="flush" d="M290,566 H15 V20 H390 V38"/>
+  <path class="flush" d="M282,566 H15 V20 H390 V38"/>
   <path class="flush" d="M15,256 H288"/>
 
   <!-- ===================== Legend ===================== -->
@@ -178,9 +189,7 @@
     <text class="legend" x="182" y="4">commit</text>
     <path class="flush"  d="M265,0 H299"/>
     <text class="legend" x="307" y="4">branch misprediction recovery</text>
-    <rect class="plan" x="510" y="-8" width="30" height="16" />
-    <text class="legend" x="548" y="4">planned</text>
-    <rect class="full-b" x="615" y="-8" width="12" height="16"/>
-    <text class="legend" x="635" y="4">occupied entry</text>
+    <rect class="full-b" x="530" y="-8" width="12" height="16"/>
+    <text class="legend" x="550" y="4">occupied entry</text>
   </g>
 </svg>
