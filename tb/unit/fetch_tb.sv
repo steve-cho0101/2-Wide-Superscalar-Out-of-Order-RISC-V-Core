@@ -2,6 +2,10 @@
 // Unit test for fetch: requests, the queue to decode, and prediction. Run with:
 // make unit UNIT=fetch
 //
+// fetch_tester runs every test below on a fetch that offers a given number
+// of queued instructions to decode per cycle; fetch_tb runs it at WIDTH 1 and
+// 2. At WIDTH 2 decode takes slot 1 too about half the times it takes slot 0.
+//
 // The testbench plays everything around fetch:
 //   - memory: answers each accepted request after a random latency, and is not
 //     always ready to accept one
@@ -25,7 +29,9 @@
 //     goes out in a redirect cycle; at most one is in flight
 //   - the lookup is for the arriving instruction, with the right history
 //   - each packet to decode is the next expected one: PC, instruction,
-//     prediction (taken, and the target if taken), history and stack pointer
+//     prediction (taken, and the target if taken), history and stack pointer;
+//     slot 1's is the one after it; out_valid[k] is set exactly when k + 1
+//     instructions are queued
 //   - a packet that decode does not take stays the same next cycle
 //   - fetch never goes 100 cycles without delivering anything (no deadlock)
 //
@@ -41,29 +47,37 @@
 //   5. A redirect at every point of a request: before, while it is in flight,
 //      the cycle its answer arrives, with a full queue. The old answer is dropped
 //   6. 5000 random cycles, with a reset in the middle
+//   7. 3000 random cycles with decode often stalled, then taking every slot
+//      it is offered: the queue fills, and at WIDTH 2 pairs go out
 //
 // Inputs change on the falling edge; outputs are checked just after, before
 // the rising edge.
 
-module fetch_tb;
+/* verilator lint_off DECLFILENAME */   // two modules in this file: the tester and the top
+module fetch_tester
   import core_pkg::*;
+#(
+  parameter int WIDTH = 1
+)(
+  input  logic clk,
+  output bit   finished,
+  output int   errors,
+  output int   checks
+);
 
-  logic clk, rst;
-  initial begin
-    clk = 1'b0;
-    forever #5 clk = ~clk;
-  end
+  logic rst;
 
-  logic       redirect_valid, imem_req_ready, out_valid, out_ready;
+  logic       redirect_valid, imem_req_ready;
+  logic       [WIDTH-1:0] out_valid, out_ready;
   logic       bp_taken, bp_btb_hit;
   word_t      redirect_pc, bp_pc, bp_btb_target;
   ghr_t       redirect_ghr, bp_ghr;
   ras_ptr_t   redirect_ras_ptr;
   mem_req_t   imem_req;
   mem_resp_t  imem_resp;
-  fetch_pkt_t out;
+  fetch_pkt_t [WIDTH-1:0] out;
 
-  fetch #(.PRED(PRED_TAGE)) dut (
+  fetch #(.PRED(PRED_TAGE), .WIDTH(WIDTH)) dut (
     .clk              (clk),
     .rst              (rst),
     .redirect_valid   (redirect_valid),
@@ -83,11 +97,8 @@ module fetch_tb;
     .out              (out)
   );
 
-  int errors = 0;
-  int checks = 0;
-
   task automatic fail(string msg);
-    $display("FAIL %s", msg);
+    $display("FAIL [WIDTH=%0d] %s", WIDTH, msg);
     errors++;
   endtask
 
@@ -175,6 +186,7 @@ module fetch_tb;
   // ---- Knobs (set by each test) -----------------------------------------------------
   int    lat_min, lat_max;            // memory latency range
   int    p_req_ready, p_out_ready;    // % of cycles memory / decode are ready
+  int    p_two;                       // % of those cycles decode takes slot 1 too (WIDTH > 1)
   int    p_redirect;                  // per mille of cycles with a redirect out of the blue (a flush)
   int    bp_mode;                     // direction: 0 hash, 1 always taken, 2 never
   int    btb_mode;                    // jalr target: 0 hash, 1 always force_target, 2 never
@@ -209,6 +221,7 @@ module fetch_tb;
   fetch_pkt_t prev_out;
   int       idle;                     // cycles since the last delivery or redirect
   int       n_req, n_del, n_ctrl, n_redirect;
+  int       n_two;                    // cycles decode took two
   word_t    delivered [$];            // PCs delivered, for directed checks
 
   function automatic void model_reset();
@@ -224,6 +237,7 @@ module fetch_tb;
     n_del      = 0;
     n_ctrl     = 0;
     n_redirect = 0;
+    n_two      = 0;
   endfunction
 
   task automatic do_reset();
@@ -235,7 +249,7 @@ module fetch_tb;
     redirect_ras_ptr = '0;
     imem_req_ready   = 1'b0;
     imem_resp        = '0;
-    out_ready        = 1'b0;
+    out_ready        = '0;
     bp_taken         = 1'b0;
     bp_btb_hit       = 1'b0;
     bp_btb_target    = '0;
@@ -328,9 +342,32 @@ module fetch_tb;
     return (fix_wait >= 0) ? fix_wait : $urandom_range(0, 8);
   endfunction
 
+  // A packet to decode against the one the model expects
+  task automatic check_pkt(fetch_pkt_t o, pkt_m_t e, int slot);
+    check(o.pc == e.pc, $sformatf("slot %0d: delivered pc %08x, expected %08x", slot, o.pc, e.pc));
+    check(o.insn == e.insn, $sformatf("pc %08x: insn %08x, expected %08x", o.pc, o.insn, e.insn));
+    check(o.pred_taken == e.taken && (!e.taken || o.pred_target == e.target),
+          $sformatf("pc %08x (insn %08x): predicted %0d/%08x, expected %0d/%08x", o.pc, o.insn,
+                    o.pred_taken, o.pred_target, e.taken, e.target));
+    check(o.ghr == e.ghr, $sformatf("pc %08x: history %08x, expected %08x", o.pc, o.ghr, e.ghr));
+    check(o.ras_ptr == e.ras_ptr, $sformatf("pc %08x: return-stack pointer %0d, expected %0d",
+                                            o.pc, o.ras_ptr, e.ras_ptr));
+  endtask
+
+  task automatic take(pkt_m_t e);
+    delivered.push_back(e.pc);
+    n_del++;
+    if (is_ctrl_insn(e.insn)) begin
+      n_ctrl++;
+      if (pend.size() == 0) pend_wait = new_wait();
+      pend.push_back(e);
+    end
+  endtask
+
   // ---- One cycle ------------------------------------------------------------------------
   task automatic cycle();
     bit     resp_kept, delivered_now;
+    int     queued;
     word_t  a, resp_addr, act;
     int     due;
     pkt_m_t p, e;
@@ -383,7 +420,9 @@ module fetch_tb;
     bp_btb_target = btb_tgt_of(bp_pc);
 
     // Decode takes nothing in a redirect cycle (in the core, the redirect kills it)
-    out_ready      = !redirect_valid && ($urandom_range(0, 99) < p_out_ready);
+    out_ready      = '0;
+    out_ready[0]   = !redirect_valid && ($urandom_range(0, 99) < p_out_ready);
+    if (WIDTH > 1) out_ready[1 % WIDTH] = out_ready[0] && ($urandom_range(0, 99) < p_two);
     imem_req_ready = ($urandom_range(0, 99) < p_req_ready);
     #1;
 
@@ -414,34 +453,33 @@ module fetch_tb;
 
     // ---- To decode
     if (prev_hold && !redirect_valid)
-      check(out_valid && out == prev_out, "a packet decode did not take changed or went away");
+      check(out_valid[0] && out[0] == prev_out, "a packet decode did not take changed or went away");
 
-    delivered_now = out_valid && out_ready;
+    // Queued in fetch: what the model expects, less the one arriving now
+    queued = exp_q.size() - int'(resp_kept);
+    for (int k = 0; k < WIDTH; k++) begin
+      check(out_valid[k] == (queued > k),
+            $sformatf("out_valid[%0d]=%0d with %0d queued", k, out_valid[k], queued));
+      if (out_valid[k] && queued > k) check_pkt(out[k], exp_q[k], k);
+    end
+
+    delivered_now = out_valid[0] && out_ready[0];
     if (delivered_now) begin
       if (exp_q.size() == 0) begin
-        fail($sformatf("delivered %08x, but nothing was expected", out.pc));
+        fail($sformatf("delivered %08x, but nothing was expected", out[0].pc));
       end else begin
         e = exp_q.pop_front();
-        check(out.pc == e.pc, $sformatf("delivered pc %08x, expected %08x", out.pc, e.pc));
-        check(out.insn == e.insn, $sformatf("pc %08x: insn %08x, expected %08x", out.pc, out.insn, e.insn));
-        check(out.pred_taken == e.taken && (!e.taken || out.pred_target == e.target),
-              $sformatf("pc %08x (insn %08x): predicted %0d/%08x, expected %0d/%08x", out.pc, out.insn,
-                        out.pred_taken, out.pred_target, e.taken, e.target));
-        check(out.ghr == e.ghr, $sformatf("pc %08x: history %08x, expected %08x", out.pc, out.ghr, e.ghr));
-        check(out.ras_ptr == e.ras_ptr, $sformatf("pc %08x: return-stack pointer %0d, expected %0d",
-                                                  out.pc, out.ras_ptr, e.ras_ptr));
-        delivered.push_back(out.pc);
-        n_del++;
-        if (is_ctrl_insn(e.insn)) begin
-          n_ctrl++;
-          if (pend.size() == 0) pend_wait = new_wait();
-          pend.push_back(e);
+        take(e);
+        if (WIDTH > 1 && out_valid[1 % WIDTH] && out_ready[1 % WIDTH] && exp_q.size() > 0) begin
+          e = exp_q.pop_front();
+          take(e);
+          n_two++;
         end
       end
     end
 
-    prev_hold = out_valid && !out_ready && !redirect_valid;
-    prev_out  = out;
+    prev_hold = out_valid[0] && !out_ready[0] && !redirect_valid;
+    prev_out  = out[0];
 
     // ---- Redirect: everything before this point is discarded
     if (redirect_valid) begin
@@ -469,6 +507,7 @@ module fetch_tb;
     lat_max      = 1;
     p_req_ready  = 100;
     p_out_ready  = 100;
+    p_two        = 50;
     p_redirect   = 0;
     bp_mode      = 2;
     btb_mode     = 2;
@@ -491,6 +530,7 @@ module fetch_tb;
 
   // ---- Tests ------------------------------------------------------------------------------
   initial begin
+    finished = 0;  errors = 0;  checks = 0;
     rst = 1'b1;
     cyc = 0;
 
@@ -518,7 +558,7 @@ module fetch_tb;
       do_reset();
       run(20);
       check(n_req == 2, $sformatf("latency %0d, decode stalled: %0d requests, expected 2", lat, n_req));
-      check(out_valid && out.pc == RESET_PC, "decode stalled: the first instruction is not waiting");
+      check(out_valid[0] && out[0].pc == RESET_PC, "decode stalled: the first instruction is not waiting");
       p_out_ready = 100;
       run(20);
       check(n_del >= 20 / lat - 1, $sformatf("latency %0d, decode released: only %0d delivered", lat, n_del));
@@ -616,13 +656,45 @@ module fetch_tb;
     run(2500);
     check(n_del > 200, $sformatf("random: only %0d delivered after the reset", n_del));
 
-    if (errors == 0) begin
-      $display("random (after the reset): %0d requests, %0d delivered, %0d control instructions, %0d redirects",
-               n_req, n_del, n_ctrl, n_redirect);
-      $display("PASS (%0d checks)", checks);
+    $display("WIDTH=%0d random (after the reset): %0d requests, %0d delivered (%0d cycles two), %0d control instructions, %0d redirects",
+             WIDTH, n_req, n_del, n_two, n_ctrl, n_redirect);
+
+    // 7. Decode often stalled, then taking all it is offered
+    p_out_ready = 40;
+    p_two       = 100;
+    lat_max     = 2;
+    p_req_ready = 100;
+    do_reset();
+    run(3000);
+    $display("WIDTH=%0d decode stalling: %0d delivered (%0d cycles two), %0d control instructions, %0d redirects",
+             WIDTH, n_del, n_two, n_ctrl, n_redirect);
+    if (WIDTH > 1) check(n_two > 300, "decode stalling: decode took two too rarely");
+    finished = 1;
+  end
+
+endmodule
+/* verilator lint_on DECLFILENAME */
+
+module fetch_tb;
+  logic clk;
+  initial begin
+    clk = 1'b0;
+    forever #5 clk = ~clk;
+  end
+
+  bit done1, done2;
+  int err1, err2, chk1, chk2;
+
+  fetch_tester #(.WIDTH(1)) w1 (.clk(clk), .finished(done1), .errors(err1), .checks(chk1));
+  fetch_tester #(.WIDTH(2)) w2 (.clk(clk), .finished(done2), .errors(err2), .checks(chk2));
+
+  initial begin
+    wait (done1 && done2);
+    if (err1 + err2 == 0) begin
+      $display("PASS (%0d checks)", chk1 + chk2);
       $finish;
     end else begin
-      $fatal(1, "%0d failure(s) in %0d checks", errors, checks);
+      $fatal(1, "%0d failure(s) in %0d checks", err1 + err2, chk1 + chk2);
     end
   end
 

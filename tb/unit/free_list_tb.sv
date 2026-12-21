@@ -2,9 +2,10 @@
 // Unit test for the free list. Run with: make unit UNIT=free_list
 //
 // free_list_tester runs every test below on a free list that takes a given
-// number of frees per cycle; free_list_tb runs it at WIDTH 1 and 2. Every
-// cycle goes through step(), which drives the inputs, updates a model of
-// the free list, and checks can_alloc / alloc_preg against it. The model is a
+// number of allocations and frees per cycle; free_list_tb runs it at WIDTH 1
+// and 2. Every cycle goes through step(), which drives the inputs, updates a
+// model of the free list, and checks every can_alloc / alloc_preg slot
+// against it. The model is a
 // plain queue plus a log of allocations, not a circular buffer, so it does not
 // share the DUT's pointer arithmetic. It also flags any register handed out
 // while still in use.
@@ -15,8 +16,10 @@
 //   4. Checkpoint restore returns the wrong-path registers, in order
 //   5. A jalr that saves and allocates in one cycle keeps its own register
 //   6. Nested checkpoints; restore wins over an allocate; restore with a free
-//   7. 5000 random cycles of allocates, frees, saves, releases and restores
-//   8. WIDTH > 1: two frees in one cycle come back in slot order; slot 1 alone
+//   7. 5000 random cycles of allocates (up to WIDTH), frees, saves, releases
+//      and restores
+//   8. WIDTH > 1: two frees in one cycle come back in slot order; slot 1 alone;
+//      two allocations in one cycle, and two asked with only one free
 //   9. From reset, 5000 random cycles as the core drives it: each commit
 //      frees a register and pops the commit head (up to WIDTH a cycle), plus
 //      allocates, saves, restores and flushes. A flush returns every
@@ -42,16 +45,19 @@ module free_list_tester
 );
 
   logic              rst;
-  logic              alloc, can_alloc, ckpt_save, ckpt_restore, flush;
+  localparam int AN_W = $clog2(WIDTH + 1);
+  logic              ckpt_save, ckpt_restore, flush;
+  logic  [AN_W-1:0]  alloc_n;
+  logic  [WIDTH-1:0] can_alloc;
   logic  [WIDTH-1:0] free_valid, commit_pop;
-  preg_t             alloc_preg;
+  preg_t [WIDTH-1:0] alloc_preg;
   preg_t [WIDTH-1:0] free_preg;
   ckpt_id_t          ckpt_save_id, ckpt_restore_id;
 
   free_list #(.WIDTH(WIDTH)) dut (
     .clk             (clk),
     .rst             (rst),
-    .alloc           (alloc),
+    .alloc_n         (alloc_n),
     .alloc_preg      (alloc_preg),
     .can_alloc       (can_alloc),
     .free_valid      (free_valid),
@@ -116,29 +122,34 @@ module free_list_tester
   endfunction
 
   // ---- One cycle --------------------------------------------------------------
-  int got_preg;                   // alloc_preg seen in the last step()
+  int got_preg;                   // alloc_preg[0] seen in the last step()
+  int got [$];                    // every register the last step() allocated
   bit had_free;
   bit got_valid;                  // the last step() actually allocated
 
+  // a: allocations asked for (0..WIDTH).
   // f / fr: slot 0 frees fr; fr2 >= 0: slot 1 frees fr2 (WIDTH > 1).
   // commit: every slot that frees also pops the commit head (section 9).
   // fl: flush.
-  task automatic step(bit a, bit f = 0, int fr = 0,
+  task automatic step(int a, bit f = 0, int fr = 0,
                       bit s = 0, int sid = 0, bit r = 0, int rid = 0,
                       int fr2 = -1, bit commit = 0, bit fl = 0);
     int frs [$];
     @(negedge clk);
 
     // Outputs show the state before this cycle's edge
-    checks++;
-    if (can_alloc !== (q.size() > 0))
-      fail($sformatf("can_alloc=%0d, model has %0d free", can_alloc, q.size()));
-    else if (q.size() > 0 && alloc_preg !== preg_t'(q[0]))
-      fail($sformatf("alloc_preg=p%0d, expected p%0d", alloc_preg, q[0]));
-    got_preg = int'(alloc_preg);
+    for (int j = 0; j < WIDTH; j++) begin
+      checks++;
+      if (can_alloc[j] !== (q.size() > j))
+        fail($sformatf("can_alloc[%0d]=%0d, model has %0d free", j, can_alloc[j], q.size()));
+      else if (q.size() > j && alloc_preg[j] !== preg_t'(q[j]))
+        fail($sformatf("alloc_preg[%0d]=p%0d, expected p%0d", j, alloc_preg[j], q[j]));
+    end
+    got_preg = int'(alloc_preg[0]);
 
     if (fr2 >= 0 && WIDTH < 2) fail("testbench bug: a second free at WIDTH 1");
-    alloc           = a;
+    if (a > WIDTH) fail("testbench bug: more allocations than WIDTH");
+    alloc_n         = AN_W'(a);
     free_valid      = '0;
     free_preg       = '0;
     if (f) begin free_valid[0] = 1'b1; free_preg[0] = preg_t'(fr); frs.push_back(fr); end
@@ -153,6 +164,7 @@ module free_list_tester
     // What the next rising edge does. An allocate sees the list as it was
     // before this edge: a register freed in the same cycle is not yet available.
     had_free = (q.size() > 0);
+    got.delete();
     foreach (frs[i]) begin
       if (commit ? !can_free_cmt(frs[i]) : !can_free(frs[i]))
         fail($sformatf("testbench bug: p%0d cannot be freed now", frs[i]));
@@ -161,7 +173,7 @@ module free_list_tester
       q.push_back(frs[i]);
     end
     if (commit) n_cmt += frs.size();
-    got_valid = a && had_free && !r && !fl;
+    got_valid = (a > 0) && had_free && !r && !fl;
     if (fl) begin                                   // flush wins over everything
       if (commit && frs.size() > 0) fail("testbench bug: a commit in a flush cycle");
       for (int i = alloc_log.size() - 1; i >= n_cmt; i--) begin
@@ -179,12 +191,17 @@ module free_list_tester
       for (int k = 0; k < NUM_CKPTS; k++)            // it and every younger one are gone
         if (k != rid && live[k] && ck_order[k] > ck_order[rid]) live[k] = 1'b0;
       live[rid] = 1'b0;
-    end else if (a && had_free) begin
-      int p = q.pop_front();
-      if (in_use[p]) fail($sformatf("p%0d handed out while still in use", p));
-      in_use[p]  = 1'b1;
-      reg_seq[p] = alloc_log.size();
-      alloc_log.push_back(p);
+    end else begin
+      // Only what was free before this edge: the frees above went to the back
+      int n = (a < q.size() - frs.size()) ? a : q.size() - frs.size();
+      for (int i = 0; i < n; i++) begin
+        int p = q.pop_front();
+        if (in_use[p]) fail($sformatf("p%0d handed out while still in use", p));
+        in_use[p]  = 1'b1;
+        reg_seq[p] = alloc_log.size();
+        alloc_log.push_back(p);
+        got.push_back(p);
+      end
     end
     if (s && !fl) begin                             // after this cycle's allocation
       live[sid]     = 1'b1;
@@ -208,7 +225,8 @@ module free_list_tester
 
   task automatic do_reset();
     rst = 1'b1;
-    {alloc, ckpt_save, ckpt_restore, flush} = '0;
+    {ckpt_save, ckpt_restore, flush} = '0;
+    alloc_n = '0;
     free_valid = '0;  commit_pop = '0;
     free_preg = '0;  ckpt_save_id = '0;  ckpt_restore_id = '0;
     model_reset();
@@ -227,7 +245,7 @@ module free_list_tester
     end
     step(0);
     checks++;
-    if (can_alloc) fail("should be empty after handing out 32");
+    if (can_alloc[0]) fail("should be empty after handing out 32");
     step(1);                                        // allocate while empty: nothing happens
 
     // ---- 2. Free order ----------------------------------------------------------
@@ -289,9 +307,9 @@ module free_list_tester
 
     // ---- 7. Random --------------------------------------------------------------------
     for (int cyc = 0; cyc < 5000 && errors < 10; cyc++) begin
-      bit a, f, s, r;
-      int sid, rid;
-      a = 1'($urandom_range(0, 1));
+      bit f, s, r;
+      int a, sid, rid;
+      a = $urandom_range(0, WIDTH);
       f = 0;  s = 0;  r = 0;  sid = 0;  rid = 0;  r_fr = 0;
 
       // Resolve a branch: mispredict (restore) or correct (just release the slot)
@@ -318,7 +336,7 @@ module free_list_tester
       end
 
       step(a, f, r_fr, s, sid, r, rid);
-      n_alloc   += int'(got_valid);
+      n_alloc   += got.size();
       n_free    += int'(f);
       n_save    += int'(s);
       n_restore += int'(r);
@@ -339,14 +357,34 @@ module free_list_tester
       step(0, 0, 0, 0, 0, 0, 0, cands[2]);          // slot 1 alone
       step(0, 1, cands[3], 0, 0, 0, 0, cands[4]);
       for (int i = 0; i < 5; i++) begin step(1); expect_got(cands[i], "two frees a cycle, in slot order"); end
+
+      // Two allocations in one cycle take the two oldest; with one free, only it
+      while (q.size() > 0) step(1);
+      cands.delete();
+      for (int p = 1; p < NUM_PREGS; p++) if (can_free(p)) cands.push_back(p);
+      if (cands.size() < 3) fail("testbench bug: section 8 has too few to free");
+      step(0, 1, cands[0]);
+      step(0, 1, cands[1]);
+      step(0, 1, cands[2]);
+      step(2);
+      checks++;
+      if (got.size() != 2 || got[0] != cands[0] || got[1] != cands[1])
+        fail($sformatf("two allocations: got %p, expected p%0d p%0d", got, cands[0], cands[1]));
+      step(2);
+      checks++;
+      if (got.size() != 1 || got[0] != cands[2])
+        fail($sformatf("two asked, one free: got %p, expected p%0d", got, cands[2]));
+      step(0);
+      checks++;
+      if (can_alloc != '0) fail("two asked, one free: the list should now be empty");
     end
 
     // ---- 9. Commit and flush, from reset -----------------------------------------------
     do_reset();
     for (int cyc = 0; cyc < 5000 && errors < 10; cyc++) begin
-      bit a, s, r, fl, f;
-      int sid, rid, fr, fr2, nc, lim;
-      a = ($urandom_range(0, 2) != 0);
+      bit s, r, fl, f;
+      int a, sid, rid, fr, fr2, nc, lim;
+      a = ($urandom_range(0, 2) != 0) ? $urandom_range(1, WIDTH) : 0;
       s = 0;  r = 0;  fl = 0;  f = 0;  sid = 0;  rid = 0;  fr = 0;  fr2 = -1;
 
       if ($urandom_range(0, 49) == 0) fl = 1;

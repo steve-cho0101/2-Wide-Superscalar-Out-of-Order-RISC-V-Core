@@ -121,14 +121,14 @@ module tb_top
     pred_name = (PRED == PRED_NONE) ? "none" : (PRED == PRED_BIMODAL) ? "bimodal" : "tage";
     c_sum = pf.c_commit + pf.c_flush + pf.c_empty + pf.c_group + pf.c_load + pf.c_store + pf.c_mul +
             pf.c_div + pf.c_alu;
-    d_sum = pf.d_disp + pf.d_recover + pf.d_rob + pf.d_iq + pf.d_lq + pf.d_sq + pf.d_preg + pf.d_ckpt +
-            pf.d_refill + pf.d_fetch;
+    d_sum = pf.d_disp + pf.d_recover + pf.d_rob + pf.d_iq + pf.d_lq + pf.d_sq + pf.d_group + pf.d_preg +
+            pf.d_ckpt + pf.d_refill + pf.d_fetch;
     // The counters stop before the cycle the store to TOHOST commits; the trace
     // also has the instructions that committed in that cycle ahead of it.
     if (longint'(pf.c_commit) + last_n != retired)
       $fatal(1, "performance counters: %0d commits counted (+%0d in the last cycle), %0d in the trace",
              pf.c_commit, last_n, retired);
-    if (c_sum != count_t'(WIDTH) * pf.cycles || d_sum != pf.cycles)
+    if (c_sum != count_t'(WIDTH) * pf.cycles || d_sum != count_t'(WIDTH) * pf.cycles)
       $fatal(1, "performance counters: commit slots add up to %0d, dispatch slots to %0d, cycles %0d, width %0d",
              c_sum, d_sum, pf.cycles, WIDTH);
 
@@ -144,9 +144,15 @@ module tb_top
       $display("  commit slots (%0d per cycle): commit %s, ROB empty %s, waiting for: load %s, store %s, mul %s, div %s, alu %s; flush %s, group rule %s",
                WIDTH, cpct(pf.c_commit), cpct(pf.c_empty), cpct(pf.c_load), cpct(pf.c_store), cpct(pf.c_mul),
                cpct(pf.c_div), cpct(pf.c_alu), cpct(pf.c_flush), cpct(pf.c_group));
-    $display("  dispatch slot: dispatch %s (%0d never committed), recovery %s, refill %s, fetch %s, full: ROB %s, IQ %s, LQ %s, SQ %s; no register %s, no checkpoint %s",
-             pct(pf.d_disp), pf.d_disp - pf.c_commit, pct(pf.d_recover), pct(pf.d_refill), pct(pf.d_fetch),
-             pct(pf.d_rob), pct(pf.d_iq), pct(pf.d_lq), pct(pf.d_sq), pct(pf.d_preg), pct(pf.d_ckpt));
+    if (WIDTH == 1)
+      $display("  dispatch slot: dispatch %s (%0d never committed), recovery %s, refill %s, fetch %s, full: ROB %s, IQ %s, LQ %s, SQ %s; no register %s, no checkpoint %s",
+               cpct(pf.d_disp), pf.d_disp - pf.c_commit, cpct(pf.d_recover), cpct(pf.d_refill), cpct(pf.d_fetch),
+               cpct(pf.d_rob), cpct(pf.d_iq), cpct(pf.d_lq), cpct(pf.d_sq), cpct(pf.d_preg), cpct(pf.d_ckpt));
+    else
+      $display("  dispatch slots (%0d per cycle): dispatch %s (%0d never committed), recovery %s, refill %s, fetch %s, full: ROB %s, IQ %s, LQ %s, SQ %s; no register %s, no checkpoint %s, branch ahead in group %s",
+               WIDTH, cpct(pf.d_disp), pf.d_disp - pf.c_commit, cpct(pf.d_recover), cpct(pf.d_refill), cpct(pf.d_fetch),
+               cpct(pf.d_rob), cpct(pf.d_iq), cpct(pf.d_lq), cpct(pf.d_sq), cpct(pf.d_preg), cpct(pf.d_ckpt),
+               cpct(pf.d_group));
     $display("  %0d loads, %0d stores; ROB holds %0.1f on average",
              pf.loads, pf.stores, pf.cycles == 0 ? 0.0 : real'(pf.rob_occ) / real'(pf.cycles));
     if (CACHES != 0)
@@ -155,12 +161,12 @@ module tb_top
                ics.accesses == 0 ? 0.0 : 100.0 * real'(ics.misses) / real'(ics.accesses),
                DC_BYTES, MSHRS, dcs.accesses, dcs.misses,
                dcs.accesses == 0 ? 0.0 : 100.0 * real'(dcs.misses) / real'(dcs.accesses), dcs.joins, dcs.writebacks);
-    $display("PERF width=%0d lat=%0d pred=%0d caches=%0d mshrs=%0d ic_bytes=%0d dc_bytes=%0d ic_acc=%0d ic_miss=%0d dc_acc=%0d dc_miss=%0d dc_join=%0d dc_wb=%0d cycles=%0d retired=%0d loads=%0d stores=%0d branches=%0d mispredicts=%0d flushes=%0d rob_occ=%0d c_commit=%0d c_flush=%0d c_empty=%0d c_group=%0d c_load=%0d c_store=%0d c_mul=%0d c_div=%0d c_alu=%0d d_disp=%0d d_recover=%0d d_rob=%0d d_iq=%0d d_lq=%0d d_sq=%0d d_preg=%0d d_ckpt=%0d d_refill=%0d d_fetch=%0d",
+    $display("PERF width=%0d lat=%0d pred=%0d caches=%0d mshrs=%0d ic_bytes=%0d dc_bytes=%0d ic_acc=%0d ic_miss=%0d dc_acc=%0d dc_miss=%0d dc_join=%0d dc_wb=%0d cycles=%0d retired=%0d loads=%0d stores=%0d branches=%0d mispredicts=%0d flushes=%0d rob_occ=%0d c_commit=%0d c_flush=%0d c_empty=%0d c_group=%0d c_load=%0d c_store=%0d c_mul=%0d c_div=%0d c_alu=%0d d_disp=%0d d_recover=%0d d_rob=%0d d_iq=%0d d_lq=%0d d_sq=%0d d_group=%0d d_preg=%0d d_ckpt=%0d d_refill=%0d d_fetch=%0d",
              WIDTH, MEM_LAT, PRED, CACHES, MSHRS, IC_BYTES, DC_BYTES, ics.accesses, ics.misses, dcs.accesses, dcs.misses,
              dcs.joins, dcs.writebacks, pf.cycles, retired, pf.loads, pf.stores, pf.branches, pf.mispredicts, pf.flushes,
              pf.rob_occ, pf.c_commit, pf.c_flush, pf.c_empty, pf.c_group, pf.c_load, pf.c_store, pf.c_mul, pf.c_div,
-             pf.c_alu, pf.d_disp, pf.d_recover, pf.d_rob, pf.d_iq, pf.d_lq, pf.d_sq, pf.d_preg, pf.d_ckpt,
-             pf.d_refill, pf.d_fetch);
+             pf.c_alu, pf.d_disp, pf.d_recover, pf.d_rob, pf.d_iq, pf.d_lq, pf.d_sq, pf.d_group, pf.d_preg,
+             pf.d_ckpt, pf.d_refill, pf.d_fetch);
   endtask
 
   always @(posedge clk) begin

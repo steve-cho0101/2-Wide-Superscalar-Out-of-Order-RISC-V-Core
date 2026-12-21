@@ -255,8 +255,8 @@ package core_pkg;
   } commit_trace_t;
 
   // Performance counters (perf_counters.sv). Each cycle goes WIDTH times into
-  // the c_* buckets (what each commit slot did) and once into a d_* bucket
-  // (what the dispatch slot did), so they add up to WIDTH x cycles and cycles.
+  // the c_* buckets (what each commit slot did) and WIDTH times into the d_*
+  // buckets (what each dispatch slot did): each side adds up to WIDTH x cycles.
   typedef logic [31:0] count_t;
 
   // Cache counters (soc_top -> tb_top)
@@ -286,6 +286,7 @@ package core_pkg;
     count_t d_recover;            // a misprediction or flush this cycle
     count_t d_rob, d_iq;          // the ROB, the issue queue,
     count_t d_lq, d_sq;           // the load queue or the store queue is full
+    count_t d_group;              // rename: a branch or jump ahead of it in the group
     count_t d_preg, d_ckpt;       // rename: no free register, no free checkpoint
     count_t d_refill;             // nothing to dispatch since a redirect
     count_t d_fetch;              // nothing to dispatch otherwise (instruction memory)

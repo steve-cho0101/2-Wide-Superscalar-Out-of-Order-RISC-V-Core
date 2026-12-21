@@ -35,10 +35,11 @@ module rob
   input  logic        clk,
   input  logic        rst,
 
-  // Allocate (dispatch)
-  input  logic        alloc_valid,
-  output logic        alloc_ready,
-  input  uop_t        alloc_uop,
+  // Allocate (dispatch), up to WIDTH per cycle: slot k gets tail_idx + k.
+  // alloc_valid must be a prefix; alloc_ready[k]: room for k + 1 entries.
+  input  logic [WIDTH-1:0] alloc_valid,
+  output logic [WIDTH-1:0] alloc_ready,
+  input  uop_t [WIDTH-1:0] alloc_uop,
   output rob_idx_t    tail_idx,      // index the next allocation will get
   output rob_idx_t    head_idx,      // oldest uop, for age comparisons
 
@@ -72,7 +73,7 @@ module rob
   logic [ROB_W:0] tail;                         // next free entry; both carry a lap bit
 
   logic           empty, full;
-  logic           do_alloc;
+  logic [ROB_W:0] n_alloc;                      // entries allocated this cycle
   logic           recover;                      // a branch mispredicted this cycle
   logic [ROB_W:0] br_ptr;                       // that branch's position, with lap bit
   logic [ROB_W:0] count;                        // entries, 0..ROB_DEPTH
@@ -86,8 +87,13 @@ module rob
   assign full  = (head[ROB_W-1:0] == tail[ROB_W-1:0]) && (head[ROB_W] != tail[ROB_W]);
 
   // ---- Allocate ---------------------------------------------------------------
-  assign alloc_ready = !full;
-  assign do_alloc    = alloc_valid && alloc_ready;
+  always_comb begin
+    n_alloc = '0;
+    for (int k = 0; k < WIDTH; k++) begin
+      alloc_ready[k] = (ROB_W+1)'(ROB_DEPTH) - count > (ROB_W+1)'(k);
+      if (alloc_valid[k] && alloc_ready[k]) n_alloc = n_alloc + 1'b1;
+    end
+  end
 
   // ---- Commit: oldest first, each slot once done and no group rule stops it ------
   assign count = tail - head;
@@ -157,10 +163,13 @@ module rob
         tail <= head;
       end else if (recover) begin
         tail <= br_ptr + 1'b1;
-      end else if (do_alloc) begin
-        entries[tail_idx] <= alloc_uop;
-        done[tail_idx]    <= 1'b0;              // a reused slot must not look done
-        tail              <= tail + 1'b1;
+      end else begin
+        for (int k = 0; k < WIDTH; k++)
+          if ((ROB_W+1)'(k) < n_alloc) begin
+            entries[tail_idx + rob_idx_t'(k)] <= alloc_uop[k];
+            done[tail_idx + rob_idx_t'(k)]    <= 1'b0;   // a reused slot must not look done
+          end
+        tail <= tail + n_alloc;
       end
 
       head <= head + (ROB_W+1)'(n_commit);        // nothing commits in a flush

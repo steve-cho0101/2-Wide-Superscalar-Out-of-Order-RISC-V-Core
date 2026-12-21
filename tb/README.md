@@ -43,8 +43,8 @@ Besides the trace comparison, [tb_top](tb_top.sv) checks every cycle that:
   is taken (nothing leaked by a flush or a misprediction)
 
 and at the end that the performance counters agree with it: as many commits
-counted as lines in the trace, the commit-slot buckets adding up to `WIDTH`
-times the cycle count and the dispatch-slot buckets to the cycle count.
+counted as lines in the trace, and the commit-slot and dispatch-slot buckets
+each adding up to `WIDTH` times the cycle count.
 
 At `WIDTH=2` (commit only, step 12), 300 seeds pass: 100 at latency 1, 60 at
 latency 5, 60 with caches of 64 and 32 bytes at latency 3, 40 with the bimodal
@@ -53,7 +53,10 @@ latency 9 (`make random WIDTH=2`). The first run failed 69 of them, all in
 tb_top: the counters stop before the cycle the end-of-program store commits,
 and at `WIDTH=2` an instruction can commit in that cycle ahead of it. With
 the second ALU and CDB (step 13) the same 300 seeds pass again; tb_top also
-checks that two buses never carry the same instruction.
+checks that two buses never carry the same instruction. With rename and
+dispatch `WIDTH` wide (step 14), 300 more pass: 60 each at latency 1, at
+latency 5, with caches at latency 20, with no prediction, and with the
+bimodal predictor, caches and 1 MSHR at latency 5.
 
 With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
@@ -88,26 +91,28 @@ slot is not reused until its read is answered, so the flag is gone.
 
 | Testbench | Block | Checks |
 |---|---|---|
-| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (with prediction) | 25834 |
+| [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (with prediction) | 134591 |
 | [bpred_tb](unit/bpred_tb.sv) | [bpred](../rtl/frontend/bpred.sv) (bimodal and TAGE) | 91599 |
 | [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
 | [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2067 |
 | [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 8266 |
-| [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 20329 |
+| [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 30456 |
 | [mul_tb](unit/mul_tb.sv) | [mul](../rtl/execute/mul.sv) | 24452 |
 | [div_tb](unit/div_tb.sv) | [div](../rtl/execute/div.sv) | 275653 |
 | [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 10359 |
-| [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 130629 |
-| [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (with checkpoints) | 40323 |
-| [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 110569 |
-| [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 124322 |
+| [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 157264 |
+| [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (with checkpoints) | 60587 |
+| [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 120727 |
+| [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 143064 |
 | [icache_tb](unit/icache_tb.sv) | [icache](../rtl/cache/icache.sv) | 95779 |
 | [dcache_tb](unit/dcache_tb.sv) | [dcache](../rtl/cache/dcache.sv) | 32128 |
 | [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv), [line_mem](../rtl/soc/line_mem.sv) | |
 
 ### fetch_tb: the right instructions, in order
 
-The testbench plays memory (random latency, not always ready), the program
+Runs at `WIDTH` 1 and 2 (queued instructions offered to decode per cycle), as
+two testers side by side; at `WIDTH=2` decode takes slot 1 too about half the
+times it takes slot 0. The testbench plays memory (random latency, not always ready), the program
 (the instruction at each address is made from the address; some addresses hold
 a branch, `jal` or `jalr`, often calls and returns), the predictor (it answers
 fetch's lookup with a direction and a BTB entry made from a hash of the PC and
@@ -120,8 +125,9 @@ Every cycle is checked: each request is for the predicted next PC (or the
 redirect PC), none goes out in the cycle the PC changes, only one is in
 flight, the lookup is for the arriving instruction with the right history,
 each packet has the right PC, instruction, prediction, history and
-return-stack pointer, a packet decode has not taken stays put, and fetch never
-goes 100 cycles without progress.
+return-stack pointer (slot 1's is the one after slot 0's), `out_valid[k]` is
+set exactly when k + 1 instructions are queued, a packet decode has not taken
+stays put, and fetch never goes 100 cycles without progress.
 
 1. Straight-line code: one instruction per cycle at latency 1, one per
    `LATENCY` cycles above that.
@@ -134,6 +140,8 @@ goes 100 cycles without progress.
 5. A redirect at every point of a request: before it, while it is in flight, the
    cycle its answer arrives, with a full queue. The old answer is dropped.
 6. 5000 random cycles with a reset in the middle.
+7. 3000 random cycles with decode stalled 60% of the time and taking every
+   slot otherwise, so the queue fills: at `WIDTH=2` about 360 cycles take two.
 
 Planted bugs, all caught: the history not restored on a redirect, or shifting
 in the wrong bit; the return-stack pointer not restored; a call pushing pc
@@ -142,7 +150,11 @@ the wrong history; a prediction lost when the queue has no room; a call that
 also returns treated as a return; a `jalr` predicted taken on a BTB miss; a
 wrong branch offset; the stack's top read from the wrong slot. Not caught,
 and not needed: ignoring an arriving instruction in a redirect cycle (the
-redirect overrides everything it would drive).
+redirect overrides everything it would drive). Two slots (step 14): slot 1
+showing the oldest entry, slot 1 valid with one queued, one dequeued when two
+are taken (3, all caught); the read pointer moving by one when two are taken
+survived and cannot differ: the queue holds two only with nothing in flight,
+so taking both empties it, and an empty queue's pointer does not matter.
 
 ### bpred_tb: branch predictor (bimodal and TAGE)
 
@@ -241,8 +253,9 @@ Every operation also checks that the result carries its own `prd` and
 
 ### free_list_tb: free physical registers
 
-Runs at `WIDTH` 1 and 2 (frees per cycle), as two testers side by side.
-Every cycle is checked against a model built from a plain queue and a log of
+Runs at `WIDTH` 1 and 2 (allocations and frees per cycle), as two testers
+side by side. Every cycle (every `can_alloc` / `alloc_preg` slot) is checked
+against a model built from a plain queue and a log of
 allocations (no pointer arithmetic), which also fails if a register is handed
 out while still in use. Frees follow the rule the real core obeys: only
 registers from instructions older than every unresolved branch are freed.
@@ -255,8 +268,11 @@ registers from instructions older than every unresolved branch are freed.
 5. A `jalr` that saves a checkpoint and allocates in the same cycle keeps its
    own register.
 6. Nested checkpoints, restore beating an allocate, restore together with a free.
-7. 5000 random cycles of allocates, frees, saves, releases and restores.
-8. `WIDTH=2`: two frees in one cycle, and slot 1 alone, come back in slot order.
+7. 5000 random cycles of allocates (up to `WIDTH` a cycle), frees, saves,
+   releases and restores.
+8. `WIDTH=2`: two frees in one cycle, and slot 1 alone, come back in slot
+   order; two allocations in one cycle take the two oldest, and two asked
+   with one free take just it.
 9. From reset, 5000 random cycles driven as the core drives it: each commit
    frees a register and pops the commit head (up to `WIDTH` a cycle), with
    allocates, saves, restores and about 100 flushes. A flush must return every
@@ -333,7 +349,8 @@ load). An entry resolved as a branch must commit with the outcome it was
 resolved with (taken, target, mispredicted), which the predictor trains on.
 
 1. After reset: empty, nothing commits.
-2. Fill all 32 entries; the 33rd allocation is refused.
+2. Fill all 32 entries; the 33rd allocation is refused. Each slot's
+   `alloc_ready[k]` is checked every cycle (room for k + 1).
 3. Completion out of order, commit strictly in order, stopping at the first
    entry that is not done.
 4. A store at the head waits for `store_commit_ready`.
@@ -349,17 +366,26 @@ resolved with (taken, target, mispredicted), which the predictor trains on.
    cycle's allocation, and the ROB works on afterwards; behind the head the
    group stops before it and it flushes the next cycle.
 8. 20000 random cycles of every kind, completions (up to `WIDTH` a cycle,
-   one per bus), mispredictions and violations; at `WIDTH=2` about 1800 cycles commit two, about 780 stop at a
-   group rule and about 40 at a violated load behind the head.
+   one per bus), allocations (up to `WIDTH` a cycle), mispredictions and
+   violations; at `WIDTH=2` about 6500 cycles commit two, about 1000 stop at
+   a group rule, about 90 at a violated load behind the head, and about 7300
+   allocate two.
+9. `WIDTH=2`: two allocations in one cycle take consecutive slots; with one
+   entry free, only the first goes in.
 
 ### rename_tb: register renaming and checkpoints
 
-Runs at `WIDTH` 1 and 2 (commits per cycle), as two testers side by side.
-Every cycle is checked against a model: a RAT, a retirement RAT, busy bits, a
+Runs at `WIDTH` 1 and 2 (instructions renamed and committed per cycle), as
+two testers side by side. Every cycle, every slot is checked against a
+model: a RAT, a retirement RAT, busy bits, a
 queue for the free list, the four checkpoints, and the in-flight instructions
 in order, whose `prd_old` is freed at commit. It also fails if a register is
-handed out while still in use, and checks the two stall outputs (no free
-register, no free checkpoint) that the performance counters use. The
+handed out while still in use, and checks the three stall outputs (no free
+register, no free checkpoint, a branch ahead in the group) that the
+performance counters use. A group is renamed slot by slot on a copy of the
+RAT: a source or rd written by an older slot reads that slot's new register
+(and the source is not ready), the k-th writer gets the k-th free register,
+and a branch or jump ends the group. The
 testbench plays the ROB: each instruction
 gets the next ROB index, `rob_head` is the oldest in flight, and branches
 resolve in any order. On a misprediction the model drops every younger
@@ -388,8 +414,16 @@ a mispredict or flush cycle.
     commit, branches, jumps, mispredictions (about 800) and flushes. Up to
     `WIDTH` commits a cycle; half the destinations are x1-x3, so at `WIDTH=2`
     about 120 of the 1500 double commits write the same register, and the
-    retirement RAT must keep the younger (every flush checks it); and a
-    second result on bus 1, which must also bypass and clear busy.
+    retirement RAT must keep the younger (every flush checks it); a
+    second result on bus 1, which must also bypass and clear busy; and groups
+    of up to `WIDTH` with dispatch taking a random prefix (at `WIDTH=2`
+    about 1700 groups of two renamed, 200 of them with a dependency inside,
+    2400 held by a branch in slot 0).
+11. `WIDTH=2` groups: a dependency inside a group, and `add x3, x3, x3` twice
+    (slot 1 reads and replaces slot 0's x3, not ready even with x3's old
+    register on the CDB); a branch in slot 0 holds slot 1; a writer and a
+    `jal` in one group, whose checkpoint holds both mappings; one free
+    register for two writers; dispatch taking only slot 0.
 
 ### issue_queue_tb: wakeup and select
 
@@ -413,15 +447,20 @@ Sections 1-7 expect one ALU and run at `WIDTH=1`.
    head, across the wrap), older ones stay and still issue; one issuing in that
    very cycle still goes to its unit; a correct branch drops nothing.
 8. 10000 random cycles with a moving ROB head, busy units, random broadcasts
-   and branches; at `WIDTH=2` also branch uops and a second bus (about 4700
-   results on bus 1, 220 cycles with both ALUs issuing).
+   and branches; at `WIDTH=2` also branch uops, a second bus and two inserts
+   a cycle (about 4700 results on bus 1, 390 cycles with both ALUs issuing,
+   2700 double inserts). `in_ready[k]` (room for k + 1) is checked every cycle.
 9. `WIDTH=2`: consecutive ALU uops go to ALU 0 and ALU 1 and issue in the same
    cycle; branches at even and odd ROB indices both go to ALU 0; a wakeup on
-   bus 1 alone; a uop's two sources woken by the two buses in one cycle.
+   bus 1 alone; a uop's two sources woken by the two buses in one cycle; two
+   inserts in one cycle; with one entry free, only the first goes in.
 
 ### lsq_tb: loads, stores, speculation, flushes and mispredictions
 
-The testbench plays dispatch (a program of loads and stores), issue (each op
+The testbench plays dispatch (a program of loads and stores, up to two a
+cycle, slot 1 only if slot 0 goes, and sometimes a uop not for the LSQ in
+slot 0 with the load or store in slot 1; each slot's queue index computed as
+core_top does), issue (each op
 executes some cycles after dispatch, in any order, so loads often run ahead of
 older stores), the ROB (commits the oldest op once its CDB packet is seen; a
 violated load at the head is flushed and the program dispatched again from it),
@@ -463,10 +502,17 @@ keeps a golden memory, bytes updated as stores commit, and checks:
    replacement load, from another address, waits for the slot until the old
    answer comes back. Then 8 independent loads at latency 10: 6 or more reads
    in flight at once.
-9. Two random programs of 3000 ops (about 70 flushes and 110 mispredictions
-   each), with a reset between. Memory latency 1 to 8: up to 5 reads in
-   flight, about 330 answered out of order and 90 loads waiting for their
-   slot per program (124322 checks).
+9. Two random programs of 3000 ops (about 80 flushes and 100 mispredictions
+   each), with a reset between. Memory latency 1 to 8: up to 6 reads in
+   flight, about 360 answered out of order and 160 loads waiting for their
+   slot per program; about 1100 cycles dispatch two and 500 ops go in slot 1
+   behind a uop not for the LSQ.
+10. Two in one cycle: a slow store and a load of the same word dispatched
+    together (the load must count the store as older: flushed, not stale);
+    loads into a queue that does not drain, so the last pair finds one slot
+    and only its first load goes; stores and loads in slot 1 behind a uop not
+    for the LSQ. Also in 7: with the store queue full, a load then a store is
+    ready for the load only, and two loads are both ready.
 
 ### icache_tb: instruction cache
 
@@ -564,6 +610,25 @@ fails. For example:
   the head's branch outcome (12, all caught)
 - Retirement RAT with two commits: the older one winning, slot 0 only (2,
   both caught)
+- Rename and dispatch `WIDTH` wide (step 14). Rename: a source or `prd_old`
+  not taken from an older slot, a source from the group marked ready, an
+  older slot that does not write taken as the source, a branch not ending
+  the group, every writer given the first free register, room checked for
+  the first writer only, `in_ready` not a prefix, the RAT taking slots that
+  did not go, the checkpoint taken before the group or with slot 0's ROB
+  index (11, all caught). Free list: room ignoring the slot, the head moving
+  by one, the checkpoint's head before the allocations (3, all caught). ROB:
+  room ignoring the slot, every slot writing slot 0's uop, only the first
+  slot's done bit cleared (3, all caught). Issue queue: room ignoring the
+  slot, both inserts into one entry (2, both caught). LSQ: a load not
+  counting a store in the same group as older, room not counted over the
+  group, an answer still due checked at the tail only, every load at the
+  tail, the store tail moving by one (5, all caught). The core with
+  `WIDTH=2`, mem_order plus 20 random seeds: both slots given the same ROB
+  index, dispatch ignoring LSQ room, a pair counted as one dispatch (20 of 20
+  fail each); slot 1's load or store given slot 0's queue index (2 and 1 of
+  20 fail: with fetch at one a cycle, a load or store dispatched with another
+  is rare, which is why lsq_tb dispatches pairs directly)
 - Rename: no busy bypass, state changing while stalled, a branch's CDB packet
   waking a register (9, all caught). Checkpoints: RAT or free-list head not
   restored, younger checkpoints not freed, ages compared without the wrap, a

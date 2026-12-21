@@ -3,7 +3,11 @@
 // Run with: make unit UNIT=lsq
 //
 // The testbench plays everything around the LSQ:
-//   - dispatch: a program of loads and stores, in order, when alloc_ready
+//   - dispatch: a program of loads and stores, in order, when alloc_ready;
+//     up to two a cycle (slots 0 and 1, slot 1 only if slot 0 goes), and
+//     sometimes slot 0 holds a uop that is neither (not for the LSQ) and the
+//     memory op is in slot 1. Each slot's lq_idx / sq_idx is computed as
+//     core_top does, from lq_tail / sq_tail and the slots before it
 //   - issue: each op executes some cycles after dispatch (its delay), in any
 //     order, so loads often go before older stores know their address
 //   - the ROB: commits the oldest op once its CDB packet has been seen; when
@@ -19,7 +23,7 @@
 //   - memory: random latency, not always ready, several reads outstanding,
 //     answered in any order (each with its read's id)
 //
-// The LSQ is built with WIDTH=2 (commits per cycle), though this ROB commits
+// The LSQ is built with WIDTH=2 (dispatches and commits per cycle), though this ROB commits
 // one op per cycle. That checks load_violation[1], the second-oldest load's
 // bit, which a 2-wide ROB uses: when the oldest load commits (and nothing is
 // dropped that cycle), the next cycle's load_violation[0] must equal this
@@ -58,7 +62,11 @@
 //      replacement load waits for the slot until the old answer comes back
 //  8b. Independent loads with slow memory: 6 or more reads in flight at once
 //   9. Random programs, 6000 ops, with flushes and mispredictions, memory
-//      answering out of order, and a reset in the middle
+//      answering out of order, two dispatches a cycle, and a reset in the middle
+//  10. Two in one cycle: a slow store and a load of the same word (the load
+//      must count the store as older: a violation, not a stale value); two
+//      loads with one load-queue slot left; a store in slot 1 behind a
+//      uop not for the LSQ
 //
 // Inputs change on the falling edge; outputs are checked just after.
 
@@ -71,11 +79,13 @@ module lsq_tb;
     forever #5 clk = ~clk;
   end
 
-  logic            alloc_valid, alloc_ready, in_valid, in_ready, out_valid, out_ready;
+  logic [1:0]      alloc_valid, alloc_ready;
+  logic            in_valid, in_ready, out_valid, out_ready;
   logic            commit_store, commit_load, store_commit_ready, commit_store_valid;
   logic [1:0]      load_violation;
   logic            flush, dmem_req_ready;
-  uop_t            alloc_uop, uop;
+  uop_t [1:0]      alloc_uop;
+  uop_t            uop;
   word_t           rs1_val, rs2_val, commit_store_addr, commit_store_data;
   cdb_t            out;
   logic [LQ_W-1:0] lq_tail;
@@ -233,12 +243,15 @@ module lsq_tb;
   bit    shift_chk, shift_v1;     // check load_violation[1] next cycle (see the top)
   int    n_shift, n_shift_viol;
   int    n_slot_wait, max_reads, n_ooo;
+  int    n_pair, n_gap;           // cycles two ops dispatched; ops dispatched in slot 1 behind a non-LSQ uop
 
   // ---- Knobs -------------------------------------------------------------------------------
   int p_disp, p_commit, p_out, p_dready, lat_min, lat_max;
   int p_br;          // per mille of cycles with a mispredicted branch
   int p_alter;       // % of dropped ops replaced by another op when dispatched again
   int br_busy;       // mispredict (drop everything) this many times when a read is in flight
+  int p_two;         // % of dispatch cycles that offer a second op in slot 1
+  int p_gap;         // % of dispatch cycles with a non-LSQ uop in slot 0, the op in slot 1
 
   task automatic defaults();
     p_disp   = 100;
@@ -250,13 +263,15 @@ module lsq_tb;
     p_br     = 0;
     p_alter  = 0;
     br_busy  = 0;
+    p_two    = 0;
+    p_gap    = 0;
   endtask
 
   task automatic do_reset();
     @(negedge clk);
     rst            = 1'b1;
     shift_chk      = 1'b0;
-    alloc_valid    = 1'b0;
+    alloc_valid    = '0;
     in_valid       = 1'b0;
     commit_store   = 1'b0;
     commit_load    = 1'b0;
@@ -271,7 +286,7 @@ module lsq_tb;
     pi_next = 0;  lq_t = 0;  sq_t = 0;  idle = 0;
     n_ld = 0;  n_st = 0;  n_flush = 0;  n_flush_busy = 0;  n_reads = 0;
     n_br = 0;  n_br_busy = 0;  n_killed = 0;
-    n_slot_wait = 0;  max_reads = 0;  n_ooo = 0;
+    n_slot_wait = 0;  max_reads = 0;  n_ooo = 0;  n_pair = 0;  n_gap = 0;
     foreach (gold[i]) gold[i] = mem[i];   // stores not yet in memory are lost on reset
     @(negedge clk);
     @(negedge clk);
@@ -298,7 +313,10 @@ module lsq_tb;
 
   // ---- One cycle -----------------------------------------------------------------------------
   task automatic cycle();
-    bit    do_flush, do_commit, disp, exec_now, bad;
+    bit    do_flush, do_commit, disp, exec_now, bad, two, gap, go;
+    int    nd;
+    op_t   o2, od;
+    uop_t  ud;
     int    e, k, exec_seq, cand [$], cut, bseq, kc;
     op_t   o;
     fl_t   f, h;
@@ -373,13 +391,32 @@ module lsq_tb;
     shift_chk    = commit_load && !bad;
     shift_v1     = load_violation[1];
 
-    // Dispatch the next op (in a flush cycle: a junk one, which must be ignored)
-    disp        = (pi_next < prog.size()) && ($urandom_range(0, 99) < p_disp) && !bad;
-    alloc_valid = disp || (do_flush && $urandom_range(0, 1) == 1);
-    o           = (pi_next < prog.size()) ? prog[pi_next] : rand_op();
-    alloc_uop   = mk_uop(o, seq_next);
-    alloc_uop.lq_idx = lq_tail;
-    alloc_uop.sq_idx = sq_tail;
+    // Dispatch the next op, maybe the one after it too, or the next op behind a
+    // non-LSQ uop (in a flush cycle: junk ones, which must be ignored). Slot 1
+    // gets lq_idx / sq_idx past slot 0's load or store, as in core_top.
+    disp = (pi_next < prog.size()) && ($urandom_range(0, 99) < p_disp) && !bad;
+    gap  = disp && ($urandom_range(0, 99) < p_gap);
+    two  = disp && !gap && (pi_next + 1 < prog.size()) && ($urandom_range(0, 99) < p_two);
+    o    = (pi_next < prog.size()) ? prog[pi_next] : rand_op();
+    o2   = (pi_next + 1 < prog.size()) ? prog[pi_next + 1] : rand_op();
+    alloc_valid = '0;
+    if (gap) begin
+      alloc_uop[0]           = '0;              // say, an add: no load, no store
+      alloc_uop[0].rob_idx   = rob_idx_t'(seq_next - 1);
+      alloc_uop[1]           = mk_uop(o, seq_next);
+      alloc_uop[1].lq_idx    = lq_tail;
+      alloc_uop[1].sq_idx    = sq_tail;
+      alloc_valid[1]         = 1'b1;
+    end else begin
+      alloc_uop[0]           = mk_uop(o, seq_next);
+      alloc_uop[0].lq_idx    = lq_tail;
+      alloc_uop[0].sq_idx    = sq_tail;
+      alloc_uop[1]           = mk_uop(o2, seq_next + 2);   // offered or not, it must not matter to slot 0
+      alloc_uop[1].lq_idx    = lq_tail + LQ_W'(o.ld);
+      alloc_uop[1].sq_idx    = sq_tail + SQ_W'(!o.ld);
+      alloc_valid[0]         = disp || (do_flush && $urandom_range(0, 1) == 1);
+      alloc_valid[1]         = two || (do_flush && alloc_valid[0] && $urandom_range(0, 1) == 1);
+    end
 
     // Execute one op whose delay has passed, any of them (in a flush cycle: still
     // driven, and must be ignored)
@@ -535,42 +572,53 @@ module lsq_tb;
       idle = 0;
     end
 
-    // ---- Dispatch
-    if (disp && !do_flush && alloc_ready) begin
-      if (o.ld) check(int'(lq_tail) == lq_t, $sformatf("lq_tail %0d, expected %0d", lq_tail, lq_t));
-      if (o.ld) foreach (mq_id[i])
-        check(int'(mq_id[i]) != lq_t, $sformatf("a load given slot %0d while its old read is outstanding", lq_t));
-      if (o.ld) check(!(dmem_resp.valid && int'(dmem_resp.id) == lq_t),
-                      $sformatf("a load given slot %0d in the cycle its old read answers", lq_t));
-      else      check(int'(sq_tail) == sq_t, $sformatf("sq_tail %0d, expected %0d", sq_tail, sq_t));
-      if (o.ld) lq_t = (lq_t + 1) % LQ_DEPTH;
-      else      sq_t = (sq_t + 1) % SQ_DEPTH;
-      f.executed = 1'b0;
-      f.exec_cyc = 0;
-      f.got      = 1'b0;
-      f.got_cyc  = 0;
-      f.val      = '0;
-      f.pi       = pi_next;
-      f.seq      = seq_next;
-      f.o        = o;
-      f.u        = alloc_uop;
-      f.ready_at = cyc + 1 + o.delay;
-      fl.push_back(f);
-      pi_next++;
-      seq_next += 2;                              // every other ROB index: room for branches
-    end
-    if (disp && !do_flush && !alloc_ready) begin
-      // Only a full queue of its own kind may refuse it, or for a load, a read
-      // still due to the slot it would get
-      bit slot_busy = 1'b0;
-      if (o.ld) foreach (mq_id[i]) if (int'(mq_id[i]) == lq_t) slot_busy = 1'b1;
-      if (o.ld && dmem_resp.valid && int'(dmem_resp.id) == lq_t) slot_busy = 1'b1;   // answered now: free next cycle
-      k = 0;
-      foreach (fl[i]) if (fl[i].o.ld == o.ld) k++;
-      if (!o.ld) foreach (wq[i]) k++;             // completed stores still hold their slot
-      if (slot_busy) n_slot_wait++;
-      check(slot_busy || k >= (o.ld ? LQ_DEPTH : SQ_DEPTH) - 1,
-            $sformatf("alloc refused a %s with only %0d in its queue", o.ld ? "load" : "store", k));
+    // ---- Dispatch, slot by slot (slot 1 only if slot 0 went)
+    // alloc_ready is cumulative: slot 1 has room only if slots 0 and 1 both fit.
+    if (!gap) check(alloc_ready[0] || !alloc_ready[1], "alloc_ready[1] without alloc_ready[0]");
+    nd = gap ? 1 : two ? 2 : 1;
+    go = disp && !do_flush;
+    for (int j = 0; j < nd && go; j++) begin
+      int sl = gap ? 1 : j;
+      od = (j == 0) ? o : o2;
+      ud = alloc_uop[sl];
+      if (alloc_ready[sl]) begin
+        if (od.ld) check(int'(ud.lq_idx) == lq_t, $sformatf("slot %0d: load queue slot %0d, expected %0d", sl, ud.lq_idx, lq_t));
+        if (od.ld) foreach (mq_id[i])
+          check(int'(mq_id[i]) != lq_t, $sformatf("a load given slot %0d while its old read is outstanding", lq_t));
+        if (od.ld) check(!(dmem_resp.valid && int'(dmem_resp.id) == lq_t),
+                         $sformatf("a load given slot %0d in the cycle its old read answers", lq_t));
+        else       check(int'(ud.sq_idx) == sq_t, $sformatf("slot %0d: store queue slot %0d, expected %0d", sl, ud.sq_idx, sq_t));
+        if (od.ld) lq_t = (lq_t + 1) % LQ_DEPTH;
+        else       sq_t = (sq_t + 1) % SQ_DEPTH;
+        f.executed = 1'b0;
+        f.exec_cyc = 0;
+        f.got      = 1'b0;
+        f.got_cyc  = 0;
+        f.val      = '0;
+        f.pi       = pi_next;
+        f.seq      = seq_next;
+        f.o        = od;
+        f.u        = ud;
+        f.ready_at = cyc + 1 + od.delay;
+        fl.push_back(f);
+        pi_next++;
+        seq_next += 2;                            // every other ROB index: room for branches
+        if (j == 1) n_pair++;
+        if (gap)    n_gap++;
+      end else begin
+        // Only a full queue of its own kind may refuse it, or for a load, a read
+        // still due to the slot it would get. (Slot 0's op, if it went, is in fl.)
+        bit slot_busy = 1'b0;
+        if (od.ld) foreach (mq_id[i]) if (int'(mq_id[i]) == lq_t) slot_busy = 1'b1;
+        if (od.ld && dmem_resp.valid && int'(dmem_resp.id) == lq_t) slot_busy = 1'b1;   // answered now: free next cycle
+        k = 0;
+        foreach (fl[i]) if (fl[i].o.ld == od.ld) k++;
+        if (!od.ld) foreach (wq[i]) k++;          // completed stores still hold their slot
+        if (slot_busy) n_slot_wait++;
+        check(slot_busy || k >= (od.ld ? LQ_DEPTH : SQ_DEPTH) - 1,
+              $sformatf("slot %0d: alloc refused a %s with only %0d in its queue", sl, od.ld ? "load" : "store", k));
+        go = 1'b0;                                // and nothing after it
+      end
     end
 
     // ---- Execute
@@ -710,20 +758,25 @@ module lsq_tb;
     repeat (15) cycle();
     t_st = 0;
     foreach (fl[i]) if (!fl[i].o.ld) t_st++;
-    check(t_st == SQ_DEPTH && !alloc_ready, $sformatf("full: %0d stores in, alloc_ready %0d", t_st, alloc_ready));
+    check(t_st == SQ_DEPTH && !alloc_ready[0], $sformatf("full: %0d stores in, alloc_ready %0d", t_st, alloc_ready[0]));
     // Probe for one cycle with everything else held off
     @(negedge clk);
-    alloc_valid    = 1'b0;
+    alloc_valid    = '0;
     in_valid       = 1'b0;
     commit_store   = 1'b0;
     commit_load    = 1'b0;
     out_ready      = 1'b0;
     dmem_req_ready = 1'b0;
     dmem_resp      = '0;
-    alloc_uop      = mk_uop(mk(0, 3'b010, BASE, 0), 0);
-    #1 check(!alloc_ready, "full store queue: a store must be refused");
-    alloc_uop      = mk_uop(mk(1, 3'b010, BASE, 0), 0);
-    #1 check(alloc_ready, "full store queue: a load must still be accepted");
+    alloc_uop      = '0;
+    alloc_uop[0]   = mk_uop(mk(0, 3'b010, BASE, 0), 0);
+    #1 check(!alloc_ready[0], "full store queue: a store must be refused");
+    alloc_uop[0]   = mk_uop(mk(1, 3'b010, BASE, 0), 0);
+    #1 check(alloc_ready[0], "full store queue: a load must still be accepted");
+    alloc_uop[1]   = mk_uop(mk(0, 3'b010, BASE, 0), 0);
+    #1 check(alloc_ready[0] && !alloc_ready[1], "full store queue: a load, then a store behind it: only the load");
+    alloc_uop[1]   = mk_uop(mk(1, 3'b010, BASE, 0), 0);
+    #1 check(alloc_ready[1], "full store queue: two loads both fit");
     run_prog();
 
     // 8. Misprediction with a load's read in flight (memory latency 7): every op
@@ -761,17 +814,60 @@ module lsq_tb;
     lat_max  = 8;
     p_br     = 15;
     p_alter  = 50;
+    p_two    = 50;
+    p_gap    = 15;
     for (int r = 0; r < 2; r++) begin
       do_reset();
       prog.delete();
       for (int i = 0; i < 3000; i++) prog.push_back(rand_op());
       run_prog(200000);
-      $display("random %0d: %0d loads, %0d stores committed, %0d memory reads (up to %0d at once, %0d answered out of order), %0d flushes (%0d with a read in flight), %0d mispredictions (%0d ops dropped), %0d loads waited for their slot",
-               r, n_ld, n_st, n_reads, max_reads, n_ooo, n_flush, n_flush_busy, n_br, n_killed, n_slot_wait);
+      $display("random %0d: %0d loads, %0d stores committed, %0d memory reads (up to %0d at once, %0d answered out of order), %0d flushes (%0d with a read in flight), %0d mispredictions (%0d ops dropped), %0d loads waited for their slot, %0d cycles dispatched two, %0d ops behind a non-LSQ uop",
+               r, n_ld, n_st, n_reads, max_reads, n_ooo, n_flush, n_flush_busy, n_br, n_killed, n_slot_wait,
+               n_pair, n_gap);
       check(max_reads >= 3 && n_ooo > 50, "random: too few reads overlapping to mean anything");
       check(n_flush > 20 && n_flush_busy > 0, "random: too few flushes to mean anything");
       check(n_br > 20 && n_killed > 50, "random: too few mispredictions to mean anything");
+      check(n_pair > 300 && n_gap > 200, "random: too few double dispatches");
     end
+
+    // 10. Two in one cycle. A slow store and a load of the same word: the load
+    //     must count the store (dispatched with it) as older, so it is flushed,
+    //     not left with a stale value.
+    defaults();
+    p_two = 100;
+    do_reset();
+    prog = '{mk(0, 3'b010, BASE + 4, 15, 32'hcafef00d), mk(1, 3'b010, BASE + 4, 0)};
+    run_prog();
+    check(n_pair == 1, $sformatf("store and load together: %0d pairs dispatched, expected 1", n_pair));
+    check(n_flush >= 1, $sformatf("store and load together: %0d flushes, expected at least 1", n_flush));
+
+    //     Loads into a load queue that does not drain (no commits): one alone,
+    //     then two at a time, so the last pair finds one slot and only its
+    //     first load goes.
+    defaults();
+    p_commit = 0;
+    do_reset();
+    prog.delete();
+    for (int i = 0; i < LQ_DEPTH + 1; i++) prog.push_back(mk(1, 3'b010, BASE + 4 * (i % WORDS), 0));
+    cycle();
+    p_two = 100;
+    for (int i = 0; i < 8; i++) cycle();
+    t_ld = 0;
+    foreach (fl[i]) if (fl[i].o.ld) t_ld++;
+    check(t_ld == LQ_DEPTH && n_pair == LQ_DEPTH / 2 - 1 && pi_next == LQ_DEPTH,
+          $sformatf("loads in pairs: %0d in the load queue after %0d pairs (next op %0d), expected %0d",
+                    t_ld, n_pair, pi_next, LQ_DEPTH));
+    p_commit = 100;
+    run_prog();
+
+    //     A store in slot 1 behind a uop not for the LSQ, then loads that read it
+    defaults();
+    p_gap = 100;
+    do_reset();
+    prog = '{mk(0, 3'b010, BASE + 12, 0, 32'h0badf00d), mk(1, 3'b010, BASE + 12, 2),
+             mk(0, 3'b000, BASE + 13, 0, 32'h77), mk(1, 3'b100, BASE + 13, 2)};
+    run_prog();
+    check(n_gap == 4, $sformatf("behind a non-LSQ uop: %0d ops went in slot 1, expected 4", n_gap));
 
     $display("load_violation[1]: checked %0d times, %0d of them set", n_shift, n_shift_viol);
     check(n_shift_viol >= 5, "load_violation[1]: too few violated loads behind a committing one");

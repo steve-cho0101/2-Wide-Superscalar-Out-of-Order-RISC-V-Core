@@ -20,8 +20,9 @@ superscalar fetch, multicore / coherence.
 
 ![Block diagram](processor-diagram.svg)
 
-One instruction per cycle enters the pipeline; up to one per unit per cycle
-issues out of order; up to `WIDTH` per cycle commit (1 by default; see
+One instruction per cycle is fetched; up to `WIDTH` per cycle are decoded,
+renamed and dispatched; up to one per unit per cycle issues out of order; up
+to `WIDTH` per cycle commit (1 by default; see
 [Superscalar](#superscalar-plan)).
 
 ## Parameters
@@ -30,7 +31,7 @@ All in `rtl/core_pkg.sv`.
 
 | Parameter | Value | Notes |
 |---|---|---|
-| Width | `WIDTH=1` (default), 2 | Instructions committed per cycle, ALUs and CDBs; fetch, rename and dispatch widen in steps 14-15 (see [Superscalar](#superscalar-plan)) |
+| Width | `WIDTH=1` (default), 2 | Instructions decoded, renamed, dispatched and committed per cycle, ALUs and CDBs; fetch widens in step 15 (see [Superscalar](#superscalar-plan)) |
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
 | Issue queue | 16 entries, unified | Oldest-ready select as a tree, 60 gate levels (see [Synthesis](#synthesis)); splitting per unit not needed for timing |
@@ -177,9 +178,8 @@ in flight, five cycles each): `bp_patterns` goes 0.172 / 0.188 / 0.200.
 ## Performance
 
 `rtl/perf_counters.sv` counts, every cycle, what each of the `WIDTH` commit
-slots did and what the dispatch slot did (dispatch is one per cycle until step
-14), so the commit counters add up to `WIDTH` times the cycle count and the
-dispatch counters to the cycle count:
+slots did and what each of the `WIDTH` dispatch slots did, so each set of
+counters adds up to `WIDTH` times the cycle count:
 
 - **Commit slots**: an instruction committed; a flush; the ROB had no more
   entries; a group rule (`WIDTH` > 1 only, see Superscalar); or the entry was
@@ -188,12 +188,14 @@ dispatch counters to the cycle count:
   count under the reason the first of them did not commit, since an
   instruction holding up the group holds up every slot after it. This says
   which instructions are slow.
-- **Dispatch slot**: an instruction went into the ROB (right path or not); a
+- **Dispatch slots**: an instruction went into the ROB (right path or not); a
   misprediction or flush cycle; nothing to dispatch since a redirect (refill);
   nothing to dispatch otherwise (fetch: waiting for instruction memory); or
   the instruction was held, by the first full resource from the back: ROB,
-  issue queue, load or store queue, then rename (no free register, no free
-  checkpoint). This says which resource runs out.
+  issue queue, load or store queue, then rename (a branch or jump ahead of it
+  in the group, `WIDTH` > 1 only; no free register; no free checkpoint). As
+  with commit, the slots that go count as dispatched and the rest under the
+  reason the first of them did not go. This says which resource runs out.
 
 They also count loads, stores, branches, mispredictions, flushes and ROB
 occupancy. tb_top prints them as they were when the program's store to TOHOST
@@ -463,9 +465,9 @@ Per stage, for `WIDTH=2`:
 | Stage | Now | 2-wide | Rule that keeps it simple **(open)** |
 |---|---|---|---|
 | Fetch | one word per request, predecoded | two words per request (pc and pc + 4, same 16-byte line), both predecoded | A packet ends after a branch or jump, and at the end of a line: at most one control instruction per packet, so the history and return stack change at most once per cycle |
-| Decode | one decoder | two | |
-| Rename | RAT lookup, one free register, one checkpoint | two lookups; the second instruction's sources and `prd_old` take the first's `prd` when it writes the same register; two free registers | A branch or jump ends the group: its checkpoint is the RAT after it, never after a younger instruction in the same cycle |
-| Dispatch | ROB, issue queue, LSQ: one entry each | two allocation ports each | In order: the second goes only if the first does |
+| Decode (done, step 14) | one decoder | two, on the fetch queue's two oldest entries | Until step 15 fetch still brings one instruction per cycle, so a pair forms only when the queue has filled behind a stall |
+| Rename (done, step 14) | RAT lookup, one free register, one checkpoint | two lookups; the second instruction's sources and `prd_old` take the first's `prd` when it writes the same register (and such a source is not ready); two free registers | A branch or jump ends the group: its checkpoint is the RAT after it, never after a younger instruction in the same cycle |
+| Dispatch (done, step 14) | ROB, issue queue, LSQ: one entry each | two allocation ports each | In order: the second goes only if the first does, and each port's ready says whether slots 0..k all fit. In the LSQ a load behind a store in the same group counts that store as older |
 | Issue (done, step 13) | one ALU | two ALUs | Each ALU uop's ALU is fixed at dispatch by its ROB index (`rob_idx % WIDTH`: consecutive instructions, so the two of a dispatch group, go to different ALUs), so each ALU keeps its own select tree; branches and jumps go to ALU 0 only, so there is still one branch resolution per cycle. ALU 1 drops a waiting result younger than a mispredicted branch |
 | CDB (done, step 13) | one result per cycle | two | Two winners per cycle from the arbiter (round robin, in order on buses 0 and 1); the register file gets a second write port, wakeup and the busy bypass compare against both |
 | Commit (done, step 12) | one instruction | two | The second commits only if the first does. A group stops before: a load or store after a store (one write port into the store queue's completed part, and a store's violation check runs as it commits, so a younger load must see its result a cycle later); a branch or `jalr` after another (the predictor trains one per cycle); a violated load (it flushes from the head next cycle) |
@@ -517,7 +519,7 @@ Superscalar (see [Superscalar (plan)](#superscalar-plan)); every step keeps
 - [x] 13. Second ALU and second CDB: CDB arbiter with two grants, register file
       write and read ports, wakeup and busy bypass on both CDBs, ROB done
       from both; ALU chosen at dispatch (by ROB index), branches on ALU 0 only
-- [ ] 14. Rename and dispatch `WIDTH` per cycle: same-cycle dependency check,
+- [x] 14. Rename and dispatch `WIDTH` per cycle: same-cycle dependency check,
       two free registers, a branch ends the group; two allocation ports into
       the ROB, issue queue and LSQ; `WIDTH` dispatch slots in the counters
 - [ ] 15. Fetch and decode `WIDTH` per cycle: two words per request (I-cache,

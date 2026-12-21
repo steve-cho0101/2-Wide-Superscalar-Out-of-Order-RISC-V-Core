@@ -16,6 +16,39 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-20: Rename and dispatch WIDTH per cycle, as an in-order prefix
+
+Context: Step 14. Rename is where two instructions in one cycle stop being
+two copies of one: the second may read or overwrite what the first writes,
+and both may want a free register and a checkpoint.
+Options: (a) rename the second from the RAT the first leaves, by chaining two
+RAT writes in one cycle (a long path through the RAT); (b) read both from the
+RAT as it is and patch the second: where an older slot of the group writes
+its source or rd, take that slot's new register instead (a compare per pair
+of slots, the usual approach). For the group's shape: let any slot go when it
+can, or only a prefix (slot k only if slot k-1 goes).
+Decision: (b), and a prefix everywhere. A source taken from an older slot is
+never ready (that result cannot exist yet), even if its old register happens
+to be on a bus that cycle. The k-th writer gets the k-th free register, so the
+free list hands out up to `WIDTH` at once and a checkpoint saves its head
+after them. A branch or jump ends the group, so at most one checkpoint per
+cycle and it is simply the RAT after the whole group. Dispatch takes a
+prefix too: each of the ROB, issue queue and LSQ has `WIDTH` allocation
+ports whose ready says "slots 0..k all fit", computed from the uops (not from
+the valids, which depend on it), and core_top ANDs them along the slots. In
+the LSQ a load gets the store-queue tail plus the stores ahead of it in the
+group as its "older stores" mark; without that, a load dispatched with an
+older store to the same word would bypass it unseen. lsq_tb catches that
+directly; in the core it fails few random programs, because such pairs are
+still rare. Fetch now offers the two oldest queue entries, and there are
+`WIDTH` decoders. The dispatch counters count `WIDTH` slots, with a new
+reason: a branch ahead in the group.
+Result: `make perf` at `WIDTH=1` is identical (all 80 rows); 300 random
+programs pass at `WIDTH=2`. IPC at `WIDTH=2` does not move (bp_sort 0.916,
+mem_order 0.516, isa_edge 0.439, as after step 13): fetch still brings one
+instruction per cycle, so about half the dispatch slots wait for fetch and a
+pair forms only when the queue has filled behind a stall. Step 15 widens fetch.
+
 ## 2026-12-20: WIDTH ALUs and CDBs; the ALU picked by ROB index
 
 Context: Step 13. Two instructions per cycle need two ALUs to run on and two

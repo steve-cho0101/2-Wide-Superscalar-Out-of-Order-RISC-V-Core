@@ -26,7 +26,10 @@
 //      commits, allocation refused); behind the head it stops the group and
 //      flushes the next cycle
 //   8. 20000 random cycles with every kind, violations and mispredictions;
-//      up to WIDTH completions a cycle, one per CDB
+//      up to WIDTH completions a cycle, one per CDB, and up to WIDTH
+//      allocations
+//   9. WIDTH > 1: two allocations in one cycle take consecutive slots; with
+//      one entry free, only the first
 //
 // Inputs change on the falling edge. commit_valid depends on
 // store_commit_ready and load_violation in the same cycle, so outputs are
@@ -47,8 +50,9 @@ module rob_tester
   localparam int K_ALU = 0, K_STORE = 1, K_LOAD = 2, K_BR = 3, K_JAL = 4, K_JALR = 5;
 
   logic                     rst;
-  logic                     alloc_valid, alloc_ready, store_commit_ready, flush;
-  uop_t                     alloc_uop;
+  logic                     store_commit_ready, flush;
+  logic  [WIDTH-1:0]        alloc_valid, alloc_ready;
+  uop_t  [WIDTH-1:0]        alloc_uop;
   logic  [WIDTH-1:0]        commit_valid, commit_br_taken, commit_br_mispredict;
   uop_t  [WIDTH-1:0]        commit_uop;
   word_t [WIDTH-1:0]        commit_br_target;
@@ -105,6 +109,7 @@ module rob_tester
   int n_viol_stop;                // a violated load behind the head stopped the group
   int n_flush;
   int n_cdb2;                     // completions on bus 1
+  int n_alloc2;                   // cycles with two allocations
 
   function automatic int find(int tag);
     for (int i = 0; i < q_tag.size(); i++) if (q_tag[i] == tag) return i;
@@ -130,28 +135,31 @@ module rob_tester
   // br_tag:    resolve this entry as a branch (-1: none); br_bad = mispredicted
   // viol_tag:  the LSQ marks this load violated, from this cycle on (-1: none)
   // cdb_tag2:  complete this entry on bus 1 (WIDTH > 1; -1: none)
-  int last_tag;                   // tag given to the last allocation
+  // alloc2/kind2: allocate a second entry in slot 1 (WIDTH > 1, with alloc);
+  //            its tag is next_tag + 1
+  int last_tag;                   // tag given to the last allocation (slot 0)
+  int last_tag2;                  // ... and to slot 1's
   int last_n;                     // entries committed by the last step
   bit last_flush;
 
   task automatic step(bit alloc, int kind = K_ALU, int cdb_tag = -1,
                       bit st_ready = 1, int br_tag = -1, bit br_bad = 1, int viol_tag = -1,
-                      int cdb_tag2 = -1);
+                      int cdb_tag2 = -1, bit alloc2 = 0, int kind2 = K_ALU);
     bit exp_cv [WIDTH];
     bit exp_viol [WIDTH], exp_group [WIDTH];
-    bit prev, st_before, tr_before, ok, exp_flush, did_alloc, recover;
+    bit prev, st_before, tr_before, ok, exp_flush, did_alloc, did_alloc2, recover;
     int ci, ci2, bi, vi, n, nld, size0;
 
     @(negedge clk);
-    alloc_valid           = alloc;
-    alloc_uop             = '0;
-    alloc_uop.d.pc        = word_t'(next_tag * 4);
-    alloc_uop.d.is_store  = (kind == K_STORE);
-    alloc_uop.d.is_load   = (kind == K_LOAD);
-    alloc_uop.d.is_branch = (kind == K_BR);
-    alloc_uop.d.is_jal    = (kind == K_JAL);
-    alloc_uop.d.is_jalr   = (kind == K_JALR);
-    alloc_uop.prd         = preg_t'(next_tag);
+    if (alloc2 && (WIDTH < 2 || !alloc)) fail("testbench bug: slot 1 without slot 0, or at WIDTH 1");
+    alloc_valid    = '0;
+    alloc_uop      = '0;
+    alloc_valid[0] = alloc;
+    alloc_uop[0]   = mk_uop(next_tag, kind);
+    if (WIDTH > 1) begin
+      alloc_valid[1 % WIDTH] = alloc2;
+      alloc_uop[1 % WIDTH]   = mk_uop(next_tag + 1, kind2);
+    end
     store_commit_ready    = st_ready;
 
     vi = (viol_tag >= 0) ? find(viol_tag) : -1;
@@ -214,9 +222,11 @@ module rob_tester
     exp_flush = exp_viol[0];
 
     // ---- Outputs
-    checks++;
-    if (alloc_ready !== (q_tag.size() < ROB_DEPTH))
-      fail($sformatf("alloc_ready=%0d with %0d entries", alloc_ready, q_tag.size()));
+    for (int k = 0; k < WIDTH; k++) begin
+      checks++;
+      if (alloc_ready[k] !== (q_tag.size() + k < ROB_DEPTH))
+        fail($sformatf("alloc_ready[%0d]=%0d with %0d entries", k, alloc_ready[k], q_tag.size()));
+    end
     if (tail_idx !== rob_idx_t'(tail_slot))
       fail($sformatf("tail_idx=%0d, expected %0d", tail_idx, tail_slot));
     if (head_idx !== rob_idx_t'(head_slot()))
@@ -293,7 +303,8 @@ module rob_tester
       commits++;
     end
     recover   = (bi >= 0) && br_bad;
-    did_alloc = alloc && !recover && !exp_flush && size0 < ROB_DEPTH;
+    did_alloc  = alloc && !recover && !exp_flush && size0 < ROB_DEPTH;
+    did_alloc2 = did_alloc && alloc2 && size0 + 1 < ROB_DEPTH;
     if (exp_flush) begin
       tail_slot = q_slot[0];
       q_tag.delete();  q_slot.delete();  q_kind.delete();  q_done.delete();  q_viol.delete();
@@ -308,22 +319,40 @@ module rob_tester
       end
       tail_slot = (q_slot[bi] + 1) % ROB_DEPTH;
     end else if (did_alloc) begin
-      q_tag.push_back(next_tag);
-      q_slot.push_back(tail_slot);
-      q_kind.push_back(kind);
-      q_done.push_back(1'b0);
-      q_viol.push_back(1'b0);
-      tail_slot = (tail_slot + 1) % ROB_DEPTH;
+      m_alloc(next_tag, kind);
+      if (did_alloc2) m_alloc(next_tag + 1, kind2);
     end
     last_tag   = did_alloc ? next_tag : -1;
+    last_tag2  = did_alloc2 ? next_tag + 1 : -1;
     last_n     = n;
     last_flush = exp_flush;
-    next_tag++;
+    next_tag  += alloc2 ? 2 : 1;
   endtask
+
+  function automatic uop_t mk_uop(int tag, int kind);
+    uop_t u       = '0;
+    u.d.pc        = word_t'(tag * 4);
+    u.d.is_store  = (kind == K_STORE);
+    u.d.is_load   = (kind == K_LOAD);
+    u.d.is_branch = (kind == K_BR);
+    u.d.is_jal    = (kind == K_JAL);
+    u.d.is_jalr   = (kind == K_JALR);
+    u.prd         = preg_t'(tag);
+    return u;
+  endfunction
+
+  function automatic void m_alloc(int tag, int kind);
+    q_tag.push_back(tag);
+    q_slot.push_back(tail_slot);
+    q_kind.push_back(kind);
+    q_done.push_back(1'b0);
+    q_viol.push_back(1'b0);
+    tail_slot = (tail_slot + 1) % ROB_DEPTH;
+  endfunction
 
   task automatic do_reset();
     rst = 1'b1;
-    alloc_valid = 1'b0;  cdb = '0;  br = '0;  store_commit_ready = 1'b1;  load_violation = '0;
+    alloc_valid = '0;  cdb = '0;  br = '0;  store_commit_ready = 1'b1;  load_violation = '0;
     @(negedge clk);
     @(negedge clk);
     rst = 1'b0;
@@ -475,11 +504,14 @@ module rob_tester
     do_reset();
     n_commit_start = commits;
     for (int cyc = 0; cyc < 20000 && errors < 10; cyc++) begin
-      bit a, sr, bad;
-      int kind, ctag, ctag2, btag, vtag, r;
+      bit a, a2, sr, bad;
+      int kind, kind2, ctag, ctag2, btag, vtag, r;
       a    = ($urandom_range(0, 3) != 0);
+      a2   = WIDTH > 1 && a && $urandom_range(0, 1) == 1;
       r    = $urandom_range(0, 15);
       kind = r < 7 ? K_ALU : r < 9 ? K_STORE : r < 12 ? K_LOAD : r < 14 ? K_BR : r < 15 ? K_JAL : K_JALR;
+      r    = $urandom_range(0, 15);
+      kind2 = r < 7 ? K_ALU : r < 9 ? K_STORE : r < 12 ? K_LOAD : r < 14 ? K_BR : r < 15 ? K_JAL : K_JALR;
       sr   = ($urandom_range(0, 7) != 0);
       ctag = -1;  ctag2 = -1;  btag = -1;  vtag = -1;  bad = 0;
 
@@ -514,7 +546,8 @@ module rob_tester
       if (loads.size() > 0 && $urandom_range(0, 39) == 0)
         vtag = loads[$urandom_range(0, loads.size() - 1)];
 
-      step(a, kind, ctag, sr, btag, bad, vtag, ctag2);
+      step(a, kind, ctag, sr, btag, bad, vtag, ctag2, a2, kind2);
+      n_alloc2 += int'(last_tag2 >= 0);
     end
     repeat (80) begin                                   // finish everything left
       cands.delete();
@@ -526,12 +559,29 @@ module rob_tester
 
     $display("WIDTH=%0d random: %0d commits, %0d mispredicts (%0d with the branch slot below the head's), %0d flushes",
              WIDTH, commits - n_commit_start, n_recover, n_wrapped, n_flush);
-    $display("WIDTH=%0d overall: %0d cycles with every slot committing, %0d group-rule stops, %0d stops at a violated load behind the head, %0d completions on bus 1",
-             WIDTH, n_full_groups, n_group_stop, n_viol_stop, n_cdb2);
+    $display("WIDTH=%0d overall: %0d cycles with every slot committing, %0d group-rule stops, %0d stops at a violated load behind the head, %0d completions on bus 1, %0d double allocations",
+             WIDTH, n_full_groups, n_group_stop, n_viol_stop, n_cdb2, n_alloc2);
     if (WIDTH > 1) begin
       checks++;
-      if (n_full_groups < 1000 || n_group_stop < 100 || n_viol_stop < 5 || n_cdb2 < 1000)
-        fail("random: too few full groups, group-rule stops or violated loads behind the head");
+      if (n_full_groups < 1000 || n_group_stop < 100 || n_viol_stop < 5 || n_cdb2 < 1000 || n_alloc2 < 1000)
+        fail("random: too few full groups, group-rule stops, violated loads behind the head, or double allocations");
+    end
+
+    // ---- 9. Two allocations in one cycle ----------------------------------------------
+    if (WIDTH > 1) begin
+      int s0;
+      do_reset();
+      for (int i = 0; i < 3; i++) step(1);              // tail at 3
+      s0 = tail_slot;
+      step(1, K_ALU, -1, 1, -1, 1, -1, -1, 1, K_LOAD);   // both go in (step checks tail_idx after)
+      checks++;
+      if (last_tag < 0 || last_tag2 < 0 || q_slot[q_slot.size() - 2] != s0 || q_slot[q_slot.size() - 1] != s0 + 1)
+        fail("two allocations: should take two consecutive slots");
+      while (q_tag.size() < ROB_DEPTH - 1) step(1);
+      step(1, K_ALU, -1, 1, -1, 1, -1, -1, 1, K_ALU);   // one entry free: slot 0 only
+      checks++;
+      if (last_tag < 0 || last_tag2 >= 0) fail("one entry free: only slot 0 should go in");
+      step(0);                                          // tail_idx checked against the model
     end
     finished = 1;
   end

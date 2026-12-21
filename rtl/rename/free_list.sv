@@ -2,21 +2,24 @@
 // FIFO of free physical registers. Starts holding registers NUM_AREGS..NUM_PREGS-1
 // (registers 0..31 hold the initial architectural state).
 //
-// Up to WIDTH registers come back per cycle (one per committing instruction
-// that writes rd); they go in at the tail in program order.
+// Up to WIDTH registers are handed out per cycle (one per renamed instruction
+// that writes rd: alloc_preg[j] is the j-th), and up to WIDTH come back (one
+// per committing instruction that writes rd), at the tail in program order.
 //
 
 module free_list
   import core_pkg::*;
 #(
-  parameter int WIDTH = 1                    // frees per cycle
+  parameter int WIDTH = 1                    // allocations and frees per cycle
 )(
   input  logic     clk,
   input  logic     rst,
 
-  input  logic     alloc,
-  output preg_t    alloc_preg,
-  output logic     can_alloc,
+  // Take the first alloc_n of alloc_preg (more than are free: only those).
+  // can_alloc[j]: at least j + 1 are free. Both show the list before this cycle.
+  input  logic  [$clog2(WIDTH+1)-1:0] alloc_n,
+  output preg_t [WIDTH-1:0] alloc_preg,
+  output logic  [WIDTH-1:0] can_alloc,
 
   // Bit k: commit slot k frees free_preg[k]. Any subset, kept in slot order.
   input  logic  [WIDTH-1:0] free_valid,
@@ -46,11 +49,21 @@ module free_list
   logic [PTR_W:0] tail;                         // where the next freed register goes
   logic [PTR_W:0] saved_head [NUM_CKPTS];       // head at each unresolved branch
   logic [PTR_W:0] cmt_head;                     // head as of the last committed allocation
-  logic           do_alloc;
+  logic [PTR_W:0] n_free;                       // registers free, 0..DEPTH
+  logic [PTR_W:0] n_take;                       // registers handed out this cycle
 
-  assign can_alloc  = (head != tail);
-  assign alloc_preg = slots[head[PTR_W-1:0]];   // visible before rename commits to taking it
-  assign do_alloc   = alloc && can_alloc;
+  // Visible before rename commits to taking them
+  assign n_free = tail - head;
+  always_comb begin
+    logic [PTR_W:0] h;
+    n_take = '0;
+    for (int j = 0; j < WIDTH; j++) begin
+      h             = head + (PTR_W+1)'(j);
+      alloc_preg[j] = slots[h[PTR_W-1:0]];
+      can_alloc[j]  = n_free > (PTR_W+1)'(j);
+      if (can_alloc[j] && (PTR_W+1)'(j) < (PTR_W+1)'(alloc_n)) n_take = n_take + 1'b1;
+    end
+  end
 
   always_ff @(posedge clk) begin
     logic [PTR_W:0] t, c;
@@ -85,11 +98,13 @@ module free_list
       // committing in that same cycle.
       if (flush) head <= cmt_head;
       else if (ckpt_restore) head <= saved_head[ckpt_restore_id];
-      else if (do_alloc) head <= head + 1'b1;
+      else head <= head + n_take;
 
-      // Checkpoint: the head after this cycle's allocation, because a jalr
-      // that takes a checkpoint also allocates its own prd, and that one is kept.
-      if (ckpt_save) saved_head[ckpt_save_id] <= do_alloc ? head + 1'b1 : head;
+      // Checkpoint: the head after this cycle's allocations, because a jalr
+      // that takes a checkpoint also allocates its own prd, and that one is
+      // kept; a branch ends its rename group, so every other allocation of the
+      // cycle is older than it and is kept too.
+      if (ckpt_save) saved_head[ckpt_save_id] <= head + n_take;
     end
   end
 

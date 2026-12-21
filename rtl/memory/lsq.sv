@@ -66,15 +66,18 @@
 module lsq
   import core_pkg::*;
 #(
-  parameter int WIDTH = 1                    // commits per cycle
+  parameter int WIDTH = 1                    // dispatches and commits per cycle
 )(
   input  logic            clk,
   input  logic            rst,
 
-  // Dispatch
-  input  logic            alloc_valid,
-  output logic            alloc_ready,
-  input  uop_t            alloc_uop,
+  // Dispatch, up to WIDTH per cycle, slot 0 oldest. alloc_valid[k]: slot k is
+  // a load or store and is dispatched. alloc_ready[k]: the loads and stores
+  // among slots 0..k all fit (computed from the uops, not alloc_valid). In a
+  // slot, loads get lq_tail + (loads in older slots), stores likewise.
+  input  logic [WIDTH-1:0] alloc_valid,
+  output logic [WIDTH-1:0] alloc_ready,
+  input  uop_t [WIDTH-1:0] alloc_uop,
   output logic [LQ_W-1:0] lq_tail,
   output logic [SQ_W-1:0] sq_tail,
 
@@ -194,9 +197,34 @@ module lsq
   assign lq_full = (lq_tl[LQ_W] != lq_head[LQ_W]) && (lq_tl[LQ_W-1:0] == lq_head[LQ_W-1:0]);
   assign sq_full = (sq_tl[SQ_W] != sq_head[SQ_W]) && (sq_tl[SQ_W-1:0] == sq_head[SQ_W-1:0]);
 
-  // From the uop, not alloc_valid: alloc_valid is computed from alloc_ready.
-  // A load also waits for an answer still due to the slot it would get.
-  assign alloc_ready = alloc_uop.d.is_load ? !lq_full && !rd_out[lq_tl[LQ_W-1:0]] : !sq_full;
+  // How many loads and stores fit now (up to WIDTH). A load also waits for an
+  // answer still due to the slot it would get.
+  int lq_room, sq_room;
+  always_comb begin
+    logic [LQ_W:0] lp;
+    logic          ok;
+    lq_room = 0;
+    ok      = 1'b1;
+    for (int j = 0; j < WIDTH; j++) begin
+      lp = lq_tl + (LQ_W+1)'(j);
+      ok = ok && ((LQ_W+1)'(j) < (LQ_W+1)'(LQ_DEPTH) - (lq_tl - lq_head)) && !rd_out[lp[LQ_W-1:0]];
+      if (ok) lq_room = lq_room + 1;
+    end
+    sq_room = 0;
+    for (int j = 0; j < WIDTH; j++)
+      if ((SQ_W+1)'(j) < (SQ_W+1)'(SQ_DEPTH) - (sq_tl - sq_head)) sq_room = sq_room + 1;
+  end
+
+  // From the uops, not alloc_valid: alloc_valid is computed from alloc_ready.
+  always_comb begin
+    int nl, ns;
+    nl = 0;  ns = 0;
+    for (int k = 0; k < WIDTH; k++) begin
+      if (alloc_uop[k].d.is_load)  nl = nl + 1;
+      if (alloc_uop[k].d.is_store) ns = ns + 1;
+      alloc_ready[k] = (nl <= lq_room) && (ns <= sq_room);
+    end
+  end
   assign lq_tail     = lq_tl[LQ_W-1:0];
   assign sq_tail     = sq_tl[SQ_W-1:0];
 
@@ -384,6 +412,8 @@ module lsq
 
   // ---- State ------------------------------------------------------------------------
   always_ff @(posedge clk) begin
+    logic [LQ_W:0] nl;   // loads and stores dispatched in older slots of the group
+    logic [SQ_W:0] ns;
     if (rst) begin
       lq_head <= '0;
       lq_tl   <= '0;
@@ -417,10 +447,13 @@ module lsq
         lq_tl   <= lq_head;
         sq_tl   <= sq_cmt;
       end else begin
-        // Dispatch
-        if (alloc_valid && alloc_ready) begin
-          if (alloc_uop.d.is_load) begin
-            lq[lq_tail] <= '{addr_ok:    1'b0,
+        // Dispatch, in slot order. A load's older stores include any store in
+        // an older slot of the same group.
+        nl = '0;  ns = '0;
+        for (int k = 0; k < WIDTH; k++)
+          if (alloc_valid[k] && alloc_ready[k]) begin
+          if (alloc_uop[k].d.is_load) begin
+            lq[lq_tail + nl[LQ_W-1:0]] <= '{addr_ok:    1'b0,
                              issued:     1'b0,
                              done:       1'b0,
                              sent:       1'b0,
@@ -428,22 +461,24 @@ module lsq
                              skipped:    '0,
                              addr:       '0,
                              value:      '0,
-                             funct3:     alloc_uop.d.funct3,
-                             writes_rd:  alloc_uop.d.writes_rd,
-                             prd:        alloc_uop.prd,
-                             rob_idx:    alloc_uop.rob_idx,
-                             sq_tail_at: sq_tl};
-            lq_tl <= lq_tl + 1'b1;
+                             funct3:     alloc_uop[k].d.funct3,
+                             writes_rd:  alloc_uop[k].d.writes_rd,
+                             prd:        alloc_uop[k].prd,
+                             rob_idx:    alloc_uop[k].rob_idx,
+                             sq_tail_at: sq_tl + ns};
+            nl = nl + 1'b1;
           end else begin
-            sq[sq_tail] <= '{addr_ok: 1'b0,
+            sq[sq_tail + ns[SQ_W-1:0]] <= '{addr_ok: 1'b0,
                              sent:    1'b0,
                              addr:    '0,
                              data:    '0,
-                             funct3:  alloc_uop.d.funct3,
-                             rob_idx: alloc_uop.rob_idx};
-            sq_tl <= sq_tl + 1'b1;
+                             funct3:  alloc_uop[k].d.funct3,
+                             rob_idx: alloc_uop[k].rob_idx};
+            ns = ns + 1'b1;
           end
-        end
+          end
+        lq_tl <= lq_tl + nl;
+        sq_tl <= sq_tl + ns;
 
         // Execute. A wrong-path uop executing as its branch mispredicts writes
         // into a slot past the new tail; dispatch rewrites the whole entry before

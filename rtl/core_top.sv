@@ -7,10 +7,14 @@
 //                                    |
 //                                 commit -> free list, store queue, commit trace
 //
-// WIDTH: instructions committed per cycle, ALUs and CDBs (fetch, rename and
-// dispatch are still one per cycle; see docs/spec.md, Superscalar). With
-// WIDTH = 1 the core is the same, cycle for cycle, as before the parameter
-// existed.
+// WIDTH: instructions decoded, renamed, dispatched and committed per cycle,
+// ALUs and CDBs (fetch still brings one instruction per cycle; see
+// docs/spec.md, Superscalar). With WIDTH = 1 the core is the same, cycle for
+// cycle, as before the parameter existed.
+//
+// Dispatch slots are in program order, slot 0 oldest, and go as a prefix:
+// slot k goes only if slot k-1 does and the ROB, issue queue and (for a load
+// or store) LSQ have room for slots 0..k.
 //
 // Units: 0..3 are ALU 0, MUL, DIV, LSU (fu_t); 4.. are ALUs 1..WIDTH-1.
 // Branches and jumps go to ALU 0 only (core_pkg::unit_of), so br comes from
@@ -65,31 +69,32 @@ module core_top
   logic        flush;              // load-ordering violation at the ROB head
 
   // fetch -> decode
-  logic       f_valid, f_ready;
-  fetch_pkt_t f_pkt;
+  logic       [WIDTH-1:0] f_valid, f_ready;
+  fetch_pkt_t [WIDTH-1:0] f_pkt;
   word_t      bp_pc, bp_btb_target;
   ghr_t       bp_ghr;
   logic       bp_taken, bp_btb_hit;
   ghr_t       redirect_ghr;
 
   // decode -> rename
-  logic       d_valid, d_ready;
-  decoded_t   d_inst;
+  logic     [WIDTH-1:0] d_valid, d_ready;
+  decoded_t [WIDTH-1:0] d_inst;
 
   // rename -> dispatch
-  logic       r_valid, r_ready;
-  uop_t       r_uop;
+  logic     [WIDTH-1:0] r_valid, r_ready;
+  uop_t     [WIDTH-1:0] r_uop;
 
-  // dispatch
-  uop_t       disp_uop;
-  logic       disp_needs_lsq, disp_fire;
+  // dispatch, per slot
+  uop_t     [WIDTH-1:0] disp_uop;
+  logic     [WIDTH-1:0] disp_needs_lsq, disp_fire;
   rob_idx_t   rob_tail, rob_head;
-  logic       rob_alloc_ready;
+  logic     [WIDTH-1:0] rob_alloc_ready;
   logic [LQ_W-1:0] lq_tail;
   logic [SQ_W-1:0] sq_tail;
-  logic       lsq_alloc_ready;
-  logic       iq_in_ready;
-  logic       stall_preg, stall_ckpt;
+  logic     [WIDTH-1:0] lsq_alloc_ready;
+  logic     [WIDTH-1:0] iq_in_ready;
+  logic     [WIDTH-1:0] stall_preg, stall_ckpt, stall_group;
+  logic     [WIDTH-1:0] r_is_load;
 
   // issue -> units (indexed by fu_t)
   localparam int NUM_UNITS = NUM_FUS + WIDTH - 1;
@@ -150,7 +155,7 @@ module core_top
     else                 redirect_ghr = br.ghr;
   end
 
-  fetch #(.PRED(PRED)) u_fetch (
+  fetch #(.PRED(PRED), .WIDTH(WIDTH)) u_fetch (
     .clk              (clk),
     .rst              (rst),
     .redirect_valid   (mispredict || flush),
@@ -190,17 +195,19 @@ module core_top
     .train_target     (train_target)
   );
 
-  decode u_decode (
-    .clk       (clk),
-    .rst       (rst),
-    .flush     (mispredict || flush),
-    .in_valid  (f_valid),
-    .in_ready  (f_ready),
-    .in        (f_pkt),
-    .out_valid (d_valid),
-    .out_ready (d_ready),
-    .out       (d_inst)
-  );
+  for (genvar k = 0; k < WIDTH; k++) begin : g_decode
+    decode u_decode (
+      .clk       (clk),
+      .rst       (rst),
+      .flush     (mispredict || flush),
+      .in_valid  (f_valid[k]),
+      .in_ready  (f_ready[k]),
+      .in        (f_pkt[k]),
+      .out_valid (d_valid[k]),
+      .out_ready (d_ready[k]),
+      .out       (d_inst[k])
+    );
+  end
 
   preg_t [WIDTH-1:0] prd_olds, prds;
   areg_t [WIDTH-1:0] rds;
@@ -230,25 +237,37 @@ module core_top
     .commit_prd        (prds),
     .flush             (flush),
     .stall_preg        (stall_preg),
-    .stall_ckpt        (stall_ckpt)
+    .stall_ckpt        (stall_ckpt),
+    .stall_group       (stall_group)
   );
 
   // ---------------------------------------------------------------------------
   // Dispatch
   // TODO: decide what happens to is_halt and illegal uops (ROB only, no issue?).
   // ---------------------------------------------------------------------------
+  // Slot k gets the k-th free ROB entry, and the next load or store queue slot
+  // after those the loads and stores in slots 0..k-1 take.
   always_comb begin
-    disp_uop         = r_uop;
-    disp_uop.rob_idx = rob_tail;
-    disp_uop.lq_idx  = lq_tail;
-    disp_uop.sq_idx  = sq_tail;
+    logic [LQ_W-1:0] lq_i;
+    logic [SQ_W-1:0] sq_i;
+    logic            ok;
+    lq_i = lq_tail;
+    sq_i = sq_tail;
+    ok   = !mispredict && !flush;  // nothing goes then: what is in rename is wrong-path
+    for (int k = 0; k < WIDTH; k++) begin
+      disp_uop[k]         = r_uop[k];
+      disp_uop[k].rob_idx = rob_tail + rob_idx_t'(k);
+      disp_uop[k].lq_idx  = lq_i;
+      disp_uop[k].sq_idx  = sq_i;
+      disp_needs_lsq[k]   = r_uop[k].d.is_load || r_uop[k].d.is_store;
+      r_is_load[k]        = r_uop[k].d.is_load;
+      ok = ok && rob_alloc_ready[k] && iq_in_ready[k] && (!disp_needs_lsq[k] || lsq_alloc_ready[k]);
+      r_ready[k]   = ok;
+      disp_fire[k] = r_valid[k] && ok;
+      if (r_uop[k].d.is_load)  lq_i = lq_i + 1'b1;
+      if (r_uop[k].d.is_store) sq_i = sq_i + 1'b1;
+    end
   end
-
-  assign disp_needs_lsq = r_uop.d.is_load || r_uop.d.is_store;
-  // Nothing goes in a misprediction or flush cycle: what is in rename then is wrong-path.
-  assign r_ready   = rob_alloc_ready && iq_in_ready && (!disp_needs_lsq || lsq_alloc_ready)
-                     && !mispredict && !flush;
-  assign disp_fire = r_valid && r_ready;
 
   // ---------------------------------------------------------------------------
   // Issue and register read
@@ -256,7 +275,7 @@ module core_top
   issue_queue #(.WIDTH(WIDTH)) u_iq (
     .clk         (clk),
     .rst         (rst),
-    .in_valid    (disp_fire),
+    .in_valid    (disp_fire),       // (a prefix)
     .in_ready    (iq_in_ready),
     .in          (disp_uop),
     .cdb         (cdb),
@@ -339,7 +358,7 @@ module core_top
   lsq #(.WIDTH(WIDTH)) u_lsq (
     .clk                (clk),
     .rst                (rst),
-    .alloc_valid        (disp_fire && disp_needs_lsq),
+    .alloc_valid        (disp_fire & disp_needs_lsq),
     .alloc_ready        (lsq_alloc_ready),
     .alloc_uop          (disp_uop),
     .lq_tail            (lq_tail),
@@ -430,7 +449,7 @@ module core_top
   // The ROB is empty when head and tail meet and it is not full
   logic [ROB_W:0] rob_count;
   perf_t          perf;
-  assign rob_count = (rob_head == rob_tail) ? (rob_alloc_ready ? '0 : (ROB_W+1)'(ROB_DEPTH))
+  assign rob_count = (rob_head == rob_tail) ? (rob_alloc_ready[0] ? '0 : (ROB_W+1)'(ROB_DEPTH))
                                             : {1'b0, rob_idx_t'(rob_tail - rob_head)};
 
   perf_counters #(.WIDTH(WIDTH)) u_perf (
@@ -439,12 +458,13 @@ module core_top
     .disp_fire         (disp_fire),
     .recover           (mispredict || flush),
     .r_valid           (r_valid),
-    .r_is_load         (r_uop.d.is_load),
+    .r_is_load         (r_is_load),
     .rob_ready         (rob_alloc_ready),
     .iq_ready          (iq_in_ready),
     .d_valid           (d_valid),
     .stall_preg        (stall_preg),
     .stall_ckpt        (stall_ckpt),
+    .stall_group       (stall_group),
     .rob_count         (rob_count),
     .commit_ok         (commit_ok),
     .flush             (flush),

@@ -30,10 +30,11 @@ module issue_queue
   input  logic               clk,
   input  logic               rst,
 
-  // From dispatch
-  input  logic               in_valid,
-  output logic               in_ready,
-  input  uop_t               in,
+  // From dispatch, up to WIDTH per cycle: in_valid is a prefix;
+  // in_ready[k]: room for k + 1 uops
+  input  logic [WIDTH-1:0]   in_valid,
+  output logic [WIDTH-1:0]   in_ready,
+  input  uop_t [WIDTH-1:0]   in,
 
   // Wakeup and branch resolution
   input  cdb_t [WIDTH-1:0]   cdb,
@@ -56,8 +57,7 @@ module issue_queue
   logic            valid [IQ_DEPTH];
   uop_t            ent   [IQ_DEPTH];           // the uop, including prs*_ready
 
-  logic            has_free;
-  logic [IQ_W-1:0] free_idx;                   // lowest free entry
+  logic [IQ_W-1:0] free_idx [WIDTH];          // the lowest free entries, in order
   logic [WIDTH-1:0] cdb_writes;                // bus b delivers a register value this cycle
   logic            rdy1 [IQ_DEPTH];            // source ready now (stored, or on the CDB)
   logic            rdy2 [IQ_DEPTH];
@@ -71,17 +71,19 @@ module issue_queue
     for (int b = 0; b < WIDTH; b++) cdb_writes[b] = cdb[b].valid && cdb[b].writes_rd;
 
   // ---- Insert -----------------------------------------------------------------------
+  // Slot k goes into the (k+1)-th lowest free entry
   always_comb begin
-    has_free = 1'b0;
-    free_idx = '0;
-    for (int i = IQ_DEPTH - 1; i >= 0; i--)     // backwards, so the lowest free entry wins
+    int n;
+    n = 0;
+    for (int k = 0; k < WIDTH; k++) free_idx[k] = '0;
+    for (int i = 0; i < IQ_DEPTH; i++)
       if (!valid[i]) begin
-        has_free = 1'b1;
-        free_idx = IQ_W'(i);
+        for (int k = 0; k < WIDTH; k++)
+          if (n == k) free_idx[k] = IQ_W'(i);
+        n++;
       end
+    for (int k = 0; k < WIDTH; k++) in_ready[k] = n > k;
   end
-
-  assign in_ready = has_free;
 
   // ---- Wakeup -----------------------------------------------------------------------
   // Selecting on "ready now" lets a uop issue in the same cycle its last operand
@@ -169,10 +171,11 @@ module issue_queue
       // Insert: free_idx was free before this cycle, so it never collides with an
       // issuing entry, and the new uop's ready bits already include this cycle's
       // broadcast (rename bypasses it).
-      if (in_valid && in_ready) begin
-        ent[free_idx]   <= in;
-        valid[free_idx] <= 1'b1;
-      end
+      for (int k = 0; k < WIDTH; k++)
+        if (in_valid[k] && in_ready[k]) begin
+          ent[free_idx[k]]   <= in[k];
+          valid[free_idx[k]] <= 1'b1;
+        end
     end
   end
 

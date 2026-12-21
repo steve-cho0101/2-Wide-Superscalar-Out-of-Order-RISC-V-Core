@@ -2,18 +2,19 @@
 // Performance counters: where the cycles go.
 //
 // Every cycle is counted WIDTH times from the point of view of commit (one per
-// commit slot: did an instruction commit there, and if not, why not) and once
-// from the point of view of dispatch (did an instruction go into the ROB, and
-// if not, why not). The first says which instructions are slow; the second,
-// which resource ran out first. The commit slots add up to WIDTH x cycles, the
-// dispatch slots to cycles (dispatch is one per cycle until step 14).
+// commit slot: did an instruction commit there, and if not, why not) and WIDTH
+// times from the point of view of dispatch (one per dispatch slot: did an
+// instruction go into the ROB there, and if not, why not). The first says
+// which instructions are slow; the second, which resource ran out first. Each
+// side adds up to WIDTH x cycles.
 //
-// Commit slots: the slots that commit count as commits; the rest all count
-// under the reason the first of them did not commit (an instruction that
-// holds up the group also holds up every slot after it).
+// In both, the slots that went count as such; the rest all count under the
+// reason the first of them did not go (an instruction held up holds up every
+// slot after it).
 //
-// Dispatch reasons are taken in pipeline order, from the back: a cycle in
-// which the ROB is full and the issue queue is also full counts as ROB full.
+// Dispatch reasons are taken in pipeline order, from the back: a slot whose
+// instruction finds the ROB full and the issue queue also full counts as ROB
+// full.
 //
 // The counters are 32 bits and simply wrap. tb_top reads them through the
 // hierarchy; nothing in the core uses them (no CSRs yet).
@@ -21,21 +22,22 @@
 module perf_counters
   import core_pkg::*;
 #(
-  parameter int WIDTH = 1                    // commit slots per cycle
+  parameter int WIDTH = 1                    // commit and dispatch slots per cycle
 )(
   input  logic     clk,
   input  logic     rst,
 
-  // Dispatch
-  input  logic     disp_fire,
-  input  logic     recover,          // misprediction or flush this cycle
-  input  logic     r_valid,          // rename has an instruction for dispatch
-  input  logic     r_is_load,        // (held for the load or store queue otherwise)
-  input  logic     rob_ready,
-  input  logic     iq_ready,
-  input  logic     d_valid,          // decode has an instruction for rename
-  input  logic     stall_preg,
-  input  logic     stall_ckpt,
+  // Dispatch, per slot (oldest first)
+  input  logic [WIDTH-1:0]  disp_fire,        // a prefix: these slots dispatch
+  input  logic              recover,          // misprediction or flush this cycle
+  input  logic [WIDTH-1:0]  r_valid,          // rename has an instruction for dispatch
+  input  logic [WIDTH-1:0]  r_is_load,        // (held for the load or store queue otherwise)
+  input  logic [WIDTH-1:0]  rob_ready,
+  input  logic [WIDTH-1:0]  iq_ready,
+  input  logic [WIDTH-1:0]  d_valid,          // decode has an instruction for rename
+  input  logic [WIDTH-1:0]  stall_preg,
+  input  logic [WIDTH-1:0]  stall_ckpt,
+  input  logic [WIDTH-1:0]  stall_group,
 
   // Commit, per slot (oldest first)
   input  logic [ROB_W:0]    rob_count,
@@ -89,13 +91,44 @@ module perf_counters
     n_lost = count_t'(WIDTH) - n_ok;
   end
 
+  // ---- Dispatch slots: how many went, and what stopped the first that did not
+  typedef enum logic [3:0] {
+    D_NONE, D_RECOVER, D_ROB, D_IQ, D_LQ, D_SQ, D_GROUP, D_PREG, D_CKPT, D_REFILL, D_FETCH
+  } d_reason_t;
+
+  count_t    n_disp, n_dlost;
+  d_reason_t dwhy;
+
+  always_comb begin
+    n_disp = '0;
+    dwhy   = D_NONE;
+    for (int k = 0; k < WIDTH; k++) begin
+      if (disp_fire[k])                       n_disp = n_disp + 1;
+      else if (dwhy == D_NONE) begin
+        if (recover)                          dwhy = D_RECOVER;
+        else if (r_valid[k]) begin
+          if (!rob_ready[k])                  dwhy = D_ROB;
+          else if (!iq_ready[k])              dwhy = D_IQ;
+          else if (r_is_load[k])              dwhy = D_LQ;
+          else                                dwhy = D_SQ;
+        end
+        else if (d_valid[k] && stall_group[k]) dwhy = D_GROUP;
+        else if (d_valid[k] && stall_preg[k])  dwhy = D_PREG;
+        else if (d_valid[k] && stall_ckpt[k])  dwhy = D_CKPT;
+        else if (refill)                      dwhy = D_REFILL;
+        else                                  dwhy = D_FETCH;
+      end
+    end
+    n_dlost = count_t'(WIDTH) - n_disp;
+  end
+
   always_ff @(posedge clk) begin
     if (rst) begin
       perf   <= '0;
       refill <= 1'b0;
     end else begin
       if (recover)      refill <= 1'b1;
-      else if (d_valid) refill <= 1'b0;
+      else if (d_valid[0]) refill <= 1'b0;
 
       perf.cycles  <= perf.cycles + 1;
       perf.rob_occ <= perf.rob_occ + count_t'(rob_count);
@@ -119,19 +152,21 @@ module perf_counters
         default: ;
       endcase
 
-      // ---- Dispatch slot
-      if (disp_fire)                    perf.d_disp    <= perf.d_disp + 1;
-      else if (recover)                 perf.d_recover <= perf.d_recover + 1;
-      else if (r_valid) begin
-        if (!rob_ready)                 perf.d_rob <= perf.d_rob + 1;
-        else if (!iq_ready)             perf.d_iq  <= perf.d_iq + 1;
-        else if (r_is_load)             perf.d_lq  <= perf.d_lq + 1;
-        else                            perf.d_sq  <= perf.d_sq + 1;
-      end
-      else if (d_valid && stall_preg)   perf.d_preg   <= perf.d_preg + 1;
-      else if (d_valid && stall_ckpt)   perf.d_ckpt   <= perf.d_ckpt + 1;
-      else if (refill)                  perf.d_refill <= perf.d_refill + 1;
-      else                              perf.d_fetch  <= perf.d_fetch + 1;
+      // ---- Dispatch slots
+      perf.d_disp <= perf.d_disp + n_disp;
+      case (dwhy)
+        D_RECOVER: perf.d_recover <= perf.d_recover + n_dlost;
+        D_ROB:     perf.d_rob     <= perf.d_rob     + n_dlost;
+        D_IQ:      perf.d_iq      <= perf.d_iq      + n_dlost;
+        D_LQ:      perf.d_lq      <= perf.d_lq      + n_dlost;
+        D_SQ:      perf.d_sq      <= perf.d_sq      + n_dlost;
+        D_GROUP:   perf.d_group   <= perf.d_group   + n_dlost;
+        D_PREG:    perf.d_preg    <= perf.d_preg    + n_dlost;
+        D_CKPT:    perf.d_ckpt    <= perf.d_ckpt    + n_dlost;
+        D_REFILL:  perf.d_refill  <= perf.d_refill  + n_dlost;
+        D_FETCH:   perf.d_fetch   <= perf.d_fetch   + n_dlost;
+        default: ;
+      endcase
     end
   end
 

@@ -2,14 +2,19 @@
 // Unit test for rename. Run with:
 // make unit UNIT=rename
 //
-// rename_tester runs every test below on a rename stage that commits a given
-// number of instructions per cycle; rename_tb runs it at WIDTH 1 and 2.
-// Every cycle goes through step(), which drives the inputs and checks the
-// handshake, the stall reasons and every renamed field against a model: a
+// rename_tester runs every test below on a rename stage that renames and
+// commits a given number of instructions per cycle; rename_tb runs it at WIDTH
+// 1 and 2. Every cycle goes through step_g(), which offers a group (a prefix of
+// slots) and lets dispatch take a prefix of it, and checks the handshake, the
+// stall reasons and every renamed field of every slot against a model: a
 // RAT, a retirement RAT, busy bits, a queue for the free list, the
 // checkpoints, and the in-flight instructions in program order (commit frees
 // their prd_old). The model also fails if a register is handed out while
-// still in use.
+// still in use. Within a group the model renames slot by slot: a source or
+// rd written by an older slot reads that slot's new register (and is not
+// ready), the k-th writer gets the k-th free register, and a branch or jump
+// ends the group (the slots after it wait, stall_group). step() is a group
+// of one.
 //
 // It plays the ROB too: each instruction gets the next ROB index (rob_tail),
 // rob_head is the oldest in flight, and at most ROB_DEPTH are in flight.
@@ -37,7 +42,12 @@
 //  10. 20000 random cycles with branches, jumps, mispredictions and flushes;
 //      up to WIDTH commits a cycle, often two writing the same register (the
 //      retirement RAT must keep the younger one, which every flush checks);
-//      at WIDTH 2 a second result on bus 1, which must also bypass and clear busy
+//      at WIDTH 2 a second result on bus 1, which must also bypass and clear
+//      busy, and random groups of two with dispatch taking 0, 1 or 2
+//  11. WIDTH 2 groups: a dependency and a same-register chain inside a group;
+//      a branch in slot 0 holds slot 1; a writer then a jal in one group, and
+//      the jal's checkpoint holds both mappings; one free register for two
+//      writers; dispatch taking only slot 0
 //
 // Inputs change on the falling edge; outputs are checked just after, before
 // the rising edge.
@@ -55,17 +65,17 @@ module rename_tester
 );
 
   logic              rst;
-  logic              in_valid, in_ready, out_valid, out_ready;
+  logic  [WIDTH-1:0] in_valid, in_ready, out_valid, out_ready;
   logic  [WIDTH-1:0] commit_free_valid;
-  decoded_t          in;
-  uop_t              out;
+  decoded_t [WIDTH-1:0] in;
+  uop_t  [WIDTH-1:0] out;
   cdb_t  [WIDTH-1:0] cdb;
   br_resolve_t       br;
   preg_t [WIDTH-1:0] commit_free_preg, commit_prd;
   rob_idx_t          rob_tail, rob_head;
   areg_t [WIDTH-1:0] commit_rd;
   logic              flush;
-  logic              stall_preg, stall_ckpt;
+  logic  [WIDTH-1:0] stall_preg, stall_ckpt, stall_group;
 
   rename #(.WIDTH(WIDTH)) dut (
     .clk               (clk),
@@ -86,7 +96,8 @@ module rename_tester
     .commit_prd        (commit_prd),
     .flush             (flush),
     .stall_preg        (stall_preg),
-    .stall_ckpt        (stall_ckpt)
+    .stall_ckpt        (stall_ckpt),
+    .stall_group       (stall_group)
   );
 
   task automatic fail(string msg);
@@ -186,8 +197,8 @@ module rename_tester
   endfunction
 
   // ---- One cycle ------------------------------------------------------------------
-  // iv/d:    instruction offered by decode
-  // ordy:    dispatch ready (out_ready)
+  // n_in/ds: decode offers slots 0..n_in-1 (ds[k] in slot k)
+  // n_rdy:   dispatch takes up to this many (out_ready is a prefix of that length)
   // cdb_p:   register broadcast on the CDB (-1: none)
   // cdb_wr:  0 = a branch or store result: writes_rd = 0, its prd field is junk
   // commit:  this many of the oldest in-flight instructions commit (each frees its prd_old)
@@ -195,20 +206,30 @@ module rename_tester
   // bad:     ... mispredicted
   // fsh:     flush
   // cdb_p2:  register broadcast on bus 1 (WIDTH > 1; -1: none), writes_rd = 1
-  uop_t got;                      // out as seen in the last step()
-  bit   got_fire;                 // the last step() renamed its instruction
+  uop_t got;                      // slot 0's out as seen in the last step
+  bit   got_fire;                 // the last step renamed slot 0's instruction
   int   got_seq;                  // ... at this ROB position
+  uop_t gots [WIDTH];             // every slot's out
+  int   n_fired;                  // slots renamed in the last step (a prefix)
 
-  task automatic step(bit iv, decoded_t d, bit ordy = 1, int cdb_p = -1, int commit = 0,
-                      bit cdb_wr = 1, int res = -1, bit bad = 0, bit fsh = 0, int cdb_p2 = -1);
-    bit had_free, go, cw, cw2, ctl, ordy_e, bad_cm;
-    int p1, p2, p, k, ckf, cid;
+  task automatic step_g(int n_in, decoded_t ds [WIDTH], int n_rdy = WIDTH, int cdb_p = -1, int commit = 0,
+                        bit cdb_wr = 1, int res = -1, bit bad = 0, bit fsh = 0, int cdb_p2 = -1);
+    bit cw, cw2, bad_cm, hold, prev_v, prev_f, ctl_before, from1, from2;
+    bit ctl [WIDTH], go [WIDTH], fire [WIDTH];
+    int p1, p2, pold, p, k, ckf, cid, wb;
+    int e_prd [WIDTH];
+    int rat_g [NUM_AREGS];
 
     @(negedge clk);
-    in_valid  = iv;
-    in        = d;
-    ordy_e    = ordy && !(res >= 0 && bad) && !fsh;  // core_top holds dispatch in these cycles
-    out_ready = ordy_e;
+    if (n_in > WIDTH || n_rdy > WIDTH) fail("testbench bug: more slots than WIDTH");
+    hold      = (res >= 0 && bad) || fsh;            // core_top holds dispatch in these cycles
+    in_valid  = '0;
+    out_ready = '0;
+    for (int j = 0; j < WIDTH; j++) begin
+      in[j]        = ds[j];
+      in_valid[j]  = (j < n_in);
+      out_ready[j] = (j < n_rdy) && !hold;
+    end
     rob_tail  = rob_idx_t'(next_seq);
     rob_head  = rob_idx_t'(fl_seq.size() > 0 ? fl_seq[0] : next_seq);
     flush     = fsh;
@@ -256,36 +277,66 @@ module rename_tester
         end
     #1;
 
-    // ---- Check, against the state before this edge
-    had_free = (fl.size() > 0);
-    ctl      = d.is_branch || d.is_jal || d.is_jalr;
-    ckf      = ck_lowest();
-    go       = (!d.writes_rd || had_free) && (!ctl || ckf >= 0);
-    checks++;
-    if (out_valid !== (iv && go))  fail($sformatf("out_valid=%0d, expected %0d", out_valid, iv && go));
-    if (in_ready  !== (ordy_e && go)) fail($sformatf("in_ready=%0d, expected %0d", in_ready, ordy_e && go));
-    if (stall_preg !== (iv && d.writes_rd && !had_free))
-      fail($sformatf("stall_preg=%0d, expected %0d", stall_preg, iv && d.writes_rd && !had_free));
-    if (stall_ckpt !== (iv && ctl && ckf < 0))
-      fail($sformatf("stall_ckpt=%0d, expected %0d", stall_ckpt, iv && ctl && ckf < 0));
-    if (iv && go && ctl && out.ckpt_id !== ckpt_id_t'(ckf))
-      fail($sformatf("checkpoint %0d, expected %0d (the lowest free)", out.ckpt_id, ckf));
-    if (iv && go) begin
-      p1 = rat_m[d.rs1];
-      p2 = rat_m[d.rs2];
-      if (out.d !== d)                          fail("decoded fields not passed through");
-      if (out.prs1 !== preg_t'(p1))             fail($sformatf("x%0d: prs1=p%0d, expected p%0d", d.rs1, out.prs1, p1));
-      if (out.prs2 !== preg_t'(p2))             fail($sformatf("x%0d: prs2=p%0d, expected p%0d", d.rs2, out.prs2, p2));
-      if (out.prd_old !== preg_t'(rat_m[d.rd])) fail($sformatf("x%0d: prd_old=p%0d, expected p%0d", d.rd, out.prd_old, rat_m[d.rd]));
-      if (out.prd !== preg_t'(d.writes_rd ? fl[0] : 0))
-        fail($sformatf("prd=p%0d, expected p%0d", out.prd, d.writes_rd ? fl[0] : 0));
-      if (out.prs1_ready !== (!d.uses_rs1 || !busy_m[p1] || (cw && cdb_p == p1) || (cw2 && cdb_p2 == p1)))
-        fail($sformatf("prs1_ready=%0d for p%0d (busy %0d, cdb p%0d)", out.prs1_ready, p1, busy_m[p1], cdb_p));
-      if (out.prs2_ready !== (!d.uses_rs2 || !busy_m[p2] || (cw && cdb_p == p2) || (cw2 && cdb_p2 == p2)))
-        fail($sformatf("prs2_ready=%0d for p%0d (busy %0d, cdb p%0d)", out.prs2_ready, p2, busy_m[p2], cdb_p));
+    // ---- Check every slot, against the state before this edge. The group is
+    // renamed in order on a copy of the RAT, as if every older slot goes.
+    ckf        = ck_lowest();
+    rat_g      = rat_m;
+    wb         = 0;
+    ctl_before = 1'b0;
+    prev_v     = 1'b1;
+    prev_f     = 1'b1;
+    n_fired    = 0;
+    for (int j = 0; j < WIDTH; j++) begin
+      decoded_t d = ds[j];
+      bit iv      = (j < n_in);
+      ctl[j]  = d.is_branch || d.is_jal || d.is_jalr;
+      go[j]   = (!d.writes_rd || fl.size() > wb) && (!ctl[j] || ckf >= 0) && !ctl_before;
+      fire[j] = iv && out_ready[j] && go[j] && prev_f;
+      checks++;
+      if (out_valid[j] !== (iv && go[j] && prev_v))
+        fail($sformatf("slot %0d: out_valid=%0d, expected %0d", j, out_valid[j], iv && go[j] && prev_v));
+      if (in_ready[j] !== (out_ready[j] && go[j] && prev_f))
+        fail($sformatf("slot %0d: in_ready=%0d, expected %0d", j, in_ready[j], out_ready[j] && go[j] && prev_f));
+      if (stall_preg[j] !== (iv && d.writes_rd && fl.size() <= wb))
+        fail($sformatf("slot %0d: stall_preg=%0d, expected %0d", j, stall_preg[j], iv && d.writes_rd && fl.size() <= wb));
+      if (stall_ckpt[j] !== (iv && ctl[j] && ckf < 0))
+        fail($sformatf("slot %0d: stall_ckpt=%0d, expected %0d", j, stall_ckpt[j], iv && ctl[j] && ckf < 0));
+      if (stall_group[j] !== (iv && ctl_before))
+        fail($sformatf("slot %0d: stall_group=%0d, expected %0d", j, stall_group[j], iv && ctl_before));
+      if (iv && go[j] && prev_v) begin
+        if (ctl[j] && out[j].ckpt_id !== ckpt_id_t'(ckf))
+          fail($sformatf("slot %0d: checkpoint %0d, expected %0d (the lowest free)", j, out[j].ckpt_id, ckf));
+        p1   = rat_g[d.rs1];
+        p2   = rat_g[d.rs2];
+        pold = rat_g[d.rd];
+        from1 = (p1 != rat_m[d.rs1]);                // written by an older slot of the group
+        from2 = (p2 != rat_m[d.rs2]);
+        if (out[j].d !== d)                       fail($sformatf("slot %0d: decoded fields not passed through", j));
+        if (out[j].prs1 !== preg_t'(p1))          fail($sformatf("slot %0d: x%0d: prs1=p%0d, expected p%0d", j, d.rs1, out[j].prs1, p1));
+        if (out[j].prs2 !== preg_t'(p2))          fail($sformatf("slot %0d: x%0d: prs2=p%0d, expected p%0d", j, d.rs2, out[j].prs2, p2));
+        if (out[j].prd_old !== preg_t'(pold))     fail($sformatf("slot %0d: x%0d: prd_old=p%0d, expected p%0d", j, d.rd, out[j].prd_old, pold));
+        if (out[j].prd !== preg_t'(d.writes_rd ? fl[wb] : 0))
+          fail($sformatf("slot %0d: prd=p%0d, expected p%0d", j, out[j].prd, d.writes_rd ? fl[wb] : 0));
+        if (out[j].prs1_ready !== (!d.uses_rs1 || (!from1 && (!busy_m[p1] || (cw && cdb_p == p1) || (cw2 && cdb_p2 == p1)))))
+          fail($sformatf("slot %0d: prs1_ready=%0d for p%0d (busy %0d, from the group %0d, cdb p%0d)",
+                         j, out[j].prs1_ready, p1, busy_m[p1], from1, cdb_p));
+        if (out[j].prs2_ready !== (!d.uses_rs2 || (!from2 && (!busy_m[p2] || (cw && cdb_p == p2) || (cw2 && cdb_p2 == p2)))))
+          fail($sformatf("slot %0d: prs2_ready=%0d for p%0d (busy %0d, from the group %0d, cdb p%0d)",
+                         j, out[j].prs2_ready, p2, busy_m[p2], from2, cdb_p));
+      end
+      e_prd[j] = (d.writes_rd && fl.size() > wb) ? fl[wb] : 0;
+      if (d.writes_rd) begin
+        if (fl.size() > wb) rat_g[d.rd] = fl[wb];
+        wb++;
+      end
+      if (ctl[j]) ctl_before = 1'b1;
+      prev_v  = iv && go[j] && prev_v;
+      prev_f  = fire[j];
+      if (fire[j]) n_fired++;
+      gots[j] = out[j];
     end
-    got      = out;
-    got_fire = iv && ordy_e && go;
+    got      = out[0];
+    got_fire = fire[0];
     got_seq  = next_seq;
 
     // ---- What the edge does
@@ -323,9 +374,11 @@ module rename_tester
       for (int i = 0; i < NUM_PREGS; i++) busy_m[i] = 1'b0;
       for (int c = 0; c < NUM_CKPTS; c++) ck_v[c] = 1'b0;
     end
-    if (got_fire) begin
+    for (int j = 0; j < n_fired; j++) begin
+      decoded_t d = ds[j];
       if (d.writes_rd) begin
-        p = fl.pop_front();                  // had_free: the head from before this cycle's free
+        p = fl.pop_front();                  // the j-th writer's register, from before this cycle's frees
+        if (p != e_prd[j]) fail($sformatf("testbench bug: slot %0d expected p%0d, popped p%0d", j, e_prd[j], p));
         if (in_use[p]) fail($sformatf("p%0d handed out while still in use", p));
         in_use[p] = 1'b1;
         busy_m[p] = 1'b1;
@@ -340,22 +393,39 @@ module rename_tester
       end
       fl_rd.push_back(int'(d.rd));
       fl_seq.push_back(next_seq);
-      fl_ctl.push_back(ctl);
-      fl_ck.push_back(ctl ? ckf : 0);
-      fl_res.push_back(!ctl);
-      if (ctl) begin
+      fl_ctl.push_back(ctl[j]);
+      fl_ck.push_back(ctl[j] ? ckf : 0);
+      fl_res.push_back(!ctl[j]);
+      if (ctl[j]) begin
         ck_v[ckf]   = 1'b1;
         ck_seq[ckf] = next_seq;
-        ck_rat[ckf] = rat_m;                 // after this instruction (a jump's rd included)
+        ck_rat[ckf] = rat_m;                 // after the group (it ends here: a jump's rd included)
       end
       next_seq++;
     end
   endtask
 
+  // A group of one: slot 0 only (dispatch would take every slot)
+  task automatic step(bit iv, decoded_t d, bit ordy = 1, int cdb_p = -1, int commit = 0,
+                      bit cdb_wr = 1, int res = -1, bit bad = 0, bit fsh = 0, int cdb_p2 = -1);
+    decoded_t ds [WIDTH];
+    ds[0] = d;
+    for (int j = 1; j < WIDTH; j++) ds[j] = mk(0, 0, 0, 0, 0, 0);
+    step_g(iv ? 1 : 0, ds, ordy ? WIDTH : 0, cdb_p, commit, cdb_wr, res, bad, fsh, cdb_p2);
+  endtask
+
+  // A group of two (WIDTH 2): both offered, dispatch takes n_rdy
+  task automatic step2(decoded_t d0, decoded_t d1, int n_rdy = 2, int cdb_p = -1, int commit = 0);
+    decoded_t ds [WIDTH];
+    ds[0]         = d0;
+    ds[1 % WIDTH] = d1;
+    step_g(2, ds, n_rdy, cdb_p, commit);
+  endtask
+
   task automatic do_reset();
     @(negedge clk);
     rst = 1'b1;
-    in_valid = 1'b0;  cdb = '0;  commit_free_valid = '0;  br = '0;  flush = 1'b0;
+    in_valid = '0;  cdb = '0;  commit_free_valid = '0;  br = '0;  flush = 1'b0;
     @(negedge clk);
     rst = 1'b0;
     model_reset();
@@ -378,6 +448,12 @@ module rename_tester
 
   int n_fire, n_stall_reg, n_stall_disp, n_bypass, n_nowrite, n_commit;
   int n_mispr, n_right, n_flush, n_stall_ck, n_pairs, n_same_rd, n_bus1;
+  int n_two, n_dep, n_grp;        // groups of two renamed, ... with a dependency inside; held by a branch
+  int s0;
+
+  function automatic bit stall_group_seen();
+    return stall_group[1 % WIDTH];
+  endfunction
   int head, b1;
   int bs [NUM_CKPTS];
   int writers [$];
@@ -385,7 +461,7 @@ module rename_tester
   initial begin
     finished = 0;  errors = 0;  checks = 0;
     rst = 1'b1;
-    in_valid = 1'b0;  in = '0;  out_ready = 1'b1;  cdb = '0;  br = '0;
+    in_valid = '0;  in = '0;  out_ready = '1;  cdb = '0;  br = '0;
     commit_free_valid = '0;  commit_free_preg = '0;  commit_rd = '0;  commit_prd = '0;
     rob_tail = '0;  rob_head = '0;  flush = 1'b0;
     model_reset();
@@ -530,14 +606,25 @@ module rename_tester
     n_killed = 0;
     for (int cyc = 0; cyc < 20000 && errors < 10; cyc++) begin
       bit iv, ordy, wr, cwr, bad, fsh;
-      int rd, cp, cp2, ctl, res, k, cm;
+      int rd, cp, cp2, ctl, res, k, cm, n_in, n_rdy;
       int open_br [$];
-      iv   = ($urandom_range(0, 3) != 0) && (fl_prd.size() < ROB_DEPTH);   // the ROB has room
-      ordy = ($urandom_range(0, 3) != 0);
-      ctl  = ($urandom_range(0, 2) == 0) ? $urandom_range(1, 3) : 0;
-      rd   = (ctl >= 2 && $urandom_range(0, 1) == 1) ? 1 :
-             ($urandom_range(0, 1) == 1) ? $urandom_range(1, 3) : $urandom_range(0, NUM_AREGS - 1);
-      wr   = (rd != 0) && (ctl != 1) && ($urandom_range(0, 4) != 0);
+      decoded_t ds [WIDTH];
+      // Decode offers up to WIDTH; dispatch takes up to WIDTH, as the ROB has room
+      n_in  = ($urandom_range(0, 3) != 0) ? $urandom_range(1, WIDTH) : 0;
+      n_rdy = ($urandom_range(0, 3) != 0) ? $urandom_range(1, WIDTH) : 0;
+      if (n_rdy > ROB_DEPTH - fl_prd.size()) n_rdy = ROB_DEPTH - fl_prd.size();
+      iv   = (n_in > 0);
+      ordy = (n_rdy > 0);
+      for (int j = 0; j < WIDTH; j++) begin
+        ctl = ($urandom_range(0, 2) == 0) ? $urandom_range(1, 3) : 0;
+        rd  = (ctl >= 2 && $urandom_range(0, 1) == 1) ? 1 :
+              ($urandom_range(0, 1) == 1) ? $urandom_range(1, 3) : $urandom_range(0, NUM_AREGS - 1);
+        wr  = (rd != 0) && (ctl != 1) && ($urandom_range(0, 4) != 0);
+        // Sources: often x1..x3, so slots of a group depend on each other
+        ds[j] = mk(($urandom_range(0, 3) != 0) ? $urandom_range(1, 3) : $urandom_range(0, NUM_AREGS - 1),
+                   ($urandom_range(0, 3) != 0) ? $urandom_range(1, 3) : $urandom_range(0, NUM_AREGS - 1),
+                   rd, 1'($urandom_range(0, 1)), 1'($urandom_range(0, 1)), wr, ctl);
+      end
 
       // Broadcast a random result that is still outstanding (completion out of order)
       cp = -1;
@@ -570,25 +657,33 @@ module rename_tester
         if (fl_wr[0] && fl_wr[1] && fl_rd[0] == fl_rd[1]) n_same_rd++;
       end
 
-      if (iv && wr && fl.size() == 0) n_stall_reg++;
+      if (iv && ds[0].writes_rd && fl.size() == 0) n_stall_reg++;
       if (iv && !ordy)                 n_stall_disp++;
       if (cp >= 0 && cwr)              n_bypass++;
       if (cp >= 0 && !cwr)             n_nowrite++;
       n_commit += cm;
-      if (iv && ctl != 0 && ck_lowest() < 0) n_stall_ck++;
+      if (iv && (ds[0].is_branch || ds[0].is_jal || ds[0].is_jalr) && ck_lowest() < 0) n_stall_ck++;
       if (res >= 0 && bad)             n_mispr++;
       if (res >= 0 && !bad)            n_right++;
       if (fsh)                         n_flush++;
 
-      step(iv, mk($urandom_range(0, NUM_AREGS - 1), $urandom_range(0, NUM_AREGS - 1), rd,
-                  1'($urandom_range(0, 1)), 1'($urandom_range(0, 1)), wr, ctl),
-           ordy, cp, cm, cwr, res, bad, fsh, cp2);
+      step_g(n_in, ds, n_rdy, cp, cm, cwr, res, bad, fsh, cp2);
       n_bus1 += int'(cp2 >= 0);
-      n_fire += int'(got_fire);
+      n_fire += n_fired;
+      n_two  += int'(n_fired == 2);
+      if (n_fired == 2) begin
+        automatic bit dep = 1'b0;
+        if (ds[0].writes_rd && ((ds[1 % WIDTH].uses_rs1 && ds[1 % WIDTH].rs1 == ds[0].rd) ||
+                                (ds[1 % WIDTH].uses_rs2 && ds[1 % WIDTH].rs2 == ds[0].rd))) dep = 1'b1;
+        n_dep += int'(dep);
+      end
+      if (n_in == 2 && n_fired < 2 && stall_group_seen()) n_grp++;
     end
 
     expect_true(n_mispr > 300 && n_flush > 20 && n_stall_ck > 500, "random: too few recoveries to mean anything");
     if (WIDTH > 1) expect_true(n_pairs > 1000 && n_same_rd > 100 && n_bus1 > 1000, "random: too few double commits or bus 1 results");
+    if (WIDTH > 1) expect_true(n_two > 1000 && n_dep > 100 && n_grp > 200,
+                               "random: too few groups of two, dependencies inside them, or groups held by a branch");
 
     begin
       $display("WIDTH=%0d random: %0d renamed, %0d commits, %0d CDB results (+%0d with writes_rd = 0), %0d stalls for a register, %0d for dispatch",
@@ -597,6 +692,53 @@ module rename_tester
                n_mispr, n_killed, n_right, n_flush, n_stall_ck);
       $display("        %0d cycles with two commits (%0d of them both writing the same register), %0d results on bus 1",
                n_pairs, n_same_rd, n_bus1);
+      $display("        %0d groups of two renamed (%0d with a dependency inside), %0d held by a branch in slot 0",
+               n_two, n_dep, n_grp);
+    end
+
+    // ---- 11. Groups of two ----------------------------------------------------------------------
+    if (WIDTH > 1) begin
+      do_reset();
+      step2(mk(1, 2, 3, 1, 1, 1), mk(3, 1, 4, 1, 1, 1));          // add x3,x1,x2 ; sub x4,x3,x1
+      expect_true(n_fired == 2 && gots[0].prd == 32 && gots[1 % WIDTH].prd == 33,
+                  "group: both renamed, p32 and p33 in slot order");
+      expect_true(gots[1 % WIDTH].prs1 == 32 && !gots[1 % WIDTH].prs1_ready && gots[1 % WIDTH].prs2 == 1 && gots[1 % WIDTH].prs2_ready,
+                  "group: slot 1 reads slot 0's new register, not ready yet");
+      step2(mk(3, 3, 3, 1, 1, 1), mk(3, 3, 3, 1, 1, 1), 2, 32);   // add x3,x3,x3 twice; p32 on the CDB
+      expect_true(gots[0].prs1 == 32 && gots[0].prs1_ready && gots[0].prd_old == 32,
+                  "group: slot 0 reads x3's old register, ready from the CDB");
+      expect_true(gots[1 % WIDTH].prs1 == 34 && gots[1 % WIDTH].prs2 == 34 && !gots[1 % WIDTH].prs1_ready && gots[1 % WIDTH].prd_old == 34 && gots[1 % WIDTH].prd == 35,
+                  "group: slot 1 reads and replaces slot 0's x3 (p34), even with p32 on the CDB");
+
+      step2(mk(1, 0, 0, 1, 0, 0, 1), mk(1, 2, 5, 1, 1, 1));       // beq ; add x5: held
+      expect_true(n_fired == 1 && stall_group[1 % WIDTH] && !out_valid[1 % WIDTH], "a branch in slot 0 holds slot 1");
+      s0 = got_seq;
+      step(0, mk(0, 0, 0, 0, 0, 0), 1, -1, 0, 1, s0, 0);          // predicted right
+
+      step2(mk(1, 2, 6, 1, 1, 1), mk(0, 0, 7, 0, 0, 1, 2));       // add x6 ; jal x7: one group
+      expect_true(n_fired == 2, "a writer then a jal: one group");
+      s0 = got_seq + 1;
+      step2(mk(1, 2, 6, 1, 1, 1), mk(1, 2, 7, 1, 1, 1));          // wrong path: x6, x7 again
+      step(0, mk(0, 0, 0, 0, 0, 0), 1, -1, 0, 1, s0, 1);          // the jal mispredicts
+      step2(mk(6, 7, 8, 1, 1, 1), mk(0, 0, 0, 0, 0, 0));
+      expect_true(int'(gots[0].prs1) == rat_m[6] && int'(gots[0].prs2) == rat_m[7] &&
+                  gots[0].prs1 != 6 && gots[0].prs2 != 7,
+                  "the jal's checkpoint holds both the add's x6 and the jal's x7");
+
+      // One free register, two writers: only slot 0 goes
+      while (fl.size() > 1) step(1, mk(1, 2, 9, 1, 1, 1));
+      step2(mk(1, 2, 10, 1, 1, 1), mk(1, 2, 11, 1, 1, 1));
+      expect_true(n_fired == 1 && stall_preg[1 % WIDTH] && !stall_preg[0], "one register for two writers: slot 0 only");
+      drain();
+
+      // Dispatch takes only slot 0: slot 1 comes again, now in slot 0, with the next register
+      step2(mk(1, 2, 12, 1, 1, 1), mk(12, 2, 13, 1, 1, 1), 1);
+      expect_true(n_fired == 1 && out_valid[1 % WIDTH] && !in_ready[1 % WIDTH], "dispatch takes one: slot 1 is offered, not taken");
+      s0 = int'(gots[0].prd);
+      step(1, mk(12, 2, 13, 1, 1, 1));
+      expect_true(got_fire && int'(got.prs1) == s0 && got.prd == preg_t'(fl_prd[fl_prd.size() - 1]),
+                  "the next cycle it reads slot 0's register from the RAT");
+      drain();
     end
     finished = 1;
   end

@@ -45,7 +45,8 @@
 module fetch
   import core_pkg::*;
 #(
-  parameter int PRED = PRED_TAGE
+  parameter int PRED  = PRED_TAGE,
+  parameter int WIDTH = 1                       // instructions offered to decode per cycle
 )(
   input  logic        clk,
   input  logic        rst,
@@ -68,13 +69,17 @@ module fetch
   input  logic        bp_btb_hit,      // target known, if it is a jalr
   input  word_t       bp_btb_target,
 
-  // To decode
-  output logic        out_valid,
-  input  logic        out_ready,
-  output fetch_pkt_t  out
+  // To decode: the oldest WIDTH queued instructions, slot 0 oldest. Decode
+  // takes a prefix: out_ready[k] only if it also takes slots 0..k-1.
+  output logic       [WIDTH-1:0] out_valid,
+  input  logic       [WIDTH-1:0] out_ready,
+  output fetch_pkt_t [WIDTH-1:0] out
 );
 
   localparam int QD = 2;                        // instruction queue depth
+  if (WIDTH > QD) begin : g_bad_width
+    $error("fetch: WIDTH must be at most the queue depth (2)");
+  end
 
   word_t      pc;                               // next PC to request
   logic       busy;                             // a request is in flight
@@ -86,7 +91,8 @@ module fetch
   logic       q_rd;                             // oldest entry
   logic [1:0] q_cnt;                            // 0..2 entries
 
-  logic       resp_now, keep, deq, room, req_fire;
+  logic       resp_now, keep, room, req_fire;
+  logic [1:0] deq;                              // instructions decode takes this cycle
   word_t      req_addr;
 
   // ---- Response -----------------------------------------------------------------
@@ -158,7 +164,11 @@ module fetch
   // arrives, and then it is for that instruction's predicted next PC. Only
   // request if the queue will have room for the answer (the in-flight one and
   // everything queued count against it), and not while the PC is being changed.
-  assign deq      = out_valid && out_ready;
+  always_comb begin
+    deq = '0;
+    for (int k = 0; k < WIDTH; k++)
+      if (out_valid[k] && out_ready[k]) deq = deq + 1'b1;
+  end
   assign room     = (int'(q_cnt) + int'(busy) - int'(deq)) < QD;
   assign req_addr = keep ? p_next : pc;
 
@@ -171,8 +181,10 @@ module fetch
   assign req_fire = imem_req.valid && imem_req_ready;
 
   // ---- To decode ------------------------------------------------------------------
-  assign out_valid = (q_cnt != 0);
-  assign out       = q[q_rd];
+  for (genvar k = 0; k < WIDTH; k++) begin : g_out
+    assign out_valid[k] = (q_cnt > 2'(k));
+    assign out[k]       = q[q_rd + 1'(k)];
+  end
 
   // ---- State ----------------------------------------------------------------------
   always_ff @(posedge clk) begin
@@ -211,8 +223,8 @@ module fetch
                                    ghr:         ghr,
                                    ras_ptr:     ras_ptr_after};
         end
-        if (deq) q_rd <= q_rd + 1'b1;
-        q_cnt <= q_cnt + 2'(keep) - 2'(deq);
+        q_rd  <= q_rd + deq[0];                 // QD = 2: the pointer wraps mod 2
+        q_cnt <= q_cnt + 2'(keep) - deq;
       end
     end
   end

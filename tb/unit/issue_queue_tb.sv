@@ -20,10 +20,11 @@
 //      in that very cycle still goes to its unit; a correct branch drops nothing.
 //      The next uop gets the ROB index after the branch, as in the core
 //   8. 10000 random cycles, with branches; at WIDTH 2 also branch uops (ALU 0
-//      only) and a second bus
+//      only), a second bus, and two inserts in a cycle
 //   9. WIDTH 2 only: consecutive ALU uops go to different ALUs and issue
 //      together; branches and jumps all go to ALU 0; a wakeup on bus 1; two
-//      sources woken by the two buses in one cycle
+//      sources woken by the two buses in one cycle; two inserts in one cycle,
+//      and with one entry free, only the first goes in
 //
 // Sections 1-7 expect one ALU, so they run at WIDTH 1 only. The model gives
 // each uop its unit with core_pkg::unit_of; that it issues there is checked
@@ -47,8 +48,8 @@ module issue_queue_tester
   localparam int ALU1      = NUM_FUS;           // ALU 1's unit, when WIDTH > 1
 
   logic                 rst;
-  logic                 in_valid, in_ready;
-  uop_t                 in;
+  logic [WIDTH-1:0]     in_valid, in_ready;
+  uop_t [WIDTH-1:0]     in;
   cdb_t [WIDTH-1:0]     cdb;
   br_resolve_t          br;
   rob_idx_t             rob_head;
@@ -109,7 +110,7 @@ module issue_queue_tester
   endfunction
 
   // ---- One cycle ------------------------------------------------------------------
-  // iv/u:   uop offered by dispatch
+  // iv/u:   uop offered by dispatch in slot 0; iv2/u2: in slot 1 (WIDTH > 1)
   // fr:     fu_ready
   // cdb_p:  register broadcast on the CDB (-1: none); cdb_wr = 0 for a branch/store packet
   // cdb_p2: register broadcast on bus 1 (WIDTH > 1; -1: none)
@@ -118,15 +119,24 @@ module issue_queue_tester
 
   // brk:    a branch resolves, with sequence number brk (-1: none); bad: mispredicted
   int n_killed;
+  int n_ins;                      // uops the last step() inserted
 
   task automatic step(bit iv, uop_t u, logic [NUM_UNITS-1:0] fr = '1,
-                      int cdb_p = -1, bit cdb_wr = 1, int brk = -1, bit bad = 1, int cdb_p2 = -1);
-    bit cw, cw2, room;
+                      int cdb_p = -1, bit cdb_wr = 1, int brk = -1, bit bad = 1, int cdb_p2 = -1,
+                      bit iv2 = 0, uop_t u2 = '0);
+    bit cw, cw2, room, room2;
     int best [NUM_UNITS];
 
     @(negedge clk);
-    in_valid = iv;
-    in       = u;
+    if (iv2 && (WIDTH < 2 || !iv)) fail("testbench bug: slot 1 without slot 0, or at WIDTH 1");
+    in_valid    = '0;
+    in          = '0;
+    in_valid[0] = iv;
+    in[0]       = u;
+    if (WIDTH > 1) begin
+      in_valid[1 % WIDTH] = iv2;
+      in[1 % WIDTH]       = u2;
+    end
     fu_ready = fr;
     rob_head = rob_idx_t'(head_seq % ROB_DEPTH);
     cdb      = '0;
@@ -152,9 +162,15 @@ module issue_queue_tester
     #1;
 
     // ---- Check
-    room = (m_seq.size() < IQ_DEPTH);
+    room  = (m_seq.size() < IQ_DEPTH);
+    room2 = (m_seq.size() + 1 < IQ_DEPTH);
     checks++;
-    if (in_ready !== room) fail($sformatf("in_ready=%0d with %0d entries", in_ready, m_seq.size()));
+    if (in_ready[0] !== room) fail($sformatf("in_ready[0]=%0d with %0d entries", in_ready[0], m_seq.size()));
+    if (WIDTH > 1) begin
+      checks++;
+      if (in_ready[1 % WIDTH] !== room2)
+        fail($sformatf("in_ready[1]=%0d with %0d entries", in_ready[1 % WIDTH], m_seq.size()));
+    end
 
     for (int f = 0; f < NUM_UNITS; f++) begin
       best[f] = -1;                                       // index into the model
@@ -204,15 +220,22 @@ module issue_queue_tester
         end
       next_seq = brk + 1;                                   // the ROB tail moves back too
     end
+    n_ins = 0;
     if (iv && room) begin                                   // insert
-      m_seq.push_back(int'(u.d.pc));
-      m_fu.push_back(unit_of(u, WIDTH));
-      m_p1.push_back(int'(u.prs1));
-      m_p2.push_back(int'(u.prs2));
-      m_r1.push_back(u.prs1_ready);
-      m_r2.push_back(u.prs2_ready);
+      m_push(u);
+      n_ins = 1;
+      if (iv2 && room2) begin m_push(u2); n_ins = 2; end
     end
   endtask
+
+  function automatic void m_push(uop_t u);
+    m_seq.push_back(int'(u.d.pc));
+    m_fu.push_back(unit_of(u, WIDTH));
+    m_p1.push_back(int'(u.prs1));
+    m_p2.push_back(int'(u.prs2));
+    m_r1.push_back(u.prs1_ready);
+    m_r2.push_back(u.prs2_ready);
+  endfunction
 
   // Offer the next uop in program order
   task automatic insert(int fu, int p1, bit r1, int p2, bit r2,
@@ -233,7 +256,7 @@ module issue_queue_tester
   task automatic do_reset();
     @(negedge clk);
     rst = 1'b1;
-    in_valid = 1'b0;  cdb = '0;
+    in_valid = '0;  cdb = '0;
     @(negedge clk);
     rst = 1'b0;
     model_reset();
@@ -245,12 +268,12 @@ module issue_queue_tester
   localparam int MUL = int'(FU_MUL);
 
   int s0, s1, s2, rk;
-  int n_issue, n_busy, n_full, n_wrap, n_both_alus, n_bus1;
+  int n_issue, n_busy, n_full, n_wrap, n_both_alus, n_bus1, n_pair;
 
   initial begin
     finished = 0;  errors = 0;  checks = 0;
     rst = 1'b1;
-    in_valid = 1'b0;  in = '0;  cdb = '0;  br = '0;  rob_head = '0;  fu_ready = '1;
+    in_valid = '0;  in = '0;  cdb = '0;  br = '0;  rob_head = '0;  fu_ready = '1;
     model_reset();
     repeat (2) @(negedge clk);
     rst = 1'b0;
@@ -394,6 +417,27 @@ module issue_queue_tester
       idle(ALL, 41, 1, 42);
       expect_issue(MUL, s0, "two sources woken by the two buses in one cycle");
       idle();
+
+      // Two inserts in one cycle: both go in, and issue the next cycle on the two ALUs
+      s0 = next_seq;
+      step(1, mk(s0, ALU, 1, 1, 1, 1), NONE, -1, 1, -1, 1, -1, 1, mk(s0 + 1, ALU, 1, 1, 1, 1));
+      next_seq += 2;
+      checks++;
+      if (n_ins != 2) fail("two inserts in one cycle: both should go in");
+      idle();
+      expect_issue(unit_of(mk(s0, ALU, 1, 1, 1, 1), WIDTH), s0, "pair inserted together: older one");
+      expect_issue(unit_of(mk(s0 + 1, ALU, 1, 1, 1, 1), WIDTH), s0 + 1, "pair inserted together: younger one, on the other ALU");
+      idle();
+
+      // With one entry free, only slot 0 goes in (step checks in_ready per slot)
+      for (int i = 0; i < IQ_DEPTH - 1; i++) insert(MUL, 62, 0, 1, 1, NONE);
+      s0 = next_seq;
+      step(1, mk(s0, ALU, 1, 1, 1, 1), NONE, -1, 1, -1, 1, -1, 1, mk(s0 + 1, ALU, 1, 1, 1, 1));
+      next_seq += 1;                               // the second goes again next time
+      checks++;
+      if (n_ins != 1) fail("one entry free: only slot 0 should go in");
+      idle(ALL);
+      expect_issue(unit_of(mk(s0, ALU, 1, 1, 1, 1), WIDTH), s0, "one entry free: slot 0's uop issues");
     end
 
     // ---- 8. Random -------------------------------------------------------------------------
@@ -401,7 +445,7 @@ module issue_queue_tester
     for (int cyc = 0; cyc < 10000 && errors < 10; cyc++) begin
       logic [NUM_UNITS-1:0] fr;
       int cp, cp2, oldest, brk;
-      bit cwr, iv, bad;
+      bit cwr, iv, iv2, bad;
 
       // The ROB head advances now and then, never past the oldest uop still queued
       oldest = next_seq;
@@ -431,7 +475,8 @@ module issue_queue_tester
 
       fr = NUM_UNITS'($urandom);
       // Like the ROB, never more than ROB_DEPTH uops in flight from the head
-      iv = ($urandom_range(0, 2) != 0) && (next_seq - head_seq < ROB_DEPTH);
+      iv  = ($urandom_range(0, 2) != 0) && (next_seq - head_seq < ROB_DEPTH);
+      iv2 = WIDTH > 1 && iv && $urandom_range(0, 1) == 1 && (next_seq + 1 - head_seq < ROB_DEPTH);
 
       // Now and then a branch between the head and the newest uop resolves.
       // Nothing is dispatched in a mispredict cycle (core_top holds it back).
@@ -439,7 +484,7 @@ module issue_queue_tester
       if (next_seq > head_seq && $urandom_range(0, 15) == 0) begin
         brk = $urandom_range(head_seq, next_seq - 1);
         bad = ($urandom_range(0, 3) != 0);
-        if (bad) iv = 1'b0;
+        if (bad) begin iv = 1'b0; iv2 = 1'b0; end
       end
 
       if (iv && m_seq.size() == IQ_DEPTH) n_full++;
@@ -447,20 +492,26 @@ module issue_queue_tester
                   $urandom_range(1, 15), 1'($urandom_range(0, 2) == 0),
                   $urandom_range(1, 15), 1'($urandom_range(0, 2) == 0),
                   1'($urandom_range(0, 3) == 0)),
-           fr, cp, cwr, brk, bad, cp2);
+           fr, cp, cwr, brk, bad, cp2, iv2,
+           mk(next_seq + 1, ($urandom_range(0, 1) == 1) ? ALU : $urandom_range(0, NUM_FUS - 1),
+              $urandom_range(1, 15), 1'($urandom_range(0, 2) == 0),
+              $urandom_range(1, 15), 1'($urandom_range(0, 2) == 0),
+              1'($urandom_range(0, 3) == 0)));
       if (WIDTH > 1 && got_taken[int'(FU_ALU)] && got_taken[ALU1]) n_both_alus++;
-      if (iv && m_seq.size() > 0 && m_seq[m_seq.size() - 1] == next_seq) next_seq++;
+      next_seq += n_ins;
+      n_pair   += int'(n_ins == 2);
       for (int f = 0; f < NUM_UNITS; f++) begin
         n_issue += int'(got_taken[f]);
         n_busy  += int'(got_seq[f] >= 0 && !got_taken[f]);
       end
     end
 
-    $display("WIDTH=%0d random: %0d issued, %0d offered to a busy unit, %0d inserts refused (full), %0d cycles with the ROB wrapped, %0d dropped by mispredictions, %0d cycles both ALUs issued, %0d results on bus 1",
-             WIDTH, n_issue, n_busy, n_full, n_wrap, n_killed, n_both_alus, n_bus1);
+    $display("WIDTH=%0d random: %0d issued, %0d offered to a busy unit, %0d inserts refused (full), %0d cycles with the ROB wrapped, %0d dropped by mispredictions, %0d cycles both ALUs issued, %0d results on bus 1, %0d double inserts",
+             WIDTH, n_issue, n_busy, n_full, n_wrap, n_killed, n_both_alus, n_bus1, n_pair);
     if (WIDTH > 1) begin
       checks++;
-      if (n_both_alus < 100 || n_bus1 < 1000) fail("random: too few cycles with both ALUs or bus 1 results");
+      if (n_both_alus < 100 || n_bus1 < 1000 || n_pair < 500)
+        fail("random: too few cycles with both ALUs, bus 1 results or double inserts");
     end
     finished = 1;
   end

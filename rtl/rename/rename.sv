@@ -20,6 +20,16 @@
 // The busy table is not restored: registers handed out on the wrong path go
 // back to the free list and are set busy again when handed out next time.
 //
+// Up to WIDTH instructions per cycle (a rename group), oldest in slot 0. Slot
+// k goes only if slot k-1 does, and:
+//   - its sources and prd_old come from the RAT, or from the youngest older
+//     slot in the group that writes that register (then not ready: that
+//     result cannot be on a bus yet)
+//   - the k-th writer of the group gets the k-th free register
+//   - a branch or jump ends the group: nothing after it goes in that cycle, so
+//     its checkpoint is the RAT after the whole group, never after a younger
+//     instruction (and a group takes at most one checkpoint)
+//
 // TODO
 //   [x] RAT: NUM_AREGS entries of preg_t; x0 always maps to physical register 0
 //   [x] read prs1/prs2 and prd_old; allocate prd from the free list when writes_rd
@@ -32,30 +42,35 @@
 //   [x] return prd_old to the free list at commit
 //   [x] retirement RAT (the committed mapping); a flush copies it into the RAT,
 //       clears the busy table and moves the free-list head back
+//   [x] WIDTH per cycle (superscalar step 14), with the group rules above
 //   [ ] walk-back recovery as an option, to measure what checkpoints buy
 
 module rename
   import core_pkg::*;
 #(
-  parameter int WIDTH = 1                    // commits per cycle
+  parameter int WIDTH = 1                    // instructions renamed and committed per cycle
 )(
   input  logic        clk,
   input  logic        rst,
 
-  input  logic        in_valid,
-  output logic        in_ready,
-  input  decoded_t    in,
+  // From decode, slot 0 oldest. in_valid is a prefix. in_ready[k]: slot k is
+  // taken this cycle if it is valid (then every older slot is taken too).
+  input  logic     [WIDTH-1:0] in_valid,
+  output logic     [WIDTH-1:0] in_ready,
+  input  decoded_t [WIDTH-1:0] in,
 
-  output logic        out_valid,
-  input  logic        out_ready,
-  output uop_t        out,       // rob_idx, lq_idx, sq_idx are filled in at dispatch
+  // To dispatch. out_valid is a prefix and does not depend on out_ready;
+  // out_ready must be a prefix too (dispatch takes the oldest ones).
+  output logic     [WIDTH-1:0] out_valid,
+  input  logic     [WIDTH-1:0] out_ready,
+  output uop_t     [WIDTH-1:0] out,      // rob_idx, lq_idx, sq_idx are filled in at dispatch
 
   // Wakeup, from every bus
   input  cdb_t [WIDTH-1:0] cdb,
 
   // Branch resolution (checkpoint release / restore)
   input  br_resolve_t br,
-  input  rob_idx_t    rob_tail,  // ROB index the uop being renamed will get
+  input  rob_idx_t    rob_tail,  // ROB index slot 0 will get (slot k gets rob_tail + k)
   input  rob_idx_t    rob_head,  // oldest uop in flight, for age comparisons
 
   // Commit, per commit slot (oldest first): free the previous mapping, record
@@ -68,10 +83,13 @@ module rename
   // Drop everything not committed (a load-ordering violation at the ROB head)
   input  logic        flush,
 
-  // Why the instruction offered is held (for the performance counters)
-  output logic        stall_preg,  // it writes rd and no register is free
-  output logic        stall_ckpt   // a branch or jump, and no checkpoint is free
+  // Why each slot is held (for the performance counters)
+  output logic [WIDTH-1:0] stall_preg,  // it writes rd and no register is free for it
+  output logic [WIDTH-1:0] stall_ckpt,  // a branch or jump, and no checkpoint is free
+  output logic [WIDTH-1:0] stall_group  // a branch or jump is ahead of it in the group
 );
+
+  localparam int CNT_W = $clog2(WIDTH + 1);
 
   preg_t rat  [NUM_AREGS];        // x0..x31 -> physical register holding its newest value
   preg_t rrat [NUM_AREGS];        // x0..x31 -> physical register holding its committed value
@@ -81,29 +99,21 @@ module rename
   preg_t    ckpt_rat [NUM_CKPTS][NUM_AREGS];  // the RAT just after the branch
   logic     ckpt_valid [NUM_CKPTS];           // taken, branch not resolved yet
   rob_idx_t ckpt_rob   [NUM_CKPTS];           // the branch's ROB index
-  logic     is_ctrl;                          // the uop being renamed takes a checkpoint
   logic     ckpt_free;                        // a checkpoint is free
   ckpt_id_t ckpt_new;                         // the lowest free one
-  logic     do_ckpt;
+  logic     do_ckpt;                          // a branch or jump is renamed this cycle
+  rob_idx_t ckpt_rob_new;                     // ... with this ROB index
   logic     recover;                          // a branch mispredicted this cycle
 
-  preg_t fl_alloc_preg;           // next free register (shown before it is taken)
-  logic  fl_can_alloc;
-  logic  can_go;                  // a register is free, or none is needed
-  logic  fire;                    // the instruction leaves rename this cycle
-  logic  do_alloc;
-  logic [WIDTH-1:0] cdb_writes;   // bus b delivers a register value this cycle
+  preg_t [WIDTH-1:0] fl_alloc_preg;  // next free registers (shown before they are taken)
+  logic  [WIDTH-1:0] fl_can_alloc;   // bit j: at least j + 1 are free
+  logic  [WIDTH-1:0] is_ctrl;        // slot k takes a checkpoint
+  logic  [WIDTH-1:0] can_go;         // slot k has what it needs (register, checkpoint, group)
+  logic  [WIDTH-1:0] fire;           // slot k leaves rename this cycle
+  logic  [CNT_W-1:0] n_alloc;        // registers taken this cycle
+  preg_t             rat_next [NUM_AREGS];   // the RAT after this cycle's group
+  logic  [WIDTH-1:0] cdb_writes;     // bus b delivers a register value this cycle
 
-  // ---- Handshake --------------------------------------------------------------
-  // Rename is combinational: the instruction passes straight through to
-  // dispatch. State (free list, RAT, busy bits) changes only on fire, so a
-  // stalled instruction is not renamed twice.
-  // Stall if no free register, or a branch finds no free checkpoint
-  assign can_go     = (!in.writes_rd || fl_can_alloc) && (!is_ctrl || ckpt_free);
-  assign out_valid  = in_valid && can_go;
-  assign in_ready   = out_ready && can_go;
-  assign fire       = in_valid && in_ready;
-  assign do_alloc   = fire && in.writes_rd;
   always_comb
     for (int b = 0; b < WIDTH; b++) cdb_writes[b] = cdb[b].valid && cdb[b].writes_rd;
 
@@ -113,11 +123,8 @@ module rename
     for (int b = 0; b < WIDTH; b++)
       if (cdb_writes[b] && cdb[b].prd == p) on_cdb = 1'b1;
   endfunction
-  assign is_ctrl    = in.is_branch || in.is_jal || in.is_jalr;
-  assign do_ckpt    = fire && is_ctrl;
-  assign recover    = br.valid && br.mispredict;
-  assign stall_preg = in_valid && in.writes_rd && !fl_can_alloc;
-  assign stall_ckpt = in_valid && is_ctrl && !ckpt_free;
+
+  assign recover = br.valid && br.mispredict;
 
   always_comb begin
     ckpt_free = 1'b0;
@@ -132,7 +139,7 @@ module rename
   free_list #(.WIDTH(WIDTH)) u_free_list (
     .clk             (clk),
     .rst             (rst),
-    .alloc           (do_alloc),
+    .alloc_n         (n_alloc),
     .alloc_preg      (fl_alloc_preg),
     .can_alloc       (fl_can_alloc),
     .free_valid      (commit_free_valid),
@@ -145,23 +152,80 @@ module rename
     .ckpt_restore_id (br.ckpt_id)
   );
 
-  // ---- Lookup -------------------------------------------------------------------
+  // ---- Handshake and lookup -------------------------------------------------------
+  // Rename is combinational: the group passes straight through to dispatch.
+  // State (free list, RAT, busy bits) changes only on fire, so a stalled
+  // instruction is not renamed twice.
+  //
   // Sources read the RAT as it is now; the RAT changes only at the clock edge,
-  // so `add x3, x3, x3` reads x3's old register, as it must.
+  // so `add x3, x3, x3` reads x3's old register, as it must. Within a group, a
+  // source written by an older slot reads that slot's new register instead.
+  //
+  // Two blocks: out_valid must not depend on out_ready (dispatch computes
+  // out_ready from out_valid), and one block for both would look like a loop.
   always_comb begin
-    out         = '0;             // rob_idx, lq_idx, sq_idx are filled in at dispatch
-    out.d       = in;
-    out.prs1    = rat[in.rs1];
-    out.prs2    = rat[in.rs2];
-    out.prd_old = rat[in.rd];                         // freed when this commits
-    out.prd     = in.writes_rd ? fl_alloc_preg : '0;
-    out.ckpt_id = ckpt_new;                           // meaningful for branches and jumps
+    int  wb;                      // writers in older slots: this slot's free register
+    logic ctrl_before, prev_valid;
+    logic from1, from2;
+    wb = 0;  ctrl_before = 1'b0;  prev_valid = 1'b1;
+    for (int k = 0; k < WIDTH; k++) begin
+      is_ctrl[k]     = in[k].is_branch || in[k].is_jal || in[k].is_jalr;
+      can_go[k]      = (!in[k].writes_rd || fl_can_alloc[wb]) && (!is_ctrl[k] || ckpt_free) && !ctrl_before;
+      stall_preg[k]  = in_valid[k] && in[k].writes_rd && !fl_can_alloc[wb];
+      stall_ckpt[k]  = in_valid[k] && is_ctrl[k] && !ckpt_free;
+      stall_group[k] = in_valid[k] && ctrl_before;
+      out_valid[k]   = in_valid[k] && can_go[k] && prev_valid;
+      prev_valid     = out_valid[k];
 
-    // Ready if unused, already computed, or arriving on the CDB this cycle.
-    // Without that last case the uop would wait for a wakeup that has already
-    // happened, and hang.
-    out.prs1_ready = !in.uses_rs1 || !busy[out.prs1] || on_cdb(out.prs1);
-    out.prs2_ready = !in.uses_rs2 || !busy[out.prs2] || on_cdb(out.prs2);
+      out[k]         = '0;        // rob_idx, lq_idx, sq_idx are filled in at dispatch
+      out[k].d       = in[k];
+      out[k].prs1    = rat[in[k].rs1];
+      out[k].prs2    = rat[in[k].rs2];
+      out[k].prd_old = rat[in[k].rd];                  // freed when this commits
+      from1 = 1'b0;  from2 = 1'b0;
+      for (int j = 0; j < k; j++)                      // older slots, the youngest last
+        if (in[j].writes_rd) begin
+          if (in[j].rd == in[k].rs1) begin out[k].prs1 = out[j].prd; from1 = 1'b1; end
+          if (in[j].rd == in[k].rs2) begin out[k].prs2 = out[j].prd; from2 = 1'b1; end
+          if (in[j].rd == in[k].rd)  out[k].prd_old = out[j].prd;
+        end
+      out[k].prd     = in[k].writes_rd ? fl_alloc_preg[wb] : '0;
+      out[k].ckpt_id = ckpt_new;                       // meaningful for branches and jumps
+
+      // Ready if unused, already computed, or arriving on a bus this cycle.
+      // Without that last case the uop would wait for a wakeup that has already
+      // happened, and hang. From an older slot of the group: not computed yet.
+      out[k].prs1_ready = !in[k].uses_rs1 || (!from1 && (!busy[out[k].prs1] || on_cdb(out[k].prs1)));
+      out[k].prs2_ready = !in[k].uses_rs2 || (!from2 && (!busy[out[k].prs2] || on_cdb(out[k].prs2)));
+
+      if (in[k].writes_rd) wb = wb + 1;
+      if (is_ctrl[k])      ctrl_before = 1'b1;
+    end
+  end
+
+  // What fires, and the state it changes
+  always_comb begin
+    logic prev_fire;
+    prev_fire    = 1'b1;
+    n_alloc      = '0;
+    do_ckpt      = 1'b0;
+    ckpt_rob_new = rob_tail;
+    for (int k = 0; k < WIDTH; k++) begin
+      in_ready[k] = out_ready[k] && can_go[k] && prev_fire;
+      fire[k]     = in_valid[k] && in_ready[k];
+      prev_fire   = fire[k];
+      if (fire[k] && in[k].writes_rd) n_alloc = n_alloc + 1'b1;
+      if (fire[k] && is_ctrl[k]) begin
+        do_ckpt      = 1'b1;
+        ckpt_rob_new = rob_tail + rob_idx_t'(k);
+      end
+    end
+
+    // The RAT after the group: what a checkpoint taken this cycle holds (a
+    // jump's own rd included; the branch is the group's last)
+    for (int i = 0; i < NUM_AREGS; i++) rat_next[i] = rat[i];
+    for (int k = 0; k < WIDTH; k++)
+      if (fire[k] && in[k].writes_rd) rat_next[in[k].rd] = out[k].prd;
   end
 
   // ---- RAT and busy table -------------------------------------------------------
@@ -198,17 +262,16 @@ module rename
         end else begin
           if (br.valid) ckpt_valid[br.ckpt_id] <= 1'b0;            // predicted right: release
 
-          if (do_alloc) begin
-            rat[in.rd]          <= fl_alloc_preg;                  // later instructions see the new register
-            busy[fl_alloc_preg] <= 1'b1;                           // not computed yet
-          end
+          // Later instructions see the new registers, not computed yet
+          for (int i = 0; i < NUM_AREGS; i++) rat[i] <= rat_next[i];
+          for (int k = 0; k < WIDTH; k++)
+            if (fire[k] && in[k].writes_rd) busy[out[k].prd] <= 1'b1;
 
-          // Checkpoint: the RAT including this instruction's own mapping (a jump's rd)
+          // Checkpoint: the RAT including this group's mappings (a jump's rd too)
           if (do_ckpt) begin
-            for (int i = 0; i < NUM_AREGS; i++)
-              ckpt_rat[ckpt_new][i] <= (do_alloc && in.rd == areg_t'(i)) ? fl_alloc_preg : rat[i];
+            for (int i = 0; i < NUM_AREGS; i++) ckpt_rat[ckpt_new][i] <= rat_next[i];
             ckpt_valid[ckpt_new] <= 1'b1;
-            ckpt_rob[ckpt_new]   <= rob_tail;
+            ckpt_rob[ckpt_new]   <= ckpt_rob_new;
           end
         end
       end
