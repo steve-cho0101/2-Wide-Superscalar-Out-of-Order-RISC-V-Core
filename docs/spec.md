@@ -78,6 +78,28 @@ does.
   next (0 past the end of a 16-byte line).
 - Fetch has one read in flight (id 0). The LSQ uses the load's queue slot as
   the id, up to 8 reads in flight.
+- Responses have no ready signal: whatever drives `dmem_resp` must deliver
+  at most one per cycle and never hold one back.
+
+## Using the core in a larger system
+
+What a system around the core (memory-mapped devices, accelerators, DMA)
+must allow for:
+
+- **Stores** go to memory only after they commit, so they are never on a
+  wrong path. A store counts as done once its request is accepted: there is
+  no write acknowledgement, so ordering a later access behind it is up to
+  the system.
+- **Loads** are speculative: they can run before older branches resolve and
+  before older stores' addresses are known, and may run again after a
+  flush. Device registers that loads read must have no side effects.
+- **FENCE is a no-op** and FENCE.I is illegal: the core gives no way to order
+  memory accesses or to synchronize instruction fetch with stores.
+- **Cacheable range**: with `CACHES=1`, only addresses below `RAM_BYTES`
+  (64 KiB) are cached. Above it, the I-cache answers 0, and the D-cache
+  answers reads with 0 and drops writes, so any other address range needs
+  its own path in front of the D-cache.
+- **No interrupts, exceptions or CSRs.**
 
 ## Caches
 
