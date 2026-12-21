@@ -3,7 +3,8 @@
 An out-of-order RISC-V (RV32IM) CPU in SystemVerilog, based on Tomasulo's
 algorithm with register renaming, a reorder buffer, branch prediction with
 checkpoint recovery, and a load/store queue. Verified in simulation against a
-reference model.
+reference model. Inspired by contents tuaght from USC EE 457: Computer System Organization, 
+EE 560L: Digital System Design, and CMU 18-740: Modern Computer Architecture and Design.
 
 **Status: in progress.** 2-wide by default, with TAGE prediction, one-cycle
 checkpoint recovery, speculative load bypassing and a non-blocking D-cache:
