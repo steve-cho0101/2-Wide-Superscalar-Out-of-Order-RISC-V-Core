@@ -32,9 +32,9 @@ checkpoints), sized for 1-wide, must grow, and pick the default.
   instead of the ROB.
 
 **Result**
-- What limits 2-wide: **fetch** (1.47–1.77 instructions per packet; 15–31%
-  of packets end at a branch or jump, 6–31% at a line end) and chains of
-  dependent instructions.
+- What limits 2-wide: no single thing. Chains of dependent instructions
+  (the commit slots wait on an ALU result 7–24% of the time), loads, and
+  fetch (1.47–1.77 instructions per packet; dispatch waits on it 7–25%).
 - The group rules cost little: a branch ending a rename group blocks at most
   5.6% of dispatch slots; commit group rules at most 3.4% of commit slots.
 - Two cost surprises from `make synth`:

@@ -342,10 +342,10 @@ Where the slots go at latency 1 (% of slots; blank is zero):
 
 Fetch packets at latency 1. Each cycle fetch gets at most one packet:
 **2 instructions**, or **1** when the first is a branch or jump or the second
-is in the next cache line. The average per packet is the most IPC fetch can
-supply:
+is in the next cache line. Fetch does not get a packet every cycle: it waits
+while its queue is full.
 
-| Program | Packets | 2 instructions | 1: branch or jump | 1: cache line ends | Average per packet (IPC limit) | Actual IPC |
+| Program | Packets | 2 instructions | 1: branch or jump | 1: cache line ends | Average per packet | Actual IPC |
 |---|---|---|---|---|---|---|
 | `sum` | 322 | 46.6% | 22.7% | 30.7% | 1.47 | 1.317 |
 | `bp_patterns` | 7900 | 76.7% | 15.5% | 7.8% | 1.77 | 1.519 |
@@ -366,9 +366,9 @@ What this shows:
 
 - **2-wide is 1.4–1.5x as fast** on the longer programs, and keeps most of
   that with caches. `isa_edge` (divides) and `mem_order` (flushes) gain less.
-- **Fetch is the first limit**: 1.47–1.77 instructions per packet.
-- **Dependences are the second**: the commit slots wait on an ALU result 7–24%
-  of the time.
+- **No single limit**: the commit slots wait on an ALU result (chains of
+  dependent instructions) 7–24% of the time and on loads up to 15% (29% in
+  `mem_order`); the dispatch slots wait on fetch 7–25%.
 - **The group rules cost little**: at most 5.6% of dispatch slots and 3.4% of
   commit slots.
 - **The window is big enough**: a bigger ROB, issue queue or checkpoint count
@@ -402,8 +402,7 @@ Every superscalar step (12–16) kept `WIDTH=1` identical to the cycle.
 ## Possible extensions
 
 - **Front end**: fetch past a taken branch or keep a second request in
-  flight (needs a BTB looked up by PC); I-cache prefetch. Fetch limits the
-  2-wide core first.
+  flight (needs a BTB looked up by PC); I-cache prefetch.
 - **Timing and area**: a two-grant arbiter that finds both winners at once;
   a ROB banked by index parity.
 - **Memory**: loads passing an older waiting load; a predictor for loads

@@ -157,7 +157,7 @@ def main() -> None:
     if a.width > 1:
         print("\nFetch packets (latency 1, TAGE). Each cycle fetch gets at most one packet: 2 instructions,\n"
               "or only 1 when the first is a branch or jump, or the second is in the next cache line.\n"
-              "The average per packet is the most IPC fetch can supply.\n")
+              "Fetch does not get a packet every cycle: it waits while its queue is full.\n")
         rows = []
         for t in a.tests:
             p = get(t, 1, 2, 0)
@@ -165,7 +165,7 @@ def main() -> None:
                          pct(p["f_line"], p["f_pkt"]) + "%", f"{(p['f_pkt'] + p['f_two']) / p['f_pkt']:.2f}",
                          ipc(p)])
         print(table(["Program", "Packets", "2 instructions", "1: branch or jump", "1: cache line ends",
-                     "Average per packet (IPC limit)", "Actual IPC"], rows))
+                     "Average per packet", "Actual IPC"], rows))
 
 
 if __name__ == "__main__":
