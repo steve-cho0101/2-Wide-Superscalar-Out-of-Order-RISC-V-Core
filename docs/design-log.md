@@ -16,6 +16,39 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-20: 2-wide is the default; the window stays as it is
+
+Context: Steps 12 to 15 made every in-order stage `WIDTH` wide, with
+`WIDTH=1` still the scalar core to the cycle. Step 16: measure 2 against 1,
+decide whether the window (ROB 32, issue queue 16, 4 checkpoints), sized for
+one instruction per cycle, needs to grow, and pick the default.
+Options: (a) keep 1 as the default and 2 as an option; (b) make 2 the
+default; for the window, grow the ROB (with more physical registers), the
+issue queue, the checkpoints, or none.
+Decision: (b), window unchanged. 2-wide gives 1.41 to 1.53x the IPC at
+latency 1 on the four programs that are not bound by a divider or by flushes
+(`isa_edge` 1.15x, `mem_order` 1.25x), and 1.26 to 1.51x at latency 20 with
+caches, for 1.31x the cells. Each window size was tried alone and all
+together, at 2-wide, on the six programs at latency 1 and at latency 20 with
+caches (ROB 64 with 96 registers, issue queue 32, 8 checkpoints): IPC moved
+only on `stream` at latency 1 (+1% with 8 checkpoints) and `isa_edge` (one
+cycle). Where a resource ran out, the bigger one only moved the stall to the
+next: `bp_patterns` filled the issue queue instead of the checkpoints,
+`stream` at latency 20 the load queue instead of the ROB.
+Result: what limits 2-wide is fetch (one packet per cycle, 1.47 to 1.77
+instructions per packet: 15 to 31% end at a branch or jump, 6 to 31% at a
+line end) and dependence chains, not the window or the group rules (a branch
+ending a rename group: at most 5.6% of dispatch slots; commit group rules:
+at most 3.4% of commit slots). The cost has two surprises from `make synth`:
+the ROB went from 580 cells plus 8.7 Kbit of SRAM to 41K cells of
+flip-flops (two write and two read ports: no longer an SRAM), most of the
+48K cells added; and the CDB arbiter's round-robin walk, now over five units
+with two grants, added 21 levels to the critical path (129 to 150). A banked
+ROB and a shallower two-grant arbiter would answer both, if area or clock
+ever matter. Tooling: `make perf`, `make synth`, `make random` and tb_top
+default to 2; `make perf` adds the group-rule columns and a fetch-packet
+table at 2; `make synth` adds a 1-wide vs 2-wide table.
+
 ## 2026-12-20: Fetch two instructions per request, a packet ending at a jump
 
 Context: Step 15. Fetch brought one instruction per cycle, so a 2-wide back

@@ -25,7 +25,7 @@ module soc_top
   parameter int IC_BYTES = ICACHE_BYTES,
   parameter int DC_BYTES = DCACHE_BYTES,
   parameter int MSHRS    = DCACHE_MSHRS, // D-cache misses at once (1: about blocking)
-  parameter int WIDTH    = 1             // instructions fetched, renamed, dispatched and committed per cycle
+  parameter int WIDTH    = 2             // instructions fetched, renamed, dispatched and committed per cycle (1 or 2)
 )(
   input  logic          clk,
   input  logic          rst,

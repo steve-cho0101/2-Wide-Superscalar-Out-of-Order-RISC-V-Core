@@ -15,15 +15,18 @@
 //   CACHES              1: I-cache and D-cache in front of memory (make sim CACHES=1)
 //   IC_BYTES, DC_BYTES  their sizes (make sim CACHES=1 ICACHE=256 DCACHE=256)
 //   MSHRS               D-cache misses outstanding at once (make sim CACHES=1 MSHRS=1)
-//   WIDTH               instructions committed per cycle (make sim WIDTH=2)
+//   WIDTH               instructions fetched, renamed, dispatched and committed
+//                       per cycle (make sim WIDTH=1)
 //
 // Trace line format (scripts/iss.py writes the same):
 //   <pc> <insn>[ x<rd>=<value>][ mem[<addr>]=<data>]
 //
 // At the end it prints the performance counters (rtl/perf_counters.sv) as they
 // were when the store to TOHOST committed, so they cover exactly the program:
-// where the commit slots (WIDTH per cycle) and the dispatch slot went, as a
-// share of the slots, and one "PERF key=value ..." line for scripts/perf_table.py.
+// where the commit and dispatch slots (WIDTH per cycle each) went, as a share
+// of the slots, and one "PERF key=value ..." line for scripts/perf_table.py.
+// It also counts fetch packets (read from fetch's signals; nothing in the core
+// counts them): how many held two instructions, and why the others held one.
 
 module tb_top
   import core_pkg::*;
@@ -34,7 +37,7 @@ module tb_top
   parameter int IC_BYTES = core_pkg::ICACHE_BYTES,
   parameter int DC_BYTES = core_pkg::DCACHE_BYTES,
   parameter int MSHRS    = core_pkg::DCACHE_MSHRS,
-  parameter int WIDTH    = 1
+  parameter int WIDTH    = 2
 );
 
   logic          clk;
@@ -70,6 +73,10 @@ module tb_top
   bit     ended;          // the store to TOHOST has committed: the program is over
   longint last_n;         // instructions that committed with it, before it (WIDTH > 1)
   logic   to_host;        // it commits this cycle
+  // Fetch packets kept, until the program ends: of two instructions; of one
+  // because the first was a branch or jump; because the second was in the
+  // next line (WIDTH > 1; at WIDTH = 1 every packet is one instruction)
+  longint f_pkt, f_two, f_ctrl, f_line;
   always_comb begin
     to_host = 1'b0;
     for (int k = 0; k < WIDTH; k++)
@@ -86,6 +93,7 @@ module tb_top
     dcs      = '0;
     ended    = 1'b0;
     last_n   = 0;
+    f_pkt    = 0;  f_two = 0;  f_ctrl = 0;  f_line = 0;
     if (!$value$plusargs("HEX=%s", hex_file))
       $fatal(1, "missing +HEX=<program.hex>");
     if (!$value$plusargs("MAX_CYCLES=%d", max_cycles))
@@ -155,18 +163,23 @@ module tb_top
                cpct(pf.d_group));
     $display("  %0d loads, %0d stores; ROB holds %0.1f on average",
              pf.loads, pf.stores, pf.cycles == 0 ? 0.0 : real'(pf.rob_occ) / real'(pf.cycles));
+    if (WIDTH > 1)
+      $display("  fetch: %0d packets, %0.1f%% of two instructions; of one: %0.1f%% after a branch or jump, %0.1f%% at a line end",
+               f_pkt, f_pkt == 0 ? 0.0 : 100.0 * real'(f_two) / real'(f_pkt),
+               f_pkt == 0 ? 0.0 : 100.0 * real'(f_ctrl) / real'(f_pkt),
+               f_pkt == 0 ? 0.0 : 100.0 * real'(f_line) / real'(f_pkt));
     if (CACHES != 0)
       $display("  I-cache (%0d B): %0d accesses, %0d misses (%0.2f%%); D-cache (%0d B, %0d MSHRs): %0d accesses, %0d misses (%0.2f%%), %0d joined a miss, %0d writebacks",
                IC_BYTES, ics.accesses, ics.misses,
                ics.accesses == 0 ? 0.0 : 100.0 * real'(ics.misses) / real'(ics.accesses),
                DC_BYTES, MSHRS, dcs.accesses, dcs.misses,
                dcs.accesses == 0 ? 0.0 : 100.0 * real'(dcs.misses) / real'(dcs.accesses), dcs.joins, dcs.writebacks);
-    $display("PERF width=%0d lat=%0d pred=%0d caches=%0d mshrs=%0d ic_bytes=%0d dc_bytes=%0d ic_acc=%0d ic_miss=%0d dc_acc=%0d dc_miss=%0d dc_join=%0d dc_wb=%0d cycles=%0d retired=%0d loads=%0d stores=%0d branches=%0d mispredicts=%0d flushes=%0d rob_occ=%0d c_commit=%0d c_flush=%0d c_empty=%0d c_group=%0d c_load=%0d c_store=%0d c_mul=%0d c_div=%0d c_alu=%0d d_disp=%0d d_recover=%0d d_rob=%0d d_iq=%0d d_lq=%0d d_sq=%0d d_group=%0d d_preg=%0d d_ckpt=%0d d_refill=%0d d_fetch=%0d",
+    $display("PERF width=%0d lat=%0d pred=%0d caches=%0d mshrs=%0d ic_bytes=%0d dc_bytes=%0d ic_acc=%0d ic_miss=%0d dc_acc=%0d dc_miss=%0d dc_join=%0d dc_wb=%0d cycles=%0d retired=%0d loads=%0d stores=%0d branches=%0d mispredicts=%0d flushes=%0d rob_occ=%0d c_commit=%0d c_flush=%0d c_empty=%0d c_group=%0d c_load=%0d c_store=%0d c_mul=%0d c_div=%0d c_alu=%0d d_disp=%0d d_recover=%0d d_rob=%0d d_iq=%0d d_lq=%0d d_sq=%0d d_group=%0d d_preg=%0d d_ckpt=%0d d_refill=%0d d_fetch=%0d f_pkt=%0d f_two=%0d f_ctrl=%0d f_line=%0d",
              WIDTH, MEM_LAT, PRED, CACHES, MSHRS, IC_BYTES, DC_BYTES, ics.accesses, ics.misses, dcs.accesses, dcs.misses,
              dcs.joins, dcs.writebacks, pf.cycles, retired, pf.loads, pf.stores, pf.branches, pf.mispredicts, pf.flushes,
              pf.rob_occ, pf.c_commit, pf.c_flush, pf.c_empty, pf.c_group, pf.c_load, pf.c_store, pf.c_mul, pf.c_div,
              pf.c_alu, pf.d_disp, pf.d_recover, pf.d_rob, pf.d_iq, pf.d_lq, pf.d_sq, pf.d_group, pf.d_preg,
-             pf.d_ckpt, pf.d_refill, pf.d_fetch);
+             pf.d_ckpt, pf.d_refill, pf.d_fetch, f_pkt, f_two, f_ctrl, f_line);
   endtask
 
   always @(posedge clk) begin
@@ -178,6 +191,12 @@ module tb_top
         pf  <= dut.u_core.perf;
         ics <= ic_stats;
         dcs <= dc_stats;
+        if (dut.u_core.u_fetch.keep) begin
+          f_pkt <= f_pkt + 1;
+          if (dut.u_core.u_fetch.two)                     f_two  <= f_two + 1;
+          else if (WIDTH > 1 && dut.u_core.u_fetch.w0_ctrl) f_ctrl <= f_ctrl + 1;
+          else if (WIDTH > 1)                              f_line <= f_line + 1;
+        end
       end
 
       // Every register rename handed out belongs to an instruction in the ROB.

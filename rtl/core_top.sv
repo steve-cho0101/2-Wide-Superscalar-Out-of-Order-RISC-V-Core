@@ -7,10 +7,10 @@
 //                                    |
 //                                 commit -> free list, store queue, commit trace
 //
-// WIDTH: instructions decoded, renamed, dispatched and committed per cycle,
-// ALUs and CDBs (fetch still brings one instruction per cycle; see
-// docs/spec.md, Superscalar). With WIDTH = 1 the core is the same, cycle for
-// cycle, as before the parameter existed.
+// WIDTH: instructions fetched, decoded, renamed, dispatched and committed per
+// cycle, ALUs and CDBs (see docs/spec.md, Superscalar). 2 is the default; with
+// WIDTH = 1 the core is the same, cycle for cycle, as the scalar core before
+// the parameter existed.
 //
 // Dispatch slots are in program order, slot 0 oldest, and go as a prefix:
 // slot k goes only if slot k-1 does and the ROB, issue queue and (for a load
@@ -40,7 +40,7 @@ module core_top
   import core_pkg::*;
 #(
   parameter int PRED  = PRED_TAGE,     // branch predictor: PRED_NONE, PRED_BIMODAL, PRED_TAGE
-  parameter int WIDTH = 1              // instructions committed per cycle
+  parameter int WIDTH = 2              // instructions fetched, renamed, dispatched and committed per cycle (1 or 2)
 )(
   input  logic          clk,
   input  logic          rst,

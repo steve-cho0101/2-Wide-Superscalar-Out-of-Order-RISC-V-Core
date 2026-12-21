@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run the benchmarks on several core configurations and print markdown tables.
 
-    python3 scripts/perf_table.py [--tests sum bp_sort] [--mem 1:0 20:0 20:1] [--slots 1:0 20:1]
-                                  [--mshrs-lat 20]
-    (or: make perf)
+    python3 scripts/perf_table.py [--width 2] [--tests sum bp_sort] [--mem 1:0 20:0 20:1]
+                                  [--slots 1:0 20:1] [--mshrs-lat 20]
+    (or: make perf, make perf WIDTH=1)
 
 Every run is a `make check` (so a wrong answer stops the table); the numbers
 come from the PERF line tb_top prints. Each run's output goes to
@@ -14,8 +14,9 @@ build/perf/<test>_<config>.log. Tables:
   - caches: miss rates, joins and writebacks, for the configurations with caches
   - MSHRs: IPC with caches at --mshrs-lat for 1, 2 and 4 D-cache MSHRs
     (the other tables use 4)
-  - where the commit slot and the dispatch slot went (% of cycles), for each
-    --slots LATENCY:CACHES pair, with TAGE
+  - where the commit slots and the dispatch slots went (% of all slots,
+    WIDTH per cycle each), for each --slots LATENCY:CACHES pair, with TAGE;
+    at WIDTH > 1 also the group-rule columns, and the fetch packets
 """
 
 import argparse
@@ -35,16 +36,20 @@ DISPATCH = [("d_disp", "dispatch"), ("d_recover", "recovery"), ("d_refill", "ref
             ("d_fetch", "fetch"), ("d_rob", "ROB full"), ("d_iq", "IQ full"),
             ("d_lq", "LQ full"), ("d_sq", "SQ full"), ("d_preg", "no register"),
             ("d_ckpt", "no checkpoint")]
+# Only at WIDTH > 1 (at 1 they are always zero, and the tables stay as they were)
+COMMIT_W = [("c_group", "group rule")]
+DISPATCH_W = [("d_group", "branch in group")]
 
 
 def name(lat: int, caches: int) -> str:
     return f"lat {lat}" + (", caches" if caches else "")
 
 
-def run(test: str, lat: int, pred: int, caches: int, mshrs: int, logs: pathlib.Path) -> dict:
-    tag = f"{test}_lat{lat}_p{pred}_c{caches}_m{mshrs}"
+def run(test: str, lat: int, pred: int, caches: int, mshrs: int, width: int, logs: pathlib.Path) -> dict:
+    tag = f"{test}_lat{lat}_p{pred}_c{caches}_m{mshrs}_w{width}"
     cmd = ["make", "--no-print-directory", "check", f"TEST={test}", f"MEM_LATENCY={lat}",
-           f"PRED={pred}", f"CACHES={caches}", f"MSHRS={mshrs}", "MAX_CYCLES=10000000"]
+           f"PRED={pred}", f"CACHES={caches}", f"MSHRS={mshrs}", f"WIDTH={width}",
+           "MAX_CYCLES=10000000"]
     print(f"  {test}, latency {lat}, {PRED_NAMES[pred]}, caches {caches}, {mshrs} MSHRs",
           file=sys.stderr, flush=True)
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -67,7 +72,8 @@ def ipc(p: dict) -> str:
 
 
 def share(p: dict, key: str) -> str:
-    return "" if p[key] == 0 else f"{100.0 * p[key] / p['cycles']:.1f}"
+    """% of the slots: WIDTH per cycle"""
+    return "" if p[key] == 0 else f"{100.0 * p[key] / (p['width'] * p['cycles']):.1f}"
 
 
 def pct(n: int, d: int) -> str:
@@ -80,6 +86,7 @@ def pairs(xs: list) -> list:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--width", type=int, default=2, help="WIDTH: 1 or 2")
     ap.add_argument("--tests", nargs="+", default=TESTS)
     ap.add_argument("--mem", nargs="+", default=["1:0", "5:0", "5:1", "20:0", "20:1", "50:0", "50:1"],
                     help="LATENCY:CACHES pairs for the memory table")
@@ -97,9 +104,10 @@ def main() -> None:
     def get(t, lat, pred, caches, mshrs=4):
         key = (t, lat, pred, caches, mshrs if caches else 4)   # MSHRs matter only with caches
         if key not in res:
-            res[key] = run(t, lat, pred, caches, key[4], logs)
+            res[key] = run(t, lat, pred, caches, key[4], a.width, logs)
         return res[key]
 
+    print(f"Width {a.width}\n")
     print("Branch predictors (memory latency 1, no caches): IPC, and mispredictions per 1000 instructions\n")
     head = ["Program", "Instructions", "Branches"] + \
            [f"IPC {PRED_NAMES[p]}" for p in (0, 1, 2)] + [f"MPKI {PRED_NAMES[p]}" for p in (0, 1, 2)]
@@ -136,13 +144,26 @@ def main() -> None:
         rows.append([t] + [ipc(x) for x in r] + [share(x, "c_load") or "0" for x in r])
     print(table(["Program"] + [f"IPC {m}" for m in MSHRS] + [f"load wait {m}" for m in MSHRS], rows))
 
+    commit = COMMIT + (COMMIT_W if a.width > 1 else [])
+    dispatch = DISPATCH + (DISPATCH_W if a.width > 1 else [])
     for l, c in slots:
-        print(f"\nCommit slot, % of cycles ({name(l, c)}, TAGE): committed, or what the ROB head waits for\n")
-        rows = [[t] + [share(get(t, l, 2, c), k) for k, _ in COMMIT] for t in a.tests]
-        print(table(["Program"] + [n for _, n in COMMIT], rows))
-        print(f"\nDispatch slot, % of cycles ({name(l, c)}, TAGE): dispatched, or why not\n")
-        rows = [[t] + [share(get(t, l, 2, c), k) for k, _ in DISPATCH] for t in a.tests]
-        print(table(["Program"] + [n for _, n in DISPATCH], rows))
+        print(f"\nCommit slots, % of all slots ({name(l, c)}, TAGE): committed, or what the ROB head waits for\n")
+        rows = [[t] + [share(get(t, l, 2, c), k) for k, _ in commit] for t in a.tests]
+        print(table(["Program"] + [n for _, n in commit], rows))
+        print(f"\nDispatch slots, % of all slots ({name(l, c)}, TAGE): dispatched, or why not\n")
+        rows = [[t] + [share(get(t, l, 2, c), k) for k, _ in dispatch] for t in a.tests]
+        print(table(["Program"] + [n for _, n in dispatch], rows))
+
+    if a.width > 1:
+        print("\nFetch packets (latency 1, TAGE): % of two instructions; of one, after a branch or jump, "
+              "or at a line end\n")
+        rows = []
+        for t in a.tests:
+            p = get(t, 1, 2, 0)
+            rows.append([t, p["f_pkt"], pct(p["f_two"], p["f_pkt"]), pct(p["f_ctrl"], p["f_pkt"]),
+                         pct(p["f_line"], p["f_pkt"]), f"{(p['f_pkt'] + p['f_two']) / p['f_pkt']:.2f}"])
+        print(table(["Program", "packets", "two", "one: jump", "one: line end",
+                     "instructions per packet"], rows))
 
 
 if __name__ == "__main__":

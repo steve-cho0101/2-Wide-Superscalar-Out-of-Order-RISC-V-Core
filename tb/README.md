@@ -57,7 +57,9 @@ checks that two buses never carry the same instruction. With rename and
 dispatch `WIDTH` wide (step 14), 300 more pass: 60 each at latency 1, at
 latency 5, with caches at latency 20, with no prediction, and with the
 bimodal predictor, caches and 1 MSHR at latency 5. With fetch two wide (step
-15) the same five sets of 60 pass.
+15) the same five sets of 60 pass. Since step 16, 2 is the default width
+(`make random` runs it; `WIDTH=1` for the scalar core), and 40 more seeds
+pass with the defaults.
 
 With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random

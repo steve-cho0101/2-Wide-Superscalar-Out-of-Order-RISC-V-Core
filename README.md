@@ -9,10 +9,11 @@ reference model.
 reference model, with out-of-order execution, the load/store queue, the
 multiplier, the divider, and branch prediction (TAGE, a return address stack,
 and one-cycle recovery from rename checkpoints), caches with a non-blocking
-D-cache, and synthesis numbers from Yosys. Now: 2-wide superscalar (fetch,
-rename, dispatch and commit two instructions per cycle), built back to front:
-all of it is done (`WIDTH=2`, IPC up to 1.5); measuring it against 1-wide is
-next. See the roadmap in
+D-cache, and synthesis numbers from Yosys. It is 2-wide superscalar by
+default: it fetches, renames, dispatches and commits two instructions per
+cycle, 1.4 to 1.5 times the IPC of the 1-wide core (`WIDTH=1`, still
+available) on the longer programs, for 1.3 times the cells. See
+[Superscalar](docs/spec.md#superscalar) and the roadmap in
 [docs/spec.md](docs/spec.md#roadmap).
 
 ## Design
@@ -29,10 +30,11 @@ checkpoint taken at that branch.
 |---|---|
 | ISA | RV32IM |
 | Pipeline | Fetch → decode → rename → dispatch → issue → execute → CDB → commit |
+| Width | 2-wide: fetch, decode, rename, dispatch and commit two instructions per cycle; two ALUs, two CDBs (`WIDTH=1` for the scalar core) |
 | Renaming | 64 physical registers, RAT + free list |
 | ROB | 32 entries, in-order commit |
 | Issue | Unified 16-entry issue queue, oldest-ready-first, one uop per unit per cycle |
-| Units | ALU (+ branches), pipelined multiplier, iterative divider, load/store |
+| Units | Two ALUs (branches on the first), pipelined multiplier, iterative divider, load/store |
 | Branches | TAGE (4 tagged tables over a bimodal base), BTB for `jalr`, return address stack; 4 checkpoints, 1-cycle recovery |
 | Load/store | 8-entry load queue, 8-entry store queue, store-to-load forwarding, speculative load bypassing |
 | Memory | Request/response interface with variable latency; main memory latency is a parameter |
@@ -86,8 +88,8 @@ make iss   TEST=smoke   # run it on the reference model
 make check TEST=smoke   # both, then compare the traces
 make test               # check every program
 make unit  UNIT=alu     # unit test
-make perf               # IPC, cache and stall tables (predictors; latency 1-50, with and without caches)
-make synth              # Yosys: cells, SRAM bits and longest path per block (needs yosys and sv2v)
+make perf               # IPC, cache and stall tables (predictors; latency 1-50, with and without caches; WIDTH=1 for 1-wide)
+make synth              # Yosys: cells, SRAM bits and longest path per block, 1-wide vs 2-wide (needs yosys and sv2v)
 ```
 
 Each run ends with the performance counters: IPC, mispredictions, and where

@@ -6,8 +6,8 @@
 #                             MEM_LATENCY=30 for slow memory, PRED=0/1/2 for
 #                             no prediction / bimodal / TAGE, CACHES=1 for the
 #                             I-cache and D-cache, ICACHE=/DCACHE= their bytes,
-#                             MSHRS= D-cache misses at once, WIDTH= instructions
-#                             committed per cycle)
+#                             MSHRS= D-cache misses at once, WIDTH=1 for the
+#                             1-wide core)
 #   make iss  TEST=smoke      run one program on the reference model
 #   make check TEST=smoke     both, then compare the commit traces
 #   make test                 check every program
@@ -15,7 +15,7 @@
 #   make random N=100         random programs with seeds START..START+N-1 (START=1)
 #   make perf                 IPC, cache and stall tables for every program: each
 #                             predictor, memory latency 1 to 50 with and without
-#                             caches (scripts/perf_table.py)
+#                             caches (scripts/perf_table.py; WIDTH=1 for 1-wide)
 #   make unit UNIT=alu        run tb/unit/alu_tb.sv
 #   make synth                Yosys: cells, SRAM bits and longest path per block
 #                             (scripts/synth.py; needs yosys and sv2v)
@@ -34,8 +34,8 @@ CACHES     ?= 0
 ICACHE     ?= 4096
 DCACHE     ?= 4096
 MSHRS      ?= 4
-# Superscalar width (commit only, so far)
-WIDTH      ?= 1
+# Superscalar width: instructions fetched, renamed, dispatched and committed per cycle (1 or 2)
+WIDTH      ?= 2
 
 RISCV_PREFIX ?= riscv64-unknown-elf-
 CC      := $(RISCV_PREFIX)gcc
@@ -140,7 +140,7 @@ random:
 	  --caches $(CACHES) --icache $(ICACHE) --dcache $(DCACHE) --mshrs $(MSHRS) --width $(WIDTH)
 
 perf:
-	$(PYTHON) scripts/perf_table.py
+	$(PYTHON) scripts/perf_table.py --width $(WIDTH)
 
 synth:
 	$(PYTHON) scripts/synth.py

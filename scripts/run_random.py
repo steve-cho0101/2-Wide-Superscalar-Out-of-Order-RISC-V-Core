@@ -2,7 +2,7 @@
 """Run `make check` on a range of random programs and report which seeds fail.
 
     python3 scripts/run_random.py --start 1 --count 100 [--latency 5] [--pred 1]
-                                  [--caches 1 --icache 256 --dcache 256 --mshrs 1] [--width 2]
+                                  [--caches 1 --icache 256 --dcache 256 --mshrs 1] [--width 1]
     (or: make random N=100 START=1 MEM_LATENCY=5 CACHES=1 ICACHE=256 DCACHE=256)
 
 Each seed's full output goes to build/random/rand_<seed>.log. A failing seed
@@ -26,7 +26,7 @@ def main() -> None:
     p.add_argument("--icache", type=int, default=4096, help="I-cache bytes")
     p.add_argument("--dcache", type=int, default=4096, help="D-cache bytes")
     p.add_argument("--mshrs", type=int, default=4, help="D-cache misses at once")
-    p.add_argument("--width", type=int, default=1, help="instructions committed per cycle")
+    p.add_argument("--width", type=int, default=2, help="instructions per cycle (1 or 2)")
     a = p.parse_args()
 
     logs = pathlib.Path("build/random")

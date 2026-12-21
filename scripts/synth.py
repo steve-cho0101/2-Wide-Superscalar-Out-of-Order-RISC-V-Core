@@ -8,8 +8,9 @@ Flow (logs, stats and netlists in build/synth/):
   1. sv2v turns the SystemVerilog into Verilog 2005, which Yosys reads fully.
      Its sensitivity lists name whole 2-D arrays, which Yosys refuses; they
      become @(*), which means the same for synthesis.
-  2. Each block is synthesized on its own (flattened, default parameters
-     unless the table says otherwise). The front end (`synth -run :fine`)
+  2. Each block is synthesized on its own (flattened), with the parameters it
+     has in the 2-wide core (the default), and again as in the 1-wide core
+     for the blocks that change; a last table compares the two. The front end (`synth -run :fine`)
      runs once and finds the arrays (memories); the design is saved there.
   3. SRAM: an array of at least 1 Kbit with one read port and one write port
      is counted as SRAM bits instead of being built from gates. This is a
@@ -40,22 +41,39 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "build" / "synth"
 
+# The blocks that change with the width, as the 2-wide core has them, and as
+# the 1-wide one does: (label, module, 2-wide params, 1-wide params)
+W2 = {"WIDTH": 2}
+W1 = {"WIDTH": 1}
+WIDE = [
+    ("fetch (with RAS)", "fetch", W2, W1),
+    ("rename (with free list, 4 checkpoints)", "rename", W2, W1),
+    ("issue_queue (16)", "issue_queue", W2, W1),
+    ("prf (64 x 32)", "prf", {"NUM_RD": 12, "NUM_CDB": 2}, {"NUM_RD": 9, "NUM_CDB": 1}),
+    ("lsq (8 + 8)", "lsq", W2, W1),
+    ("cdb_arbiter", "cdb_arbiter", {"N": 5, "NUM_CDB": 2}, {"N": 4, "NUM_CDB": 1}),
+    ("rob (32)", "rob", W2, W1),
+    ("perf_counters", "perf_counters", W2, W1),
+    ("core_top (TAGE)", "core_top", W2, W1),
+]
+P2 = {w[0]: w[2] for w in WIDE}
+
 # (label, module, {param: value}, group)
 BLOCKS = [
-    ("fetch (with RAS)", "fetch", {}, "core"),
+    ("fetch (with RAS)", "fetch", P2["fetch (with RAS)"], "core"),
     ("bpred (TAGE)", "bpred", {}, "core"),
-    ("decode", "decode", {}, "core"),
-    ("rename (with free list, 4 checkpoints)", "rename", {}, "core"),
-    ("issue_queue (16)", "issue_queue", {}, "core"),
-    ("prf (64 x 32, 9 read ports)", "prf", {}, "core"),
-    ("alu", "alu", {}, "core"),
+    ("decode (one; two in the core)", "decode", {}, "core"),
+    ("rename (with free list, 4 checkpoints)", "rename", P2["rename (with free list, 4 checkpoints)"], "core"),
+    ("issue_queue (16)", "issue_queue", P2["issue_queue (16)"], "core"),
+    ("prf (64 x 32)", "prf", P2["prf (64 x 32)"], "core"),
+    ("alu (one; two in the core)", "alu", {}, "core"),
     ("mul", "mul", {}, "core"),
     ("div", "div", {}, "core"),
-    ("lsq (8 + 8)", "lsq", {}, "core"),
-    ("cdb_arbiter", "cdb_arbiter", {}, "core"),
-    ("rob (32)", "rob", {}, "core"),
-    ("perf_counters", "perf_counters", {}, "core"),
-    ("core_top (TAGE)", "core_top", {}, "total"),
+    ("lsq (8 + 8)", "lsq", P2["lsq (8 + 8)"], "core"),
+    ("cdb_arbiter", "cdb_arbiter", P2["cdb_arbiter"], "core"),
+    ("rob (32)", "rob", P2["rob (32)"], "core"),
+    ("perf_counters", "perf_counters", P2["perf_counters"], "core"),
+    ("core_top (TAGE)", "core_top", P2["core_top (TAGE)"], "total"),
     # bpred with PRED=0 is the bimodal one (fetch ignores it): compare whole cores
     ("bpred: bimodal", "bpred", {"PRED": 1}, "pred"),
     ("core_top: no prediction", "core_top", {"PRED": 0}, "pred"),
@@ -66,7 +84,7 @@ BLOCKS = [
     ("dcache (4 KiB), 4 MSHRs", "dcache", {"MSHRS": 4}, "cache"),
     ("dcache (256 B), 1 MSHR", "dcache", {"BYTES": 256, "MSHRS": 1}, "cache"),
     ("dcache (256 B), 4 MSHRs", "dcache", {"BYTES": 256, "MSHRS": 4}, "cache"),
-]
+] + [(f"{w[0]}, 1-wide", w[1], w[3], "w1") for w in WIDE]
 
 SRAM_MIN_BITS = 1024
 
@@ -161,6 +179,19 @@ def table(rows: list) -> str:
     return "\n".join(lines)
 
 
+def width_table(res: dict) -> str:
+    head = ["Block", "Cells 1-wide", "Cells 2-wide", "x", "Flip-flops 1-wide", "2-wide",
+            "Longest path 1-wide", "2-wide"]
+    lines = ["| " + " | ".join(head) + " |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for w in WIDE:
+        one, two = res.get(f"{w[0]}, 1-wide"), res.get(w[0])
+        if not one or not two:
+            continue
+        lines.append(f"| {w[0]} | {one['cells']} | {two['cells']} | {two['cells'] / one['cells']:.2f} "
+                     f"| {one['ffs']} | {two['ffs']} | {one['levels']} | {two['levels']} |")
+    return "\n".join(lines)
+
+
 def sram_table(blocks: list, res: dict) -> str:
     head = ["Block", "Array", "Words x bits", "SRAM bits", "Read"]
     lines = ["| " + " | ".join(head) + " |", "|---|---|---:|---:|---|"]
@@ -193,7 +224,7 @@ def main() -> None:
         futs = [ex.submit(run, src, b[0], b[1], b[2]) for b in blocks]
         res = {b[0]: f.result() for b, f in zip(blocks, futs)}
 
-    titles = {"core": "Core blocks (each on its own)", "total": "Whole core",
+    titles = {"core": "Core blocks (each on its own, as in the 2-wide core)", "total": "Whole core (2-wide)",
               "pred": "Branch predictor", "cache": "Caches"}
     also = {"pred": ["bpred (TAGE)", "core_top (TAGE)"]}   # rows shown in a second table too
     for g, title in titles.items():
@@ -201,6 +232,8 @@ def main() -> None:
         rows += [(l, res[l]) for l in also.get(g, []) if l in res]
         if rows:
             print(f"\n{title}\n\n{table(rows)}")
+    if any(b[3] == "w1" for b in blocks):
+        print(f"\n1-wide vs 2-wide\n\n{width_table(res)}")
     print("\nArrays counted as SRAM (at least 1 Kbit, one read port, one write port)\n")
     print(sram_table(blocks, res))
 

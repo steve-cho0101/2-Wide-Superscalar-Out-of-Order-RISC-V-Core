@@ -12,9 +12,11 @@ guesses: change them as you learn, and record why in [design-log.md](design-log.
 - Instruction and data caches in front of a slow main memory, so the benefit of
   out-of-order execution on cache misses can be measured
 - Synthesizable RTL: check logic size and the longest path with Yosys
+- 2-wide superscalar: two instructions per cycle through every in-order stage
 
 Not goals (for now): interrupts, CSRs beyond what tests need, virtual memory,
-superscalar fetch, multicore / coherence.
+wider than 2, fetching past a taken branch in the same cycle, multicore /
+coherence.
 
 ## Pipeline
 
@@ -22,8 +24,8 @@ superscalar fetch, multicore / coherence.
 
 Up to `WIDTH` instructions per cycle are fetched (one request, answered
 with two words), decoded, renamed and dispatched; up to one per unit per cycle issues out of order; up
-to `WIDTH` per cycle commit (1 by default; see
-[Superscalar](#superscalar-plan)).
+to `WIDTH` per cycle commit (2 by default; `WIDTH=1` is the scalar core,
+cycle for cycle; see [Superscalar](#superscalar)).
 
 ## Parameters
 
@@ -31,7 +33,7 @@ All in `rtl/core_pkg.sv`.
 
 | Parameter | Value | Notes |
 |---|---|---|
-| Width | `WIDTH=1` (default), 2 | Instructions fetched, decoded, renamed, dispatched and committed per cycle, ALUs and CDBs (see [Superscalar](#superscalar-plan)) |
+| Width | `WIDTH=2` (default), 1 | Instructions fetched, decoded, renamed, dispatched and committed per cycle, ALUs and CDBs (see [Superscalar](#superscalar)) |
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
 | Issue queue | 16 entries, unified | Oldest-ready select as a tree, 60 gate levels (see [Synthesis](#synthesis)); splitting per unit not needed for timing |
@@ -163,17 +165,22 @@ With more requests in flight (or caches), the next PC must be chosen before the
 instruction arrives: that needs a BTB lookup by PC for every taken
 control instruction, and then the history only knows the branches the BTB knows.
 
-Results at memory latency 1 (mispredictions per 1000 instructions, and IPC;
-`make perf`):
+Results at memory latency 1 (mispredictions per 1000 instructions, then IPC
+1-wide / 2-wide; `make perf WIDTH=1`, `make perf`):
 
 | Program | None | Bimodal | TAGE |
 |---|---|---|---|
-| `sum` | 220.5 / 0.509 | 13.6 / 0.934 | 13.6 / 0.934 |
-| `bp_patterns` (loop exits, repeating and correlated branches) | 163.0 / 0.605 | 65.5 / 0.792 | 1.2 / 0.995 |
-| `bp_sort` (insertion sort, binary search, recursive calls) | 150.2 / 0.589 | 27.8 / 0.862 | 17.3 / 0.905 |
+| `sum` | 220.5 / 0.509 / 0.604 | 13.6 / 0.934 / 1.317 | 13.6 / 0.934 / 1.317 |
+| `bp_patterns` (loop exits, repeating and correlated branches) | 163.0 / 0.605 / 0.748 | 65.5 / 0.792 / 1.055 | 1.2 / 0.995 / 1.519 |
+| `bp_sort` (insertion sort, binary search, recursive calls) | 150.2 / 0.589 / 0.733 | 27.8 / 0.862 / 1.256 | 17.3 / 0.905 / 1.353 |
 
-At latency 5, fetch limits IPC to about 0.2 whatever the predictor (one request
-in flight, five cycles each): `bp_patterns` goes 0.172 / 0.188 / 0.200.
+(The 2-wide core mispredicts as often, within 0.1 per 1000.) A misprediction
+costs more at 2-wide, since twice as many slots are lost while the right path
+refills: TAGE over bimodal is +26% IPC on `bp_patterns` 1-wide, +44% 2-wide.
+
+At latency 5 without caches, fetch limits IPC whatever the predictor (one
+request in flight, five cycles each): to 0.2 at 1-wide, 0.4 at 2-wide (two
+instructions per answer). `bp_patterns` gets 0.172 / 0.188 / 0.200 1-wide.
 
 ## Performance
 
@@ -202,6 +209,10 @@ occupancy. tb_top prints them as they were when the program's store to TOHOST
 committed (so the cycle count ends there, and the committed count equals the
 trace), checks that both sets add up to the cycles, and prints a `PERF` line
 that `scripts/perf_table.py` (`make perf`) collects into the tables below.
+
+The tables in this section are the 1-wide core (`make perf WIDTH=1`), whose
+limit is one instruction per cycle; the 2-wide core's (`make perf`) are in
+[Superscalar](#superscalar), next to these.
 
 IPC with TAGE, by memory latency, without and with caches (4 KiB each, 4
 D-cache MSHRs):
@@ -335,46 +346,67 @@ for comparing blocks and finding the critical path, not for a clock frequency.
   chains). A path runs from an input, flip-flop or SRAM to an output,
   flip-flop or SRAM.
 
-Each block on its own (default parameters):
+Each block on its own, with the parameters it has in the 2-wide core (the
+default; decode and the ALU are one copy each, the core has two):
 
 | Block | SRAM bits | Cells | Flip-flops | Longest path (gates) |
 |---|---:|---:|---:|---:|
-| fetch (with RAS) |  | 1834 | 625 | 23 |
+| fetch (with RAS) |  | 3700 | 892 | 29 |
 | bpred (TAGE) | 3584 | 81348 | 14923 | 46 |
 | decode |  | 204 | 0 | 10 |
-| rename (with free list, 4 checkpoints) |  | 5406 | 1474 | 16 |
-| issue_queue (16) |  | 21062 | 3840 | 60 |
-| prf (64 x 32, 9 read ports) |  | 32210 | 2048 | 8 |
-| alu |  | 2403 | 155 | 24 |
+| rename (with free list, 4 checkpoints) |  | 9521 | 1474 | 28 |
+| issue_queue (16) |  | 33933 | 3840 | 57 |
+| prf (64 x 32, 12 read ports, 2 write) |  | 42540 | 2048 | 9 |
+| alu |  | 2447 | 155 | 24 |
 | mul |  | 7776 | 203 | 38 |
 | div |  | 1180 | 150 | 23 |
-| lsq (8 + 8) |  | 13114 | 1392 | 62 |
-| cdb_arbiter |  | 486 | 2 | 19 |
-| rob (32) | 8672 | 550 | 113 | 10 |
-| perf_counters |  | 2439 | 801 | 10 |
-| **core_top** (all of the above) | 12256 | 152324 | 23943 | 140 |
+| lsq (8 + 8) |  | 13065 | 1389 | 62 |
+| cdb_arbiter (5 units, 2 buses) |  | 3173 | 3 | 23 |
+| rob (32) |  | 40822 | 8780 | 18 |
+| perf_counters |  | 4904 | 865 | 18 |
+| **core_top** (all of the above) | 4608 | 202032 | 27984 | 150 |
 
-Configurations:
+1-wide vs 2-wide (the blocks that change with `WIDTH`):
+
+| Block | Cells 1-wide | Cells 2-wide | x | Flip-flops 1-wide | 2-wide | Longest path 1-wide | 2-wide |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fetch (with RAS) | 1835 | 3700 | 2.02 | 625 | 892 | 23 | 29 |
+| rename (with free list, 4 checkpoints) | 6256 | 9521 | 1.52 | 1474 | 1474 | 19 | 28 |
+| issue_queue (16) | 21130 | 33933 | 1.61 | 3840 | 3840 | 59 | 57 |
+| prf (64 x 32) | 32210 | 42540 | 1.32 | 2048 | 2048 | 8 | 9 |
+| lsq (8 + 8) | 13152 | 13065 | 0.99 | 1389 | 1389 | 62 | 62 |
+| cdb_arbiter | 839 | 3173 | 3.78 | 2 | 3 | 15 | 23 |
+| rob (32) | 580 + 8672 SRAM bits | 40822 | | 113 | 8780 | 15 | 18 |
+| perf_counters | 2680 | 4904 | 1.83 | 865 | 865 | 12 | 18 |
+| **core_top** (TAGE) | 154154 + 12256 SRAM bits | 202032 + 4608 | 1.31 | 23940 | 27984 | 129 | 150 |
+
+Configurations (2-wide):
 
 | Block | SRAM bits | Cells | Flip-flops | Longest path (gates) |
 |---|---:|---:|---:|---:|
-| core_top, no prediction | 7648 | 69186 | 8190 | 138 |
-| core_top, bimodal | 12256 | 75067 | 9596 | 141 |
-| core_top, TAGE | 12256 | 152324 | 23943 | 140 |
-| icache (4 KiB) | 37888 | 2319 | 392 | 13 |
+| core_top, no prediction |  | 110987 | 10189 | 147 |
+| core_top, bimodal | 4608 | 117310 | 11876 | 148 |
+| core_top, TAGE | 4608 | 202032 | 27984 | 150 |
+| icache (4 KiB) | 37888 | 2739 | 424 | 12 |
 | dcache (4 KiB), 1 MSHR | 37888 | 7114 | 1440 | 27 |
 | dcache (4 KiB), 2 MSHRs | 37888 | 8752 | 1956 | 43 |
 | dcache (4 KiB), 4 MSHRs | 37888 | 11462 | 2986 | 43 |
 
 What this shows:
 
-- **The critical path is one cycle from the LSQ to the ALU**, 140 gate levels:
-  the LSQ picks a finished load to send (about 30 levels), the CDB arbiter
-  grants it (about 25), the issue queue wakes up on it and selects (about
-  45), the register file reads it through the CDB bypass (about 10), and the
-  ALU computes a branch target and compares it with the prediction (about
-  25), into `br_out`. Results, wakeup, select, register read and execute are
-  all in one cycle; no one block dominates any more. Shortening it further
+- **The critical path is one cycle from the LSQ to the ALU**, 150 gate levels
+  (129 in the 1-wide core): the LSQ picks a finished load to send (about 30
+  levels), the CDB arbiter grants it and muxes it onto a bus (about 40; 17
+  at 1-wide), the issue queue wakes up on it and selects (about 50), the
+  register file reads it through the CDB bypass (about 10), and the ALU
+  computes a branch target and compares it with the prediction (about 25),
+  into `br_out`. Going 2-wide added 21 levels, all of them in the arbiter: it
+  walks the units in round-robin order counting grants (the second winner
+  depends on the first), the order is modulo 5 now that there are five units,
+  and each bus has a 5-to-1 mux. Two fixed-priority pickers (one from each
+  end of a rotated request vector) could be shallower; nothing else on the
+  path grew. Results, wakeup, select, register read and execute are all in
+  one cycle; no one block dominates any more. Shortening it further
   means a pipeline stage (between select and register read, say), which
   costs IPC: a dependent uop could no longer issue right after its producer.
 - **It used to be 338 levels, 240 of them the issue queue's select**, which
@@ -383,13 +415,20 @@ What this shows:
   a tree (pairs of entries, then pairs of winners: 4 rounds), which picks the
   same entry: every `make perf` number stayed the same to the cycle. The issue
   queue went from 256 to 60 levels and from 31K to 21K cells.
-- **TAGE is half the core**: 81K of 152K cells, 15K flip-flops for its
+- **TAGE is 40% of the core**: 81K of 202K cells, 15K flip-flops for its
   tables, which have too many read ports for SRAM as written. Bimodal costs
-  6K cells over no prediction; TAGE about 77K more. An SRAM TAGE would need
+  6K cells over no prediction; TAGE about 85K more. An SRAM TAGE would need
   one read port per table: lookup and update at different times, or banked.
-- **The register file** is the next biggest (32K cells): 9 read ports of 64
-  registers each. Its CDB bypass costs no measurable area, and 1 level in the
-  register file alone; about 5 levels of the core's critical path.
+- **The register file** is the next biggest (43K cells): 12 read ports and
+  2 write ports of 64 registers each (32K with 9 and 1 at 1-wide). Its CDB
+  bypass costs no measurable area, and 1 level in the register file alone.
+- **The ROB is the surprise**: 580 cells and 8.7 Kbit of SRAM at 1-wide, 41K
+  cells and 8.8K flip-flops at 2-wide. With two allocations and two commits
+  per cycle its arrays have two write and two read ports, so they no longer
+  count as SRAM and are built from flip-flops and muxes. It is most of the
+  48K cells the second lane costs. Banking it by ROB index (even entries in
+  one bank, odd in the other: two consecutive instructions always land in
+  different banks) could give each bank one port of each again.
 - **MSHRs**: 1 to 4 MSHRs adds 4.3K cells to the D-cache (+61% of its logic)
   and its longest path goes from 27 to 43 levels (the lookup compares the
   request with every MSHR). Still far below the core's critical path.
@@ -443,53 +482,135 @@ and an IPC comparison with the conservative version.
    plus mispredictions and flushes; IPC tables with `make perf` (see
    [Performance](#performance)).
 
-## Superscalar (plan)
+## Superscalar
 
-The core issues out of order, up to one uop per unit per cycle, but fetches,
-renames, dispatches and commits one instruction per cycle, so its IPC can
-never pass 1. The plan is 2-wide: up to two instructions per cycle through
-every in-order stage, with a second ALU and a second CDB so the back end can
-keep up. Decisions marked **(open)** are first guesses, to be measured.
+The core is 2-wide (`WIDTH=2`, the default): up to two instructions per cycle
+are fetched, decoded, renamed, dispatched and committed, with two ALUs and two
+CDBs so the back end keeps up; issue stays out of order, one uop per unit per
+cycle. It was built in steps 12 to 16 of the roadmap.
 
-**Width is a parameter (`WIDTH`, default 1 until step 16).** With `WIDTH=1`
-every step must reproduce the current `make perf` numbers to the cycle, the
-same check the tree select passed. That keeps each step a pure addition, and
-gives a fair 1-wide vs 2-wide comparison in `make perf` and `make synth`.
+**Width is a parameter.** `WIDTH=1` is the scalar core, cycle for cycle: after
+every step the whole of `make perf WIDTH=1` came out the same, the check the
+tree select passed. That kept each step a pure addition, and gives the fair
+1-wide vs 2-wide comparison below.
 
 **The commit trace does not change.** It lists instructions in program order,
 so the reference-model comparison works as it is: tb_top writes up to
-`WIDTH` lines per cycle instead of one.
+`WIDTH` lines per cycle.
 
-Per stage, for `WIDTH=2`:
+Per stage:
 
-| Stage | Now | 2-wide | Rule that keeps it simple **(open)** |
+| Stage | 1-wide | 2-wide | Rule that keeps it simple |
 |---|---|---|---|
-| Fetch (done, step 15) | one word per request, predecoded | two words per request (pc and pc + 4; the instruction port answers with both, the I-cache 0 for a second word past its line), a 4-entry queue | A packet ends after a branch or jump, and at the end of a 16-byte line: at most one control instruction per packet, and it is the last, so the predictor is looked up once, at that instruction, and the history and return stack change at most once per cycle |
-| Decode (done, step 14) | one decoder | two, on the fetch queue's two oldest entries | |
-| Rename (done, step 14) | RAT lookup, one free register, one checkpoint | two lookups; the second instruction's sources and `prd_old` take the first's `prd` when it writes the same register (and such a source is not ready); two free registers | A branch or jump ends the group: its checkpoint is the RAT after it, never after a younger instruction in the same cycle |
-| Dispatch (done, step 14) | ROB, issue queue, LSQ: one entry each | two allocation ports each | In order: the second goes only if the first does, and each port's ready says whether slots 0..k all fit. In the LSQ a load behind a store in the same group counts that store as older |
-| Issue (done, step 13) | one ALU | two ALUs | Each ALU uop's ALU is fixed at dispatch by its ROB index (`rob_idx % WIDTH`: consecutive instructions, so the two of a dispatch group, go to different ALUs), so each ALU keeps its own select tree; branches and jumps go to ALU 0 only, so there is still one branch resolution per cycle. ALU 1 drops a waiting result younger than a mispredicted branch |
-| CDB (done, step 13) | one result per cycle | two | Two winners per cycle from the arbiter (round robin, in order on buses 0 and 1); the register file gets a second write port, wakeup and the busy bypass compare against both |
-| Commit (done, step 12) | one instruction | two | The second commits only if the first does. A group stops before: a load or store after a store (one write port into the store queue's completed part, and a store's violation check runs as it commits, so a younger load must see its result a cycle later); a branch or `jalr` after another (the predictor trains one per cycle); a violated load (it flushes from the head next cycle) |
-| Register file (done, step 13) | 9 read ports, 1 write | 12 read (two per unit, five units, one per committed instruction for the trace), 2 write | The trace reads could come from the ROB instead, if the ports cost too much |
+| Fetch | one word per request, predecoded | two words per request (pc and pc + 4; the instruction port answers with both, the I-cache 0 for a second word past its line), a 4-entry queue | A packet ends after a branch or jump, and at the end of a 16-byte line: at most one control instruction per packet, and it is the last, so the predictor is looked up once, at that instruction, and the history and return stack change at most once per cycle |
+| Decode | one decoder | two, on the fetch queue's two oldest entries | |
+| Rename | RAT lookup, one free register, one checkpoint | two lookups; the second instruction's sources and `prd_old` take the first's `prd` when it writes the same register (and such a source is not ready); two free registers | A branch or jump ends the group: its checkpoint is the RAT after it, never after a younger instruction in the same cycle |
+| Dispatch | ROB, issue queue, LSQ: one entry each | two allocation ports each | In order: the second goes only if the first does, and each port's ready says whether slots 0..k all fit. In the LSQ a load behind a store in the same group counts that store as older |
+| Issue | one ALU | two ALUs | Each ALU uop's ALU is fixed at dispatch by its ROB index (`rob_idx % WIDTH`: consecutive instructions, so the two of a dispatch group, go to different ALUs), so each ALU keeps its own select tree; branches and jumps go to ALU 0 only, so there is still one branch resolution per cycle. ALU 1 drops a waiting result younger than a mispredicted branch |
+| CDB | one result per cycle | two | Two winners per cycle from the arbiter (round robin, in order on buses 0 and 1); the register file gets a second write port, wakeup and the busy bypass compare against both |
+| Commit | one instruction | two | The second commits only if the first does. A group stops before: a load or store after a store (one write port into the store queue's completed part, and a store's violation check runs as it commits, so a younger load must see its result a cycle later); a branch or `jalr` after another (the predictor trains one per cycle); a violated load (it flushes from the head next cycle) |
+| Register file | 9 read ports, 1 write | 12 read (two per unit, five units, one per committed instruction for the trace), 2 write | The trace reads could come from the ROB instead, if the ports cost too much |
 
 Kept as they are: the memory side (one load or store to memory per cycle; the
 D-cache already takes a request per cycle), the multiplier and divider, branch
 recovery (kill by age, one cycle) and flush (from the ROB head).
 
-What to watch:
-- **Rename** is the hard part: the same-cycle dependency check, the RAT's
-  read and write ports doubling, and keeping checkpoints exact.
-- **Wakeup and select** were most of the critical path once; with two CDBs
-  every entry compares four tags per cycle instead of two, and with two ALUs
-  the select tree runs once per ALU. `make synth` after step 14 says what
-  that cost.
-- **The window** (ROB 32, issue queue 16, 4 checkpoints) was sized for one
-  instruction per cycle; at two it fills twice as fast. Step 16 measures
-  which one runs out, with the dispatch-slot counters.
-- **Fetch** gets at most one packet per cycle on an I-cache hit (one request
-  in flight), so a taken branch costs half a cycle's instructions: the packet
-  rule above, measured before loosening it.
+### Results
+
+IPC with TAGE, 1-wide / 2-wide (`make perf WIDTH=1`, `make perf`; caches 4
+KiB each, 4 D-cache MSHRs):
+
+| Program | lat 1 | lat 5, caches | lat 20, caches | lat 50, caches |
+|---|---|---|---|---|
+| `sum` | 0.934 / 1.317 (1.41x) | 0.837 / 1.140 (1.36x) | 0.651 / 0.821 (1.26x) | 0.451 / 0.526 (1.17x) |
+| `bp_patterns` | 0.995 / 1.519 (1.53x) | 0.989 / 1.506 (1.52x) | 0.972 / 1.467 (1.51x) | 0.940 / 1.396 (1.49x) |
+| `bp_sort` | 0.906 / 1.353 (1.49x) | 0.895 / 1.329 (1.48x) | 0.865 / 1.263 (1.46x) | 0.808 / 1.140 (1.41x) |
+| `isa_edge` | 0.403 / 0.465 (1.15x) | 0.309 / 0.335 (1.08x) | 0.156 / 0.166 (1.06x) | 0.071 / 0.073 (1.03x) |
+| `mem_order` | 0.487 / 0.611 (1.25x) | 0.388 / 0.438 (1.13x) | 0.228 / 0.245 (1.07x) | 0.125 / 0.130 (1.04x) |
+| `stream` | 0.998 / 1.493 (1.50x) | 0.996 / 1.539 (1.55x) | 0.956 / 1.279 (1.34x) | 0.709 / 0.809 (1.14x) |
+
+Without caches fetch decides everything, as at 1-wide, but each answer now
+brings up to two instructions: at latency 20, 0.056 to 0.088 instead of 0.05.
+
+Where the slots go at latency 1 (% of the 2 x cycles slots; blank is zero):
+
+| Program | commit | ROB empty | head: load | store | mul | div | alu | flush | group rule |
+|---|---|---|---|---|---|---|---|---|---|
+| `sum` | 65.9 | 3.3 | 10.5 | 0.1 | 6.1 |  | 14.1 |  |  |
+| `bp_patterns` | 75.9 | 0.5 | 0.0 | 0.0 |  |  | 23.5 |  |  |
+| `bp_sort` | 67.6 | 4.7 | 15.0 | 2.3 | 0.0 |  | 7.4 |  | 2.8 |
+| `isa_edge` | 23.1 | 0.8 | 2.2 |  |  | 68.8 | 4.7 |  | 0.3 |
+| `mem_order` | 30.3 | 19.2 | 28.9 | 9.7 |  |  | 2.6 | 5.8 | 3.4 |
+| `stream` | 74.7 | 0.1 | 2.7 | 5.3 |  |  | 17.1 |  |  |
+
+| Program | dispatch | recovery | refill | fetch | ROB full | LQ full | SQ full | no checkpoint | branch in group |
+|---|---|---|---|---|---|---|---|---|---|
+| `sum` | 69.3 | 1.8 | 3.6 | 25.3 |  |  |  |  |  |
+| `bp_patterns` | 76.5 | 0.2 | 0.4 | 6.8 |  |  |  | 10.5 | 5.6 |
+| `bp_sort` | 74.6 | 2.6 | 5.0 | 17.3 |  | 0.3 | 0.2 | 0.0 | 0.0 |
+| `isa_edge` | 25.3 | 0.3 | 0.6 | 7.1 | 23.8 |  |  | 41.7 | 1.2 |
+| `mem_order` | 62.4 | 8.4 | 16.6 | 12.6 |  |  |  |  |  |
+| `stream` | 74.8 | 0.1 | 0.1 | 18.7 |  |  |  | 4.3 | 2.1 |
+
+Fetch packets at latency 1 (tb_top counts every packet fetch keeps): how
+many hold two instructions, and why the others hold one:
+
+| Program | packets | two | one: branch or jump first | one: line end | instructions per packet |
+|---|---|---|---|---|---|
+| `sum` | 322 | 46.6% | 22.7% | 30.7% | 1.47 |
+| `bp_patterns` | 7900 | 76.7% | 15.5% | 7.8% | 1.77 |
+| `bp_sort` | 10461 | 62.1% | 30.6% | 7.3% | 1.62 |
+| `isa_edge` | 120 | 55.8% | 28.3% | 15.8% | 1.56 |
+| `mem_order` | 158 | 69.6% | 24.1% | 6.3% | 1.70 |
+| `stream` | 17973 | 60.0% | 25.7% | 14.3% | 1.60 |
+
+Window sizes at 2-wide (`ROB 64` also has 96 physical registers, so the
+free list keeps up; all other programs and latency 20 with caches came out
+the same to the cycle in every variant):
+
+| Program | as built (ROB 32, IQ 16, 4 checkpoints) | 8 checkpoints | IQ 32 | ROB 64 | all three |
+|---|---|---|---|---|---|
+| `isa_edge`, lat 1 | 0.465 | 0.464 | 0.465 | 0.465 | 0.464 |
+| `stream`, lat 1 | 1.493 | 1.509 | 1.493 | 1.493 | 1.509 |
+
+What this shows:
+
+- **2-wide is 1.4 to 1.5 times as fast** on the programs that run long
+  enough to be in steady state (`bp_patterns`, `bp_sort`, `stream`, and
+  `sum` at latency 1), and keeps most of that with caches in front of a slow
+  memory. `isa_edge` waits on its divides and `mem_order` on loads that are
+  flushed and rerun: neither has two instructions per cycle to give.
+- **Fetch is the first limit.** With one request in flight, at most one
+  packet arrives per cycle, and a packet holds 1.47 to 1.77 instructions: a
+  branch or jump ends it (15 to 31% of packets), and so does the end of a
+  16-byte line (6 to 31%). That caps IPC below 2 before anything else, and
+  fetch leaves 7 to 25% of the dispatch slots empty at latency 1 (`sum`'s
+  short loop crosses lines often). Removing the cap means fetching past a
+  taken branch (a BTB looked up by PC, so the target is known before the
+  instructions arrive) or a second request in flight; either is a new
+  project, not a tweak.
+- **Dependences are the second.** On the programs that keep both lanes busy,
+  the commit slots wait on an ALU result 7 to 24% of the time: a chain of
+  dependent instructions runs one per cycle however many ALUs there are.
+- **The group rules cost little.** A branch ending a rename group holds 0 to
+  5.6% of dispatch slots; the commit group rule (a load or store after a
+  store, two branches) 0 to 3.4% of commit slots.
+- **The window is big enough.** Checkpoints run out on `bp_patterns` (10.5%
+  of dispatch slots) and `isa_edge` (42%, behind a chain of divides), and the
+  ROB on `stream` at latency 20 with caches (19%). Making each bigger only
+  moves the stall to the next resource: with 8 checkpoints `bp_patterns`
+  fills the issue queue instead, with ROB 64 `stream` fills the load queue
+  instead, and IPC stays the same (`stream` +1% with 8 checkpoints). What
+  limits these programs is fetch, dependences and memory, not the window.
+  The sizes stay as they are.
+- **MSHRs matter more at 2-wide**: at latency 20 with caches, `stream` runs at
+  0.621 / 1.136 / 1.279 with 1 / 2 / 4 MSHRs (1-wide: 0.620 / 0.874 / 0.956).
+- **The cost** (see [Synthesis](#synthesis)): the whole core goes from 154K
+  to 202K cells (1.31x) and its longest path from 129 to 150 gate levels.
+  Most of the area is the ROB, whose arrays now have two ports of each kind
+  and are built from flip-flops instead of counting as SRAM; most of the
+  extra depth is the CDB arbiter's two grants. Both have known fixes (a
+  banked ROB, a shallower two-grant arbiter) if they matter.
 
 ## Roadmap
 
@@ -509,7 +630,7 @@ What to watch:
 - [x] 10. Non-blocking D-cache (MSHRs) (stretch)
 - [x] 11. Synthesis with Yosys: cell count and longest path per block, to see what IPC features cost (see [Synthesis](#synthesis))
 
-Superscalar (see [Superscalar (plan)](#superscalar-plan)); every step keeps
+Superscalar (see [Superscalar](#superscalar)); every step keeps
 `WIDTH=1` identical to the cycle and adds unit tests for what it widens:
 
 - [x] 12. `WIDTH` parameter; commit up to `WIDTH` per cycle: ROB, free list
@@ -526,6 +647,6 @@ Superscalar (see [Superscalar (plan)](#superscalar-plan)); every step keeps
       line memory and word memory), predecode both, a packet ends after a
       branch or jump; fetch queue of pairs (built as a 4-entry instruction
       queue; line memory already returns whole lines)
-- [ ] 16. Measure 1-wide vs 2-wide: IPC (`make perf`), where the slots go,
+- [x] 16. Measure 1-wide vs 2-wide: IPC (`make perf`), where the slots go,
       window sizes (ROB, issue queue, checkpoints), the packet and group
       rules, and the cost (`make synth`); then make 2 the default
