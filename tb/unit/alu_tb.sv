@@ -12,6 +12,9 @@
 //      younger branch does not resolve. Then with br_out fed back to br_in, as
 //      in the core: a mispredicting branch followed at once by a younger uop
 //      (dropped) or an older one (kept)
+//   7. A result waiting for the CDB when a branch mispredicts: dropped if
+//      younger (across the wrap), kept if older or if the branch was right.
+//      ALUs 1.. of the 2-wide core get no branches, so theirs can be younger
 //
 // Inputs change on the falling edge and outputs are read on the falling edge,
 // so nothing races the DUT's rising-edge registers.
@@ -433,6 +436,43 @@ module alu_tb;
       @(negedge clk);
     end
     fb = 1'b0;
+
+    // ---- 7. A waiting result and a misprediction: head 28, branch at 30 ----------------
+    begin
+      typedef struct { int rob; bit bad; bit keep; string what; } wcase_t;
+      wcase_t ws [4];
+      ws = '{'{31, 1, 0, "younger"},
+             '{1,  1, 0, "younger, wrapped past 31"},
+             '{29, 1, 1, "older"},
+             '{31, 0, 1, "younger, branch predicted right"}};
+      head_tb = rob_idx_t'(28);
+      foreach (ws[k]) begin
+        checks++;
+        @(negedge clk);
+        out_ready   = 1'b0;                                      // the CDB is busy
+        uop         = alu_uop(ALU_ADD, 1'b0, '0);
+        uop.prd     = preg_t'(20 + k);
+        uop.rob_idx = rob_idx_t'(ws[k].rob);
+        rs1_val     = 32'd7;
+        rs2_val     = 32'd8;
+        in_valid    = 1'b1;
+        @(negedge clk);                                          // waiting in the result register
+        in_valid = 1'b0;
+        if (!out_valid) fail($sformatf("waiting result, %s: not there", ws[k].what));
+        br_tb            = '0;
+        br_tb.valid      = 1'b1;
+        br_tb.mispredict = ws[k].bad;
+        br_tb.rob_idx    = rob_idx_t'(30);
+        @(negedge clk);
+        br_tb = '0;
+        if (out_valid !== ws[k].keep)
+          fail($sformatf("waiting result, %s: %s", ws[k].what, out_valid ? "kept" : "dropped"));
+        if (out_valid && (out.prd != preg_t'(20 + k) || out.value != 32'd15))
+          fail($sformatf("waiting result, %s: changed", ws[k].what));
+        out_ready = 1'b1;
+        @(negedge clk);
+      end
+    end
 
     if (errors == 0) begin
       $display("PASS (%0d checks)", checks);

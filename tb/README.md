@@ -51,7 +51,9 @@ latency 5, 60 with caches of 64 and 32 bytes at latency 3, 40 with the bimodal
 predictor at latency 2, 40 with no prediction, 128-byte caches and 1 MSHR at
 latency 9 (`make random WIDTH=2`). The first run failed 69 of them, all in
 tb_top: the counters stop before the cycle the end-of-program store commits,
-and at `WIDTH=2` an instruction can commit in that cycle ahead of it.
+and at `WIDTH=2` an instruction can commit in that cycle ahead of it. With
+the second ALU and CDB (step 13) the same 300 seeds pass again; tb_top also
+checks that two buses never carry the same instruction.
 
 With TAGE, 200 seeds at memory latency 1 and 60 at latency 5 pass; with the
 bimodal predictor 100 and 30, with no prediction 50 at latency 1 (`make random
@@ -89,18 +91,18 @@ slot is not reused until its read is answered, so the flag is gone.
 | [fetch_tb](unit/fetch_tb.sv) | [fetch](../rtl/frontend/fetch.sv) (with prediction) | 25834 |
 | [bpred_tb](unit/bpred_tb.sv) | [bpred](../rtl/frontend/bpred.sv) (bimodal and TAGE) | 91599 |
 | [decode_tb](unit/decode_tb.sv) | [decode](../rtl/frontend/decode.sv) | 60 |
-| [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2063 |
-| [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 3202 |
-| [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 5155 |
+| [alu_tb](unit/alu_tb.sv) | [alu](../rtl/execute/alu.sv) | 2067 |
+| [prf_tb](unit/prf_tb.sv) | [prf](../rtl/commit/prf.sv) | 8266 |
+| [free_list_tb](unit/free_list_tb.sv) | [free_list](../rtl/rename/free_list.sv) | 20329 |
 | [mul_tb](unit/mul_tb.sv) | [mul](../rtl/execute/mul.sv) | 24452 |
 | [div_tb](unit/div_tb.sv) | [div](../rtl/execute/div.sv) | 275653 |
-| [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 5038 |
-| [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 5405 |
-| [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (with checkpoints) | 20162 |
-| [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 25483 |
-| [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 108813 |
+| [cdb_arbiter_tb](unit/cdb_arbiter_tb.sv) | [cdb_arbiter](../rtl/execute/cdb_arbiter.sv) | 10359 |
+| [rob_tb](unit/rob_tb.sv) | [rob](../rtl/commit/rob.sv) | 130629 |
+| [rename_tb](unit/rename_tb.sv) | [rename](../rtl/rename/rename.sv) (with checkpoints) | 40323 |
+| [issue_queue_tb](unit/issue_queue_tb.sv) | [issue_queue](../rtl/issue/issue_queue.sv) | 110569 |
+| [lsq_tb](unit/lsq_tb.sv) | [lsq](../rtl/memory/lsq.sv) (speculative load bypassing) | 124322 |
 | [icache_tb](unit/icache_tb.sv) | [icache](../rtl/cache/icache.sv) | 95779 |
-| [dcache_tb](unit/dcache_tb.sv) | [dcache](../rtl/cache/dcache.sv) | 95742 |
+| [dcache_tb](unit/dcache_tb.sv) | [dcache](../rtl/cache/dcache.sv) | 32128 |
 | [mem_model_tb](unit/mem_model_tb.sv) | [mem_model](../rtl/soc/mem_model.sv), [line_mem](../rtl/soc/line_mem.sv) | |
 
 ### fetch_tb: the right instructions, in order
@@ -215,6 +217,10 @@ depend on encoding by hand.
    resolve. Then with `br_out` fed back to `br_in`, as in the core: a
    mispredicting branch followed at once by a younger uop (dropped) or an
    older one (kept).
+7. A result waiting for the CDB when a branch mispredicts: dropped if younger
+   (across the wrap), kept if older or if the branch was right. ALU 0 never
+   meets this (that cycle it holds the branch itself), but ALU 1 of the 2-wide
+   core gets no branches, so its waiting result can be younger.
 
 Every operation also checks that the result carries its own `prd` and
 `rob_idx`, and that `br_out` lasts exactly one cycle.
@@ -228,6 +234,10 @@ Every operation also checks that the result carries its own `prd` and
 5. Bypass: the register being written this cycle reads as the new value, on
    that port only.
 6. 3000 random cycles against a copy of the registers kept in the testbench.
+7. Two write ports (the 2-wide core: two CDBs, 12 read ports): 5000 random
+   cycles with two writes a cycle to different registers, reads often of
+   either one (bypassed from its bus), p0 never written; then every register
+   holds what was last written to it.
 
 ### free_list_tb: free physical registers
 
@@ -295,7 +305,7 @@ must be high only when idle or when the result leaves that cycle.
 6. 20000 random cycles with CDB stalls, flushes and branches, 3000 more random
    operations back to back, then a reset mid-operation.
 
-### cdb_arbiter_tb: one result per cycle, fairly
+### cdb_arbiter_tb: results onto the buses, fairly
 
 1. No requests: no grant, `cdb.valid = 0`.
 2. A single requester always wins, and the CDB carries its exact packet.
@@ -304,6 +314,10 @@ must be high only when idle or when the result leaves that cycle.
 4. The rotation follows the last winner.
 5. 5000 random cycles where units hold a request until granted, as the real
    units do. No request may wait more than 3 cycles.
+6. Two buses, five units (the 2-wide core), against a model: every request
+   pattern after every last winner (the first two requesters after it win, in
+   order on buses 0 and 1, each bus carrying its winner's packet), then 5000
+   random cycles; nobody waits more than 2 cycles.
 
 ### rob_tb: reorder buffer
 
@@ -334,8 +348,8 @@ resolved with (taken, target, mispredicted), which the predictor trains on.
 7. Violated load: at the head it flushes, commits nothing and refuses that
    cycle's allocation, and the ROB works on afterwards; behind the head the
    group stops before it and it flushes the next cycle.
-8. 20000 random cycles of every kind, completions, mispredictions and
-   violations; at `WIDTH=2` about 1800 cycles commit two, about 780 stop at a
+8. 20000 random cycles of every kind, completions (up to `WIDTH` a cycle,
+   one per bus), mispredictions and violations; at `WIDTH=2` about 1800 cycles commit two, about 780 stop at a
    group rule and about 40 at a violated load behind the head.
 
 ### rename_tb: register renaming and checkpoints
@@ -374,13 +388,17 @@ a mispredict or flush cycle.
     commit, branches, jumps, mispredictions (about 800) and flushes. Up to
     `WIDTH` commits a cycle; half the destinations are x1-x3, so at `WIDTH=2`
     about 120 of the 1500 double commits write the same register, and the
-    retirement RAT must keep the younger (every flush checks it).
+    retirement RAT must keep the younger (every flush checks it); and a
+    second result on bus 1, which must also bypass and clear busy.
 
 ### issue_queue_tb: wakeup and select
 
+Runs at `WIDTH` 1 and 2 (ALUs and CDBs), as two testers side by side.
 Every cycle is checked against a model: the uops in the queue with their
-sequence number (program order), unit, sources and ready bits. Each uop's
-sequence number travels in its `pc`, so the test knows exactly which uop issued.
+sequence number (program order), unit (`core_pkg::unit_of`), sources and ready
+bits. Each uop's sequence number travels in its `pc`, so the test knows
+exactly which uop issued; a branch issuing anywhere but ALU 0 also fails.
+Sections 1-7 expect one ALU and run at `WIDTH=1`.
 
 1. After reset: empty, accepting, nothing issued.
 2. A uop that is ready on insert issues the next cycle.
@@ -394,8 +412,12 @@ sequence number travels in its `pc`, so the test knows exactly which uop issued.
 7. Misprediction: the uops younger than the branch go (by ROB index from the
    head, across the wrap), older ones stay and still issue; one issuing in that
    very cycle still goes to its unit; a correct branch drops nothing.
-8. 5000 random cycles with a moving ROB head, busy units, random broadcasts
-   and branches.
+8. 10000 random cycles with a moving ROB head, busy units, random broadcasts
+   and branches; at `WIDTH=2` also branch uops and a second bus (about 4700
+   results on bus 1, 220 cycles with both ALUs issuing).
+9. `WIDTH=2`: consecutive ALU uops go to ALU 0 and ALU 1 and issue in the same
+   cycle; branches at even and odd ROB indices both go to ALU 0; a wakeup on
+   bus 1 alone; a uop's two sources woken by the two buses in one cycle.
 
 ### lsq_tb: loads, stores, speculation, flushes and mispredictions
 
@@ -516,7 +538,17 @@ fails. For example:
 
 - ALU: SRA without `$signed`, signed BLTU, `jalr` keeping bit 0, `br_out`
   lasting two cycles (10 bugs, all caught). Mispredictions: no input kill, a
-  dropped branch still resolving, older uops killed, no wrap (4, all caught)
+  dropped branch still resolving, older uops killed, no wrap (4, all caught).
+  A waiting result younger than a mispredicted branch kept (caught; in the
+  2-wide core it also fails 2 of 20 random programs)
+- Two buses and two ALUs (step 13): the arbiter granting one, the last winner
+  taken from bus 0, buses swapped, wrapping at a power of two instead of N (4,
+  all caught); the issue queue waking from bus 0 only, either ALU taking any
+  ALU uop, branches spread over both ALUs (3, all caught); the register file
+  writing or bypassing from bus 0 only (2, both caught); rename's busy clear
+  or bypass from bus 0 only (2, both caught; the bypass one also fails
+  mem_order and 20 of 20 random programs); the ROB marking done from bus 0
+  only (caught)
 - Free list: no lap bit, checkpoint ignoring the `jalr`'s allocation, restore
   ignored (6, all caught). Several frees a cycle: the tail moving once,
   every free into the same slot, only slot 0 freeing, the commit head moving

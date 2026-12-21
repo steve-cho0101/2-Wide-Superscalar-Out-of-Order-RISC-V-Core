@@ -43,7 +43,7 @@ module rob
   output rob_idx_t    head_idx,      // oldest uop, for age comparisons
 
   // Completion
-  input  cdb_t        cdb,
+  input  cdb_t [WIDTH-1:0] cdb,                   // one bus per ALU
   input  br_resolve_t br,
 
   // Commit: slot k is the k-th oldest entry. commit_valid is a prefix: slot k
@@ -142,7 +142,8 @@ module rob
     end else begin
       // Complete. Comes before allocate so that, if a stale result names the
       // slot being reused this cycle, the allocate's clear wins.
-      if (cdb.valid) done[cdb.rob_idx] <= 1'b1;
+      for (int b = 0; b < WIDTH; b++)
+        if (cdb[b].valid) done[cdb[b].rob_idx] <= 1'b1;
       if (br.valid) begin
         br_taken [br.rob_idx] <= br.taken;
         br_target[br.rob_idx] <= br.target;

@@ -50,8 +50,8 @@ module rename
   input  logic        out_ready,
   output uop_t        out,       // rob_idx, lq_idx, sq_idx are filled in at dispatch
 
-  // Wakeup
-  input  cdb_t        cdb,
+  // Wakeup, from every bus
+  input  cdb_t [WIDTH-1:0] cdb,
 
   // Branch resolution (checkpoint release / restore)
   input  br_resolve_t br,
@@ -92,7 +92,7 @@ module rename
   logic  can_go;                  // a register is free, or none is needed
   logic  fire;                    // the instruction leaves rename this cycle
   logic  do_alloc;
-  logic  cdb_writes;              // the CDB delivers a register value this cycle
+  logic [WIDTH-1:0] cdb_writes;   // bus b delivers a register value this cycle
 
   // ---- Handshake --------------------------------------------------------------
   // Rename is combinational: the instruction passes straight through to
@@ -104,7 +104,15 @@ module rename
   assign in_ready   = out_ready && can_go;
   assign fire       = in_valid && in_ready;
   assign do_alloc   = fire && in.writes_rd;
-  assign cdb_writes = cdb.valid && cdb.writes_rd;
+  always_comb
+    for (int b = 0; b < WIDTH; b++) cdb_writes[b] = cdb[b].valid && cdb[b].writes_rd;
+
+  // Is register p arriving on a bus this cycle?
+  function automatic logic on_cdb(preg_t p);
+    on_cdb = 1'b0;
+    for (int b = 0; b < WIDTH; b++)
+      if (cdb_writes[b] && cdb[b].prd == p) on_cdb = 1'b1;
+  endfunction
   assign is_ctrl    = in.is_branch || in.is_jal || in.is_jalr;
   assign do_ckpt    = fire && is_ctrl;
   assign recover    = br.valid && br.mispredict;
@@ -152,8 +160,8 @@ module rename
     // Ready if unused, already computed, or arriving on the CDB this cycle.
     // Without that last case the uop would wait for a wakeup that has already
     // happened, and hang.
-    out.prs1_ready = !in.uses_rs1 || !busy[out.prs1] || (cdb_writes && cdb.prd == out.prs1);
-    out.prs2_ready = !in.uses_rs2 || !busy[out.prs2] || (cdb_writes && cdb.prd == out.prs2);
+    out.prs1_ready = !in.uses_rs1 || !busy[out.prs1] || on_cdb(out.prs1);
+    out.prs2_ready = !in.uses_rs2 || !busy[out.prs2] || on_cdb(out.prs2);
   end
 
   // ---- RAT and busy table -------------------------------------------------------
@@ -177,7 +185,8 @@ module rename
         for (int i = 0; i < NUM_PREGS; i++) busy[i] <= 1'b0;
         for (int c = 0; c < NUM_CKPTS; c++) ckpt_valid[c] <= 1'b0;
       end else begin
-        if (cdb_writes) busy[cdb.prd] <= 1'b0;                     // result arrived
+        for (int b = 0; b < WIDTH; b++)
+          if (cdb_writes[b]) busy[cdb[b].prd] <= 1'b0;             // result arrived
 
         if (recover) begin
           // Back to the mapping just after the branch. Nothing is renamed in

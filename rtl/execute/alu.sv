@@ -8,8 +8,10 @@
 //   [x] jal/jalr: result = pc + 4; target = pc + imm, or (rs1 + imm) & ~1 for jalr
 //   [x] mispredict = actual direction or target differs from uop.d.pred_taken / pred_target
 //   [x] output register so the result waits for its CDB slot (out_ready)
-//   [x] drop work younger than a mispredicted branch (the incoming uop; the result
-//       register then holds the branch itself, which is never younger)
+//   [x] drop work younger than a mispredicted branch: the incoming uop, and the
+//       result register. In ALU 0 the result register never needs it (in that
+//       cycle it holds the branch itself, or something older); ALUs 1.. get no
+//       branches, so theirs can hold a younger uop waiting for a bus
 
 module alu
   import core_pkg::*;
@@ -99,10 +101,12 @@ module alu
 
   assign in_ready = !res_valid_q || out_ready;   // empty, or emptying this cycle
   assign accept   = in_valid && in_ready;
-  // A uop arriving as a branch mispredicts is dropped if it is younger. The
-  // result register needs no check: branches resolve only here, one at a time,
-  // so in that cycle it holds the branch that resolved, which is not younger.
+  // A uop arriving as a branch mispredicts is dropped if it is younger, and so
+  // is a younger result waiting for a bus (only possible in ALUs 1..: in ALU 0
+  // the result register then holds the branch that resolved, or something older).
+  logic kill_q;
   assign keep_in  = accept && !br_kills(br_in, rob_head, uop.rob_idx);
+  assign kill_q   = res_valid_q && br_kills(br_in, rob_head, res_q.rob_idx);
 
   always_ff @(posedge clk) begin
     if (rst || flush) begin                      // a flush drops the result and the branch outcome
@@ -117,7 +121,7 @@ module alu
                          writes_rd: uop.d.writes_rd,
                          rob_idx:   uop.rob_idx,
                          value:     result};
-      end else if (out_ready) begin              // the CDB took ours, nothing new came in
+      end else if (out_ready || kill_q) begin    // the CDB took ours, or it is dropped
         res_valid_q <= 1'b0;
       end
 

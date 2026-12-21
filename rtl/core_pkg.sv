@@ -65,6 +65,13 @@ package core_pkg;
   } fu_t;
   localparam int NUM_FUS = 4;
 
+  // Execution units: unit f < NUM_FUS is the unit of fu_t f (unit 0 is ALU 0);
+  // with WIDTH > 1, units NUM_FUS .. NUM_FUS + WIDTH - 2 are ALUs 1 .. WIDTH - 1.
+  // See unit_of below for which ALU a uop goes to.
+  function automatic int num_units(int width);
+    return NUM_FUS + width - 1;
+  endfunction
+
   // Operation within a unit. The meaning depends on fu_t; for FU_ALU branches
   // the condition comes from funct3 in decoded_t.
   typedef enum logic [3:0] {
@@ -124,7 +131,7 @@ package core_pkg;
     logic [SQ_W-1:0] sq_idx;
   } uop_t;
 
-  // Common data bus: one result per cycle.
+  // Common data bus: one result per bus per cycle (WIDTH buses).
   typedef struct packed {
     logic     valid;
     preg_t    prd;
@@ -158,6 +165,19 @@ package core_pkg;
   // nothing from the wrong path is left the cycle after.
   function automatic logic br_kills(br_resolve_t br, rob_idx_t head, rob_idx_t idx);
     return br.valid && br.mispredict && younger(idx, br.rob_idx, head);
+  endfunction
+
+  // The unit a uop issues to. ALU uops are spread over the WIDTH ALUs by ROB
+  // index (consecutive instructions go to different ALUs), except branches and
+  // jumps, which all go to ALU 0: one branch resolves per cycle, as before.
+  // Fixed when the uop is dispatched (its ROB index does not change), so each
+  // ALU has its own select in the issue queue.
+  function automatic int unit_of(uop_t u, int width);
+    int k;
+    if (u.d.fu != FU_ALU) return int'(u.d.fu);
+    if (u.d.is_branch || u.d.is_jal || u.d.is_jalr) return int'(FU_ALU);
+    k = int'(u.rob_idx) % width;
+    return (k == 0) ? int'(FU_ALU) : NUM_FUS + k - 1;
   endfunction
 
   // ---------------------------------------------------------------------------

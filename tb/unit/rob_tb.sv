@@ -25,7 +25,8 @@
 //   7. Violated load: at the head it flushes (everything goes, nothing
 //      commits, allocation refused); behind the head it stops the group and
 //      flushes the next cycle
-//   8. 20000 random cycles with every kind, violations and mispredictions
+//   8. 20000 random cycles with every kind, violations and mispredictions;
+//      up to WIDTH completions a cycle, one per CDB
 //
 // Inputs change on the falling edge. commit_valid depends on
 // store_commit_ready and load_violation in the same cycle, so outputs are
@@ -53,7 +54,7 @@ module rob_tester
   word_t [WIDTH-1:0]        commit_br_target;
   logic  [WIDTH-1:0]        load_violation, slot_avail, slot_viol, slot_group;
   rob_idx_t                 tail_idx, head_idx;
-  cdb_t                     cdb;
+  cdb_t  [WIDTH-1:0]        cdb;
   br_resolve_t              br;
 
   rob #(.WIDTH(WIDTH)) dut (
@@ -103,6 +104,7 @@ module rob_tester
   int n_group_stop;               // a group rule stopped a slot
   int n_viol_stop;                // a violated load behind the head stopped the group
   int n_flush;
+  int n_cdb2;                     // completions on bus 1
 
   function automatic int find(int tag);
     for (int i = 0; i < q_tag.size(); i++) if (q_tag[i] == tag) return i;
@@ -127,16 +129,18 @@ module rob_tester
   // st_ready:  store_commit_ready
   // br_tag:    resolve this entry as a branch (-1: none); br_bad = mispredicted
   // viol_tag:  the LSQ marks this load violated, from this cycle on (-1: none)
+  // cdb_tag2:  complete this entry on bus 1 (WIDTH > 1; -1: none)
   int last_tag;                   // tag given to the last allocation
   int last_n;                     // entries committed by the last step
   bit last_flush;
 
   task automatic step(bit alloc, int kind = K_ALU, int cdb_tag = -1,
-                      bit st_ready = 1, int br_tag = -1, bit br_bad = 1, int viol_tag = -1);
+                      bit st_ready = 1, int br_tag = -1, bit br_bad = 1, int viol_tag = -1,
+                      int cdb_tag2 = -1);
     bit exp_cv [WIDTH];
     bit exp_viol [WIDTH], exp_group [WIDTH];
     bit prev, st_before, tr_before, ok, exp_flush, did_alloc, recover;
-    int ci, bi, vi, n, nld, size0;
+    int ci, ci2, bi, vi, n, nld, size0;
 
     @(negedge clk);
     alloc_valid           = alloc;
@@ -168,9 +172,17 @@ module rob_tester
     ci  = (cdb_tag >= 0) ? find(cdb_tag) : -1;
     if (cdb_tag >= 0 && ci < 0) fail($sformatf("testbench bug: tag %0d not in the ROB", cdb_tag));
     if (ci >= 0) begin
-      cdb.valid     = 1'b1;
-      cdb.rob_idx   = rob_idx_t'(q_slot[ci]);
-      cdb.writes_rd = 1'($urandom_range(0, 1));
+      cdb[0].valid     = 1'b1;
+      cdb[0].rob_idx   = rob_idx_t'(q_slot[ci]);
+      cdb[0].writes_rd = 1'($urandom_range(0, 1));
+    end
+    ci2 = (cdb_tag2 >= 0) ? find(cdb_tag2) : -1;
+    if (cdb_tag2 >= 0 && (ci2 < 0 || WIDTH < 2 || cdb_tag2 == cdb_tag))
+      fail($sformatf("testbench bug: bus 1 cannot complete tag %0d", cdb_tag2));
+    else if (ci2 >= 0) begin
+      cdb[1 % WIDTH].valid     = 1'b1;
+      cdb[1 % WIDTH].rob_idx   = rob_idx_t'(q_slot[ci2]);
+      cdb[1 % WIDTH].writes_rd = 1'($urandom_range(0, 1));
     end
 
     br = '0;
@@ -265,6 +277,7 @@ module rob_tester
     // ---- What the next rising edge does
     size0 = q_tag.size();
     if (ci >= 0) q_done[ci] = 1'b1;
+    if (ci2 >= 0) begin q_done[ci2] = 1'b1; n_cdb2++; end
     if (bi >= 0) begin
       br_res[br_tag] = 1'b1;
       br_tk[br_tag]  = br.taken;
@@ -463,24 +476,29 @@ module rob_tester
     n_commit_start = commits;
     for (int cyc = 0; cyc < 20000 && errors < 10; cyc++) begin
       bit a, sr, bad;
-      int kind, ctag, btag, vtag, r;
+      int kind, ctag, ctag2, btag, vtag, r;
       a    = ($urandom_range(0, 3) != 0);
       r    = $urandom_range(0, 15);
       kind = r < 7 ? K_ALU : r < 9 ? K_STORE : r < 12 ? K_LOAD : r < 14 ? K_BR : r < 15 ? K_JAL : K_JALR;
       sr   = ($urandom_range(0, 7) != 0);
-      ctag = -1;  btag = -1;  vtag = -1;  bad = 0;
+      ctag = -1;  ctag2 = -1;  btag = -1;  vtag = -1;  bad = 0;
 
       // One completion per cycle (one CDB); often the oldest, so groups form
       cands.delete();                                   // entries not done yet
       for (int i = 0; i < q_tag.size(); i++) if (!q_done[i]) cands.push_back(q_tag[i]);
       if (cands.size() > 0 && $urandom_range(0, 4) != 0)
         ctag = ($urandom_range(0, 1) == 0) ? cands[0] : cands[$urandom_range(0, cands.size() - 1)];
+      // A second completion on bus 1
+      if (WIDTH > 1 && cands.size() > 1 && $urandom_range(0, 2) != 0) begin
+        pick = $urandom_range(0, cands.size() - 1);
+        if (cands[pick] != ctag) ctag2 = cands[pick];
+      end
 
       // A branch resolves before it is done, so pick a not-done entry other
       // than the one completing this cycle.
       if (cands.size() > 1 && $urandom_range(0, 11) == 0) begin
         pick = $urandom_range(0, cands.size() - 1);
-        if (cands[pick] != ctag) begin
+        if (cands[pick] != ctag && cands[pick] != ctag2) begin
           btag = cands[pick];
           bad  = ($urandom_range(0, 1) == 1);
           if (bad) begin
@@ -496,7 +514,7 @@ module rob_tester
       if (loads.size() > 0 && $urandom_range(0, 39) == 0)
         vtag = loads[$urandom_range(0, loads.size() - 1)];
 
-      step(a, kind, ctag, sr, btag, bad, vtag);
+      step(a, kind, ctag, sr, btag, bad, vtag, ctag2);
     end
     repeat (80) begin                                   // finish everything left
       cands.delete();
@@ -508,11 +526,11 @@ module rob_tester
 
     $display("WIDTH=%0d random: %0d commits, %0d mispredicts (%0d with the branch slot below the head's), %0d flushes",
              WIDTH, commits - n_commit_start, n_recover, n_wrapped, n_flush);
-    $display("WIDTH=%0d overall: %0d cycles with every slot committing, %0d group-rule stops, %0d stops at a violated load behind the head",
-             WIDTH, n_full_groups, n_group_stop, n_viol_stop);
+    $display("WIDTH=%0d overall: %0d cycles with every slot committing, %0d group-rule stops, %0d stops at a violated load behind the head, %0d completions on bus 1",
+             WIDTH, n_full_groups, n_group_stop, n_viol_stop, n_cdb2);
     if (WIDTH > 1) begin
       checks++;
-      if (n_full_groups < 1000 || n_group_stop < 100 || n_viol_stop < 5)
+      if (n_full_groups < 1000 || n_group_stop < 100 || n_viol_stop < 5 || n_cdb2 < 1000)
         fail("random: too few full groups, group-rule stops or violated loads behind the head");
     end
     finished = 1;

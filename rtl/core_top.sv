@@ -7,9 +7,14 @@
 //                                    |
 //                                 commit -> free list, store queue, commit trace
 //
-// WIDTH: instructions committed per cycle (the other stages are still one per
-// cycle; see docs/spec.md, Superscalar). With WIDTH = 1 the core is the same,
-// cycle for cycle, as before the parameter existed.
+// WIDTH: instructions committed per cycle, ALUs and CDBs (fetch, rename and
+// dispatch are still one per cycle; see docs/spec.md, Superscalar). With
+// WIDTH = 1 the core is the same, cycle for cycle, as before the parameter
+// existed.
+//
+// Units: 0..3 are ALU 0, MUL, DIV, LSU (fu_t); 4.. are ALUs 1..WIDTH-1.
+// Branches and jumps go to ALU 0 only (core_pkg::unit_of), so br comes from
+// there; the other ALUs only drop their wrong-path work.
 //
 // Misprediction: fetch goes on at pc + 4 past every branch. When the ALU finds
 // a branch went the other way (br.mispredict), in that same cycle every block
@@ -54,7 +59,7 @@ module core_top
   // Signals
   // ---------------------------------------------------------------------------
   br_resolve_t br;                 // branch resolution, from the ALU
-  cdb_t        cdb;                // common data bus
+  cdb_t [WIDTH-1:0] cdb;           // common data buses, one per ALU
   logic        mispredict;
   assign mispredict = br.valid && br.mispredict;
   logic        flush;              // load-ordering violation at the ROB head
@@ -87,18 +92,19 @@ module core_top
   logic       stall_preg, stall_ckpt;
 
   // issue -> units (indexed by fu_t)
-  logic [NUM_FUS-1:0] fu_ready, issue_valid;
-  uop_t               issue_uop [NUM_FUS];
+  localparam int NUM_UNITS = NUM_FUS + WIDTH - 1;
+  logic [NUM_UNITS-1:0] fu_ready, issue_valid;
+  uop_t                 issue_uop [NUM_UNITS];
 
   // register reads: two per unit, one per commit slot for the commit trace
-  localparam int NUM_RD   = 2 * NUM_FUS + WIDTH;
-  localparam int TRACE_RD = 2 * NUM_FUS;
+  localparam int NUM_RD   = 2 * NUM_UNITS + WIDTH;
+  localparam int TRACE_RD = 2 * NUM_UNITS;
   preg_t rd_addr [NUM_RD];
   word_t rd_data [NUM_RD];
 
   // units -> CDB arbiter
-  logic [NUM_FUS-1:0] unit_out_valid, unit_out_grant;
-  cdb_t               unit_out [NUM_FUS];
+  logic [NUM_UNITS-1:0] unit_out_valid, unit_out_grant;
+  cdb_t                 unit_out [NUM_UNITS];
 
   // commit, per slot (slot 0 is the ROB head)
   logic  [WIDTH-1:0] commit_ok;              // these slots commit (a prefix)
@@ -247,7 +253,7 @@ module core_top
   // ---------------------------------------------------------------------------
   // Issue and register read
   // ---------------------------------------------------------------------------
-  issue_queue u_iq (
+  issue_queue #(.WIDTH(WIDTH)) u_iq (
     .clk         (clk),
     .rst         (rst),
     .in_valid    (disp_fire),
@@ -263,14 +269,14 @@ module core_top
   );
 
   always_comb begin
-    for (int i = 0; i < NUM_FUS; i++) begin
+    for (int i = 0; i < NUM_UNITS; i++) begin
       rd_addr[2*i]   = issue_uop[i].prs1;
       rd_addr[2*i+1] = issue_uop[i].prs2;
     end
     for (int k = 0; k < WIDTH; k++) rd_addr[TRACE_RD + k] = commit_uop[k].prd;
   end
 
-  prf #(.NUM_RD(NUM_RD)) u_prf (
+  prf #(.NUM_RD(NUM_RD), .NUM_CDB(WIDTH)) u_prf (
     .clk     (clk),
     .rst     (rst),
     .rd_addr (rd_addr),
@@ -284,14 +290,14 @@ module core_top
   alu u_alu (
     .clk       (clk),
     .rst       (rst),
-    .in_valid  (issue_valid[FU_ALU]),
-    .in_ready  (fu_ready[FU_ALU]),
-    .uop       (issue_uop[FU_ALU]),
-    .rs1_val   (rd_data[2*FU_ALU]),
-    .rs2_val   (rd_data[2*FU_ALU+1]),
-    .out_valid (unit_out_valid[FU_ALU]),
-    .out_ready (unit_out_grant[FU_ALU]),
-    .out       (unit_out[FU_ALU]),
+    .in_valid  (issue_valid[int'(FU_ALU)]),
+    .in_ready  (fu_ready[int'(FU_ALU)]),
+    .uop       (issue_uop[int'(FU_ALU)]),
+    .rs1_val   (rd_data[2*int'(FU_ALU)]),
+    .rs2_val   (rd_data[2*int'(FU_ALU)+1]),
+    .out_valid (unit_out_valid[int'(FU_ALU)]),
+    .out_ready (unit_out_grant[int'(FU_ALU)]),
+    .out       (unit_out[int'(FU_ALU)]),
     .br_out    (br),
     .br_in     (br),
     .rob_head  (rob_head),
@@ -301,14 +307,14 @@ module core_top
   mul u_mul (
     .clk       (clk),
     .rst       (rst),
-    .in_valid  (issue_valid[FU_MUL]),
-    .in_ready  (fu_ready[FU_MUL]),
-    .uop       (issue_uop[FU_MUL]),
-    .rs1_val   (rd_data[2*FU_MUL]),
-    .rs2_val   (rd_data[2*FU_MUL+1]),
-    .out_valid (unit_out_valid[FU_MUL]),
-    .out_ready (unit_out_grant[FU_MUL]),
-    .out       (unit_out[FU_MUL]),
+    .in_valid  (issue_valid[int'(FU_MUL)]),
+    .in_ready  (fu_ready[int'(FU_MUL)]),
+    .uop       (issue_uop[int'(FU_MUL)]),
+    .rs1_val   (rd_data[2*int'(FU_MUL)]),
+    .rs2_val   (rd_data[2*int'(FU_MUL)+1]),
+    .out_valid (unit_out_valid[int'(FU_MUL)]),
+    .out_ready (unit_out_grant[int'(FU_MUL)]),
+    .out       (unit_out[int'(FU_MUL)]),
     .br        (br),
     .rob_head  (rob_head),
     .flush     (flush)
@@ -317,14 +323,14 @@ module core_top
   div u_div (
     .clk       (clk),
     .rst       (rst),
-    .in_valid  (issue_valid[FU_DIV]),
-    .in_ready  (fu_ready[FU_DIV]),
-    .uop       (issue_uop[FU_DIV]),
-    .rs1_val   (rd_data[2*FU_DIV]),
-    .rs2_val   (rd_data[2*FU_DIV+1]),
-    .out_valid (unit_out_valid[FU_DIV]),
-    .out_ready (unit_out_grant[FU_DIV]),
-    .out       (unit_out[FU_DIV]),
+    .in_valid  (issue_valid[int'(FU_DIV)]),
+    .in_ready  (fu_ready[int'(FU_DIV)]),
+    .uop       (issue_uop[int'(FU_DIV)]),
+    .rs1_val   (rd_data[2*int'(FU_DIV)]),
+    .rs2_val   (rd_data[2*int'(FU_DIV)+1]),
+    .out_valid (unit_out_valid[int'(FU_DIV)]),
+    .out_ready (unit_out_grant[int'(FU_DIV)]),
+    .out       (unit_out[int'(FU_DIV)]),
     .br        (br),
     .rob_head  (rob_head),
     .flush     (flush)
@@ -338,14 +344,14 @@ module core_top
     .alloc_uop          (disp_uop),
     .lq_tail            (lq_tail),
     .sq_tail            (sq_tail),
-    .in_valid           (issue_valid[FU_LSU]),
-    .in_ready           (fu_ready[FU_LSU]),
-    .uop                (issue_uop[FU_LSU]),
-    .rs1_val            (rd_data[2*FU_LSU]),
-    .rs2_val            (rd_data[2*FU_LSU+1]),
-    .out_valid          (unit_out_valid[FU_LSU]),
-    .out_ready          (unit_out_grant[FU_LSU]),
-    .out                (unit_out[FU_LSU]),
+    .in_valid           (issue_valid[int'(FU_LSU)]),
+    .in_ready           (fu_ready[int'(FU_LSU)]),
+    .uop                (issue_uop[int'(FU_LSU)]),
+    .rs1_val            (rd_data[2*int'(FU_LSU)]),
+    .rs2_val            (rd_data[2*int'(FU_LSU)+1]),
+    .out_valid          (unit_out_valid[int'(FU_LSU)]),
+    .out_ready          (unit_out_grant[int'(FU_LSU)]),
+    .out                (unit_out[int'(FU_LSU)]),
     .commit_store       (|c_store),
     .commit_loads       (n_loads),
     .store_commit_ready (store_commit_ready),
@@ -361,7 +367,29 @@ module core_top
     .dmem_resp          (dmem_resp)
   );
 
-  cdb_arbiter u_cdb_arb (
+  // ALUs 1..WIDTH-1: no branches, so their br_out is always idle
+  for (genvar k = 1; k < WIDTH; k++) begin : g_alu
+    localparam int U = NUM_FUS + k - 1;
+    br_resolve_t br_unused;
+    alu u_alu (
+      .clk       (clk),
+      .rst       (rst),
+      .in_valid  (issue_valid[U]),
+      .in_ready  (fu_ready[U]),
+      .uop       (issue_uop[U]),
+      .rs1_val   (rd_data[2*U]),
+      .rs2_val   (rd_data[2*U+1]),
+      .out_valid (unit_out_valid[U]),
+      .out_ready (unit_out_grant[U]),
+      .out       (unit_out[U]),
+      .br_out    (br_unused),
+      .br_in     (br),
+      .rob_head  (rob_head),
+      .flush     (flush)
+    );
+  end
+
+  cdb_arbiter #(.N(NUM_UNITS), .NUM_CDB(WIDTH)) u_cdb_arb (
     .clk   (clk),
     .rst   (rst),
     .req   (unit_out_valid),

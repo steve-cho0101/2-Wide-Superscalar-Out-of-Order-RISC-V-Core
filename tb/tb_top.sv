@@ -187,16 +187,22 @@ module tb_top
       // reused yet when it arrives), so the trace comparison alone misses it.
       // In the mispredict cycle itself the wrong-path entries are still in the
       // ROB, so a broadcast then passes, as it should.
-      if (dut.u_core.cdb.valid) begin
-        automatic logic [core_pkg::ROB_W:0] off =
-          {1'b0, core_pkg::rob_idx_t'(dut.u_core.cdb.rob_idx - dut.u_core.u_rob.head_idx)};
-        if (off >= dut.u_core.u_rob.tail - dut.u_core.u_rob.head)
-          $fatal(1, "CDB: result for ROB slot %0d, which holds no instruction (cycle %0d)",
-                 dut.u_core.cdb.rob_idx, cycles);
-        if (dut.u_core.cdb.writes_rd &&
-            dut.u_core.cdb.prd != dut.u_core.u_rob.entries[dut.u_core.cdb.rob_idx].prd)
-          $fatal(1, "CDB: result for p%0d, but ROB slot %0d is p%0d's (cycle %0d)", dut.u_core.cdb.prd,
-                 dut.u_core.cdb.rob_idx, dut.u_core.u_rob.entries[dut.u_core.cdb.rob_idx].prd, cycles);
+      // Every bus, and two buses never carry the same instruction.
+      for (int b = 0; b < WIDTH; b++) begin
+        automatic core_pkg::cdb_t c = dut.u_core.cdb[b];
+        if (c.valid) begin
+          automatic logic [core_pkg::ROB_W:0] off =
+            {1'b0, core_pkg::rob_idx_t'(c.rob_idx - dut.u_core.u_rob.head_idx)};
+          if (off >= dut.u_core.u_rob.tail - dut.u_core.u_rob.head)
+            $fatal(1, "CDB %0d: result for ROB slot %0d, which holds no instruction (cycle %0d)",
+                   b, c.rob_idx, cycles);
+          if (c.writes_rd && c.prd != dut.u_core.u_rob.entries[c.rob_idx].prd)
+            $fatal(1, "CDB %0d: result for p%0d, but ROB slot %0d is p%0d's (cycle %0d)", b, c.prd,
+                   c.rob_idx, dut.u_core.u_rob.entries[c.rob_idx].prd, cycles);
+          for (int b2 = 0; b2 < b; b2++)
+            if (dut.u_core.cdb[b2].valid && dut.u_core.cdb[b2].rob_idx == c.rob_idx)
+              $fatal(1, "CDB %0d and %0d: both carry ROB slot %0d (cycle %0d)", b2, b, c.rob_idx, cycles);
+        end
       end
 
       // Likewise every checkpoint belongs to a branch in the ROB.

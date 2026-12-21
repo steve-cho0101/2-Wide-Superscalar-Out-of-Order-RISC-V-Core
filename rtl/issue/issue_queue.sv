@@ -1,6 +1,9 @@
 // issue_queue.sv
 // Unified issue queue. Holds renamed uops until both source operands are ready,
 // then sends each to its unit, oldest first, at most one per unit per cycle.
+// With WIDTH > 1 there are WIDTH ALUs and WIDTH CDBs: an ALU uop's ALU is
+// fixed by core_pkg::unit_of, so each unit has its own select tree, and every
+// entry watches every bus.
 // Entries hold register numbers, not values: the register file is read after issue.
 //
 // TODO
@@ -20,7 +23,10 @@
 
 module issue_queue
   import core_pkg::*;
-(
+#(
+  parameter int WIDTH     = 1,                 // ALUs and CDBs
+  parameter int NUM_UNITS = NUM_FUS + WIDTH - 1
+)(
   input  logic               clk,
   input  logic               rst,
 
@@ -30,15 +36,16 @@ module issue_queue
   input  uop_t               in,
 
   // Wakeup and branch resolution
-  input  cdb_t               cdb,
+  input  cdb_t [WIDTH-1:0]   cdb,
   input  br_resolve_t        br,           // a misprediction drops younger entries
   input  rob_idx_t           rob_head,     // oldest uop in flight: ages are measured from here
   input  logic               flush,        // drop everything
 
-  // To units, indexed by fu_t. A uop leaves when issue_valid and fu_ready are both 1.
-  input  logic [NUM_FUS-1:0] fu_ready,
-  output logic [NUM_FUS-1:0] issue_valid,
-  output uop_t               issue_uop [NUM_FUS]
+  // To units (see core_pkg::unit_of). A uop leaves when issue_valid and
+  // fu_ready are both 1.
+  input  logic [NUM_UNITS-1:0] fu_ready,
+  output logic [NUM_UNITS-1:0] issue_valid,
+  output uop_t                 issue_uop [NUM_UNITS]
 );
 
   localparam int IQ_W = $clog2(IQ_DEPTH);      // 4 bits for 16 entries
@@ -51,14 +58,17 @@ module issue_queue
 
   logic            has_free;
   logic [IQ_W-1:0] free_idx;                   // lowest free entry
-  logic            cdb_writes;                 // the CDB delivers a register value this cycle
+  logic [WIDTH-1:0] cdb_writes;                // bus b delivers a register value this cycle
   logic            rdy1 [IQ_DEPTH];            // source ready now (stored, or on the CDB)
   logic            rdy2 [IQ_DEPTH];
   rob_idx_t        age  [IQ_DEPTH];            // distance from the ROB head: smaller is older
-  logic [IQ_W-1:0] pick [NUM_FUS];             // entry selected for each unit
+  logic [IQ_W-1:0] pick [NUM_UNITS];           // entry selected for each unit
+  logic            wake1 [IQ_DEPTH];           // a source arrives on a bus this cycle
+  logic            wake2 [IQ_DEPTH];
 
   // Branch and store packets write no register; they must not wake anything.
-  assign cdb_writes = cdb.valid && cdb.writes_rd;
+  always_comb
+    for (int b = 0; b < WIDTH; b++) cdb_writes[b] = cdb[b].valid && cdb[b].writes_rd;
 
   // ---- Insert -----------------------------------------------------------------------
   always_comb begin
@@ -78,8 +88,14 @@ module issue_queue
   // is broadcast; the register file bypasses the CDB value to it.
   always_comb begin
     for (int i = 0; i < IQ_DEPTH; i++) begin
-      rdy1[i] = ent[i].prs1_ready || (cdb_writes && cdb.prd == ent[i].prs1);
-      rdy2[i] = ent[i].prs2_ready || (cdb_writes && cdb.prd == ent[i].prs2);
+      wake1[i] = 1'b0;
+      wake2[i] = 1'b0;
+      for (int b = 0; b < WIDTH; b++) begin
+        if (cdb_writes[b] && cdb[b].prd == ent[i].prs1) wake1[i] = 1'b1;
+        if (cdb_writes[b] && cdb[b].prd == ent[i].prs2) wake2[i] = 1'b1;
+      end
+      rdy1[i] = ent[i].prs1_ready || wake1[i];
+      rdy2[i] = ent[i].prs2_ready || wake2[i];
     end
   end
 
@@ -100,10 +116,10 @@ module issue_queue
   always_comb begin
     for (int i = 0; i < IQ_DEPTH; i++) age[i] = ent[i].rob_idx - rob_head;
 
-    for (int f = 0; f < NUM_FUS; f++) begin
+    for (int f = 0; f < NUM_UNITS; f++) begin
       // Round 0: every entry stands alone
       for (int i = 0; i < IQ_DEPTH; i++) begin
-        t_v  [0][i] = valid[i] && rdy1[i] && rdy2[i] && ent[i].d.fu == fu_t'(f);
+        t_v  [0][i] = valid[i] && rdy1[i] && rdy2[i] && unit_of(ent[i], WIDTH) == f;
         t_age[0][i] = age[i];
         t_idx[0][i] = IQ_W'(i);
       end
@@ -137,12 +153,12 @@ module issue_queue
     end else begin
       // Wakeup: remember broadcasts for later cycles
       for (int i = 0; i < IQ_DEPTH; i++) begin
-        if (cdb_writes && cdb.prd == ent[i].prs1) ent[i].prs1_ready <= 1'b1;
-        if (cdb_writes && cdb.prd == ent[i].prs2) ent[i].prs2_ready <= 1'b1;
+        if (wake1[i]) ent[i].prs1_ready <= 1'b1;
+        if (wake2[i]) ent[i].prs2_ready <= 1'b1;
       end
 
       // Issue: an entry leaves only when its unit takes it
-      for (int f = 0; f < NUM_FUS; f++)
+      for (int f = 0; f < NUM_UNITS; f++)
         if (issue_valid[f] && fu_ready[f]) valid[pick[f]] <= 1'b0;
 
       // Misprediction: drop everything younger than the branch. (One issuing to

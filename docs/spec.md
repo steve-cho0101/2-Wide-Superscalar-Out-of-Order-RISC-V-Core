@@ -30,7 +30,7 @@ All in `rtl/core_pkg.sv`.
 
 | Parameter | Value | Notes |
 |---|---|---|
-| Width | `WIDTH=1` (default), 2 | Instructions committed per cycle; fetch, rename and dispatch widen in steps 14-15 (see [Superscalar](#superscalar-plan)) |
+| Width | `WIDTH=1` (default), 2 | Instructions committed per cycle, ALUs and CDBs; fetch, rename and dispatch widen in steps 14-15 (see [Superscalar](#superscalar-plan)) |
 | Physical registers | 64 | 32 architectural + 32 in flight |
 | ROB | 32 entries | |
 | Issue queue | 16 entries, unified | Oldest-ready select as a tree, 60 gate levels (see [Synthesis](#synthesis)); splitting per unit not needed for timing |
@@ -42,7 +42,8 @@ All in `rtl/core_pkg.sv`.
 | Global history | 32 bits | Conditional branches only |
 | BTB | 64 entries | `jalr` targets only: other targets come from the instruction |
 | RAS | 8 entries | Pointer restored on a misprediction |
-| CDB | 1 result per cycle **(open)** | A second CDB is a likely IPC experiment |
+| CDB | `WIDTH` buses, one result each per cycle | Round robin over the units, the first `WIDTH` requesters win |
+| ALUs | `WIDTH` | Branches and jumps on ALU 0; other ALU uops on ALU `rob_idx % WIDTH` |
 | Multiplier | pipelined, 3 stages | Middle stage 38 gate levels, far from the critical path (see [Synthesis](#synthesis)) |
 | Divider | iterative restoring, 33 cycles | One at a time |
 | Main memory | 64 KiB at 0x0, `MEM_LATENCY` cycles per read (default 1) | Simulation model: words without caches (`mem_model.sv`), 16-byte lines with them (`line_mem.sv`); one request per cycle per port |
@@ -63,7 +64,7 @@ transfer when both are high. A stage must not make `valid` depend on `ready`.
 |---|---|---|
 | ALU → everyone | `br_resolve_t br` | A branch or jump resolved. If `mispredict`: fetch redirects, rename restores checkpoint `ckpt_id`, every structure drops the uops younger than the branch (`core_pkg::br_kills`, by ROB index). If not: rename frees the checkpoint; nothing else changes |
 | ROB → rename, issue queue, units, LSQ | `rob_head` | The oldest uop in flight; ages are ROB index minus `rob_head` |
-| Units → arbiter → everyone | `cdb_t cdb` | A result: writes the PRF, wakes up the issue queue, sets the busy table, marks the ROB entry done |
+| Units → arbiter → everyone | `cdb_t cdb[WIDTH]` | Up to `WIDTH` results: each writes the PRF, wakes up the issue queue, clears the busy table, marks its ROB entry done |
 | ROB → rename | per commit slot: commit + `prd_old`, `rd`, `prd` | Return the previous mappings to the free list; update the retirement RAT (in slot order) |
 | ROB → LSQ | `commit_store`, `commit_loads` | A store becomes completed (it drains to memory later; at most one per cycle); that many loads leave the load queue |
 | LSQ → ROB | `load_violation[WIDTH]` | Bit j: the j-th oldest load read a stale value. It does not commit: at the ROB head the ROB raises `flush`, further back the commit group stops before it |
@@ -465,10 +466,10 @@ Per stage, for `WIDTH=2`:
 | Decode | one decoder | two | |
 | Rename | RAT lookup, one free register, one checkpoint | two lookups; the second instruction's sources and `prd_old` take the first's `prd` when it writes the same register; two free registers | A branch or jump ends the group: its checkpoint is the RAT after it, never after a younger instruction in the same cycle |
 | Dispatch | ROB, issue queue, LSQ: one entry each | two allocation ports each | In order: the second goes only if the first does |
-| Issue | one ALU | two ALUs | Each ALU uop is assigned an ALU at dispatch (its slot in the group); branches and jumps go to ALU 0 only, so there is still one branch resolution per cycle |
-| CDB | one result per cycle | two | Two winners per cycle from the arbiter; the register file gets a second write port, wakeup and the busy bypass compare against both |
+| Issue (done, step 13) | one ALU | two ALUs | Each ALU uop's ALU is fixed at dispatch by its ROB index (`rob_idx % WIDTH`: consecutive instructions, so the two of a dispatch group, go to different ALUs), so each ALU keeps its own select tree; branches and jumps go to ALU 0 only, so there is still one branch resolution per cycle. ALU 1 drops a waiting result younger than a mispredicted branch |
+| CDB (done, step 13) | one result per cycle | two | Two winners per cycle from the arbiter (round robin, in order on buses 0 and 1); the register file gets a second write port, wakeup and the busy bypass compare against both |
 | Commit (done, step 12) | one instruction | two | The second commits only if the first does. A group stops before: a load or store after a store (one write port into the store queue's completed part, and a store's violation check runs as it commits, so a younger load must see its result a cycle later); a branch or `jalr` after another (the predictor trains one per cycle); a violated load (it flushes from the head next cycle) |
-| Register file | 9 read ports, 1 write | 12 read (two per unit, five units, one per committed instruction for the trace), 2 write | The trace reads could come from the ROB instead, if the ports cost too much |
+| Register file (done, step 13) | 9 read ports, 1 write | 12 read (two per unit, five units, one per committed instruction for the trace), 2 write | The trace reads could come from the ROB instead, if the ports cost too much |
 
 Kept as they are: the memory side (one load or store to memory per cycle; the
 D-cache already takes a request per cycle), the multiplier and divider, branch
@@ -513,9 +514,9 @@ Superscalar (see [Superscalar (plan)](#superscalar-plan)); every step keeps
       (two frees), retirement RAT, store commit (one per cycle), commit trace,
       and the performance counters (`WIDTH` commit slots per cycle; the
       dispatch slots widen with dispatch, in step 14)
-- [ ] 13. Second ALU and second CDB: CDB arbiter with two grants, register file
+- [x] 13. Second ALU and second CDB: CDB arbiter with two grants, register file
       write and read ports, wakeup and busy bypass on both CDBs, ROB done
-      from both; ALU chosen at dispatch, branches on ALU 0 only
+      from both; ALU chosen at dispatch (by ROB index), branches on ALU 0 only
 - [ ] 14. Rename and dispatch `WIDTH` per cycle: same-cycle dependency check,
       two free registers, a branch ends the group; two allocation ports into
       the ROB, issue queue and LSQ; `WIDTH` dispatch slots in the counters

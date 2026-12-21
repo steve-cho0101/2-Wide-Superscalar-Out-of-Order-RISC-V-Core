@@ -36,7 +36,8 @@
 //      last commit, every checkpoint is freed
 //  10. 20000 random cycles with branches, jumps, mispredictions and flushes;
 //      up to WIDTH commits a cycle, often two writing the same register (the
-//      retirement RAT must keep the younger one, which every flush checks)
+//      retirement RAT must keep the younger one, which every flush checks);
+//      at WIDTH 2 a second result on bus 1, which must also bypass and clear busy
 //
 // Inputs change on the falling edge; outputs are checked just after, before
 // the rising edge.
@@ -58,7 +59,7 @@ module rename_tester
   logic  [WIDTH-1:0] commit_free_valid;
   decoded_t          in;
   uop_t              out;
-  cdb_t              cdb;
+  cdb_t  [WIDTH-1:0] cdb;
   br_resolve_t       br;
   preg_t [WIDTH-1:0] commit_free_preg, commit_prd;
   rob_idx_t          rob_tail, rob_head;
@@ -193,13 +194,14 @@ module rename_tester
   // res:     ROB position (fl_seq) of a branch or jump that resolves (-1: none)
   // bad:     ... mispredicted
   // fsh:     flush
+  // cdb_p2:  register broadcast on bus 1 (WIDTH > 1; -1: none), writes_rd = 1
   uop_t got;                      // out as seen in the last step()
   bit   got_fire;                 // the last step() renamed its instruction
   int   got_seq;                  // ... at this ROB position
 
   task automatic step(bit iv, decoded_t d, bit ordy = 1, int cdb_p = -1, int commit = 0,
-                      bit cdb_wr = 1, int res = -1, bit bad = 0, bit fsh = 0);
-    bit had_free, go, cw, ctl, ordy_e, bad_cm;
+                      bit cdb_wr = 1, int res = -1, bit bad = 0, bit fsh = 0, int cdb_p2 = -1);
+    bit had_free, go, cw, cw2, ctl, ordy_e, bad_cm;
     int p1, p2, p, k, ckf, cid;
 
     @(negedge clk);
@@ -224,10 +226,18 @@ module rename_tester
     cdb       = '0;
     cw        = (cdb_p >= 0) && cdb_wr;              // a branch or store (cdb_wr = 0) frees nothing
     if (cdb_p >= 0) begin
-      cdb.valid     = 1'b1;
-      cdb.writes_rd = cdb_wr;
-      cdb.prd       = preg_t'(cdb_p);
-      cdb.value     = $urandom;
+      cdb[0].valid     = 1'b1;
+      cdb[0].writes_rd = cdb_wr;
+      cdb[0].prd       = preg_t'(cdb_p);
+      cdb[0].value     = $urandom;
+    end
+    cw2 = (cdb_p2 >= 0);
+    if (cw2 && (WIDTH < 2 || cdb_p2 == cdb_p)) fail("testbench bug: bad bus 1 broadcast");
+    if (cw2) begin
+      cdb[1 % WIDTH].valid     = 1'b1;
+      cdb[1 % WIDTH].writes_rd = 1'b1;
+      cdb[1 % WIDTH].prd       = preg_t'(cdb_p2);
+      cdb[1 % WIDTH].value     = $urandom;
     end
     commit_free_valid = '0;
     commit_free_preg  = '0;
@@ -269,9 +279,9 @@ module rename_tester
       if (out.prd_old !== preg_t'(rat_m[d.rd])) fail($sformatf("x%0d: prd_old=p%0d, expected p%0d", d.rd, out.prd_old, rat_m[d.rd]));
       if (out.prd !== preg_t'(d.writes_rd ? fl[0] : 0))
         fail($sformatf("prd=p%0d, expected p%0d", out.prd, d.writes_rd ? fl[0] : 0));
-      if (out.prs1_ready !== (!d.uses_rs1 || !busy_m[p1] || (cw && cdb_p == p1)))
+      if (out.prs1_ready !== (!d.uses_rs1 || !busy_m[p1] || (cw && cdb_p == p1) || (cw2 && cdb_p2 == p1)))
         fail($sformatf("prs1_ready=%0d for p%0d (busy %0d, cdb p%0d)", out.prs1_ready, p1, busy_m[p1], cdb_p));
-      if (out.prs2_ready !== (!d.uses_rs2 || !busy_m[p2] || (cw && cdb_p == p2)))
+      if (out.prs2_ready !== (!d.uses_rs2 || !busy_m[p2] || (cw && cdb_p == p2) || (cw2 && cdb_p2 == p2)))
         fail($sformatf("prs2_ready=%0d for p%0d (busy %0d, cdb p%0d)", out.prs2_ready, p2, busy_m[p2], cdb_p));
     end
     got      = out;
@@ -280,6 +290,7 @@ module rename_tester
 
     // ---- What the edge does
     if (cw && !fsh) busy_m[cdb_p] = 1'b0;
+    if (cw2 && !fsh) busy_m[cdb_p2] = 1'b0;
     for (int j = 0; j < commit && fl_prd.size() > 0 && !fsh; j++) begin   // oldest first
       if (fl_wr[0]) begin
         in_use[fl_old[0]] = 1'b0;
@@ -366,7 +377,7 @@ module rename_tester
   endtask
 
   int n_fire, n_stall_reg, n_stall_disp, n_bypass, n_nowrite, n_commit;
-  int n_mispr, n_right, n_flush, n_stall_ck, n_pairs, n_same_rd;
+  int n_mispr, n_right, n_flush, n_stall_ck, n_pairs, n_same_rd, n_bus1;
   int head, b1;
   int bs [NUM_CKPTS];
   int writers [$];
@@ -519,7 +530,7 @@ module rename_tester
     n_killed = 0;
     for (int cyc = 0; cyc < 20000 && errors < 10; cyc++) begin
       bit iv, ordy, wr, cwr, bad, fsh;
-      int rd, cp, ctl, res, k, cm;
+      int rd, cp, cp2, ctl, res, k, cm;
       int open_br [$];
       iv   = ($urandom_range(0, 3) != 0) && (fl_prd.size() < ROB_DEPTH);   // the ROB has room
       ordy = ($urandom_range(0, 3) != 0);
@@ -534,6 +545,11 @@ module rename_tester
       for (int i = 0; i < fl_prd.size(); i++) if (fl_wr[i] && busy_m[fl_prd[i]]) writers.push_back(fl_prd[i]);
       if (writers.size() > 0 && $urandom_range(0, 1) == 1)
         cp = writers[$urandom_range(0, writers.size() - 1)];
+      cp2 = -1;                                       // a second result, on bus 1
+      if (WIDTH > 1 && writers.size() > 1 && $urandom_range(0, 1) == 1) begin
+        cp2 = writers[$urandom_range(0, writers.size() - 1)];
+        if (cp2 == cp) cp2 = -1;
+      end
       cwr = ($urandom_range(0, 3) != 0);              // 1 in 4: a branch/store packet naming a busy register
 
       // Resolve a branch, any one (out of order); a third mispredict
@@ -566,19 +582,21 @@ module rename_tester
 
       step(iv, mk($urandom_range(0, NUM_AREGS - 1), $urandom_range(0, NUM_AREGS - 1), rd,
                   1'($urandom_range(0, 1)), 1'($urandom_range(0, 1)), wr, ctl),
-           ordy, cp, cm, cwr, res, bad, fsh);
+           ordy, cp, cm, cwr, res, bad, fsh, cp2);
+      n_bus1 += int'(cp2 >= 0);
       n_fire += int'(got_fire);
     end
 
     expect_true(n_mispr > 300 && n_flush > 20 && n_stall_ck > 500, "random: too few recoveries to mean anything");
-    if (WIDTH > 1) expect_true(n_pairs > 1000 && n_same_rd > 100, "random: too few double commits");
+    if (WIDTH > 1) expect_true(n_pairs > 1000 && n_same_rd > 100 && n_bus1 > 1000, "random: too few double commits or bus 1 results");
 
     begin
       $display("WIDTH=%0d random: %0d renamed, %0d commits, %0d CDB results (+%0d with writes_rd = 0), %0d stalls for a register, %0d for dispatch",
                WIDTH, n_fire, n_commit, n_bypass, n_nowrite, n_stall_reg, n_stall_disp);
       $display("        %0d mispredictions (%0d dropped), %0d right, %0d flushes, %0d stalls for a checkpoint",
                n_mispr, n_killed, n_right, n_flush, n_stall_ck);
-      $display("        %0d cycles with two commits (%0d of them both writing the same register)", n_pairs, n_same_rd);
+      $display("        %0d cycles with two commits (%0d of them both writing the same register), %0d results on bus 1",
+               n_pairs, n_same_rd, n_bus1);
     end
     finished = 1;
   end

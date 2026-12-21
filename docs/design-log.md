@@ -16,6 +16,35 @@ Result: what happened (IPC, timing, area, bugs), filled in later
 
 ---
 
+## 2026-12-20: WIDTH ALUs and CDBs; the ALU picked by ROB index
+
+Context: Step 13. Two instructions per cycle need two ALUs to run on and two
+buses to finish on, or the back end caps IPC at 1 whatever the front end does.
+Options for which ALU an ALU uop uses: (a) the plan's "its slot in the
+dispatch group", which needs a field set at dispatch and, while dispatch is
+still one per cycle (until step 14), would never use ALU 1; (b) dynamic: the
+issue queue sends the two oldest ready ALU uops to the two ALUs, which needs
+a second select that excludes the first one's pick, run after it (twice the
+select depth, the path synthesis flagged); (c) fixed by ROB index:
+`rob_idx % WIDTH`.
+Decision: (c), with branches and jumps always on ALU 0 so one branch still
+resolves per cycle and `br` keeps one source. Consecutive instructions get
+consecutive ROB indices, so the two of a dispatch group go to different ALUs,
+as (a) would; nothing new is stored; and each ALU keeps its own select tree,
+side by side. Cost: two ready ALU uops whose indices have the same parity wait
+for one ALU while the other may idle. Step 16 measures how often.
+The arbiter generalises to N units and G grants: round robin from just after
+the last winner, the first G requesters win, the first on bus 0; the last of
+them becomes the last winner. A subtlety: ALU 0's result register could never
+hold a uop younger than a mispredicting branch (that cycle it holds the
+branch), so it had no kill there. ALU 1 gets no branches, so its waiting
+result can be younger, and it now drops it; in ALU 0 the check never fires.
+Result: `make perf` at `WIDTH=1` is identical (all 80 rows). At `WIDTH=2`,
+with fetch and dispatch still one per cycle, IPC moves a little: bp_sort
+0.906 -> 0.916, mem_order 0.496 -> 0.516, isa_edge 0.435 -> 0.439. 300
+random programs pass at `WIDTH=2`. tb_top now also checks that two buses never
+carry the same instruction.
+
 ## 2026-12-20: Commit WIDTH per cycle, with three group rules
 
 Context: Step 12, the first superscalar step, built back to front: commit
