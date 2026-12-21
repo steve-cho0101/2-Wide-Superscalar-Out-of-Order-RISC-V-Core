@@ -1,42 +1,22 @@
 // fetch.sv
-// Holds the PC, requests instructions from memory (or the I-cache, later),
-// predicts where each one goes next, and passes them to decode through a
-// small queue.
+// Holds the PC, requests instructions (one request in flight), predicts the
+// next PC, and passes instructions to decode through a small queue.
 //
-// Memory answers a variable number of cycles after a request (see mem_req_t in
-// core_pkg), so fetch keeps one request in flight and remembers its PC.
+// Packets: each answer has two words, the one asked for and the next. Fetch
+// keeps both (WIDTH = 2) unless the first is a branch or jump, or the second
+// is in the next 16-byte line. So a packet has at most one control
+// instruction, last, and the predictor is looked up once per packet.
 //
-// Packets. Each answer carries two words, the one asked for and the next
-// (imem_resp_t). With WIDTH = 2 fetch keeps both, a packet of two, unless the
-// first is a branch or jump or the second is in the next 16-byte line (the
-// I-cache reads one line). So a packet holds at most one control instruction,
-// and it is the packet's last: the history and the return stack change at
-// most once per cycle, the predictor is looked up once, and the packet's last
-// instruction alone chooses the next PC. With WIDTH = 1 a packet is one
-// instruction and the second word is ignored.
-//
-// Prediction. The next request goes out in the cycle a packet arrives, so
-// fetch looks at its last instruction itself (predecode) to choose it:
-//   conditional branch   taken or not from the predictor (bpred), target pc + imm
-//   jal                  always taken, target pc + imm
-//   return               (jalr, rs1 = x1/x5, rd not x1/x5) target from the return stack
+// Prediction, from the packet's last instruction (predecode):
+//   conditional branch   direction from bpred, target pc + imm
+//   jal                  taken, target pc + imm
+//   return               jalr, rs1 = x1/x5, rd not x1/x5: target from the RAS
 //   other jalr           target from the BTB if it has one, else pc + 4
 //   anything else        pc + 4
-// Calls (jal/jalr with rd = x1/x5) push pc + 4 on the return stack.
-// With PRED = PRED_NONE everything goes to pc + 4.
+// Calls (jal/jalr with rd = x1/x5) push pc + 4. PRED_NONE: always pc + 4.
 //
-// (pc here is that instruction's PC.) This needs no BTB for branch and jal targets, and the global history holds
-// exactly the conditional branches. It works because only one request is in
-// flight: with more, the next PC must be chosen before the instruction
-// arrives, from the PC alone (a BTB lookup).
-//
-// Global history (ghr): fetch shifts in each conditional branch's predicted
-// direction. Every instruction carries the history before it and the
-// return-stack pointer after it; a redirect restores both (core_top passes
-// the branch's history with its real outcome shifted in).
-//
-// When a branch turns out otherwise, the rest of the core undoes the wrong
-// path and redirect_valid restarts fetch at the correct PC.
+// Every instruction carries the global history before it and the RAS pointer
+// after it; a redirect restores both.
 
 module fetch
   import core_pkg::*;
@@ -168,11 +148,8 @@ module fetch
   );
 
   // ---- Request ------------------------------------------------------------------
-  // One request in flight; a new one may go in the cycle the previous answer
-  // arrives, and then it is for that packet's predicted next PC. Only request
-  // if the queue will have room for its answer, up to WIDTH instructions (the
-  // one in flight, counted as WIDTH, and everything queued count against it),
-  // and not while the PC is being changed.
+  // One request in flight; the next may go in the cycle an answer arrives.
+  // Only if the queue has room for a whole packet, counting the one in flight.
   always_comb begin
     deq = '0;
     for (int k = 0; k < WIDTH; k++)

@@ -1,20 +1,13 @@
 // soc_top.sv
-// The core plus its memory. Used by the simulation testbench.
+// The core plus its memory, for the simulation testbench.
 //
-// Without caches (CACHES = 0):
-//   core --imem--> mem_model instruction port
-//   core --dmem--> mem_model data port
-// With caches (CACHES = 1):
-//   core --imem--> icache --line--> line_mem instruction port
-//   core --dmem--> dcache --line--> line_mem data port
-// Either way the memory answers MEM_LAT cycles after a request, so the two
-// can be compared at the same memory speed. The memory is g_mem.u_mem in both
-// cases, with the same word array, so the testbench loads it the same way.
+//   CACHES = 0:  core --imem/dmem--> mem_model
+//   CACHES = 1:  core --imem--> icache --line--> line_mem
+//                core --dmem--> dcache --line--> line_mem
 //
-// Memory map (core_pkg):
-//   0x0000_0000 .. RAM_BYTES-1   RAM, code and data
-//   TOHOST_ADDR                  a store here ends the program; the stored
-//                                value is the exit code (0 = pass)
+// Memory answers MEM_LAT cycles after a request either way, and is g_mem.u_mem
+// in both, so the testbench loads it the same way. A store to TOHOST_ADDR ends
+// the program; the value stored is the exit code (0 = pass).
 
 module soc_top
   import core_pkg::*;

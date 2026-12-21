@@ -1,18 +1,12 @@
 // ras.sv
-// Return address stack. Fetch pushes pc + 4 for a call (jal/jalr with
-// rd = x1 or x5) and pops for a return (jalr with rs1 = x1 or x5, rd not a
-// link register); the top is the predicted return target.
+// Return address stack. Fetch pushes pc + 4 for a call (jal/jalr with rd =
+// x1/x5) and pops for a return (jalr with rs1 = x1/x5, rd not x1/x5). A jalr
+// that is both is treated as a call.
 //
-// Circular: a ninth nested call overwrites the oldest entry, and the
-// outermost returns then mispredict (they are only predictions).
-//
-// Recovery: every instruction carries the pointer as it was after its own
-// push or pop; a misprediction or flush restores it. Entries overwritten on
-// the wrong path are not restored (a wrong-path call after a wrong-path
-// return can replace a live entry); that costs a misprediction at worst.
-//
-// A jalr that is both a call and a return is treated as a call by fetch:
-// push only, target from the BTB.
+// Circular: a ninth nested call overwrites the oldest entry. Every
+// instruction carries the pointer after its push or pop, and a redirect
+// restores it; entries overwritten on the wrong path are not (that costs a
+// misprediction at worst).
 
 module ras
   import core_pkg::*;

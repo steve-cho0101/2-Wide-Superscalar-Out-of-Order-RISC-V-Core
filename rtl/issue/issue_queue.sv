@@ -1,15 +1,12 @@
 // issue_queue.sv
-// Unified issue queue. Holds renamed uops until both source operands are ready,
-// then sends each to its unit, oldest first, at most one per unit per cycle.
-// With WIDTH > 1 there are WIDTH ALUs and WIDTH CDBs: an ALU uop's ALU is
-// fixed by core_pkg::unit_of, so each unit has its own select tree, and every
-// entry watches every bus.
-// Entries hold register numbers, not values: the register file is read after issue.
+// Unified issue queue. Holds renamed uops until their sources are ready, then
+// sends each to its unit, oldest first, at most one per unit per cycle. Each
+// unit has its own select tree (an ALU uop's ALU is fixed by unit_of), and
+// every entry watches every CDB. Entries hold register numbers, not values.
 //
-// Select: for each unit, the oldest ready entry (age = ROB index minus the
-// ROB head), found as a tree in log2(IQ_DEPTH) rounds; the chain over the
-// entries it replaced was most of the core's critical path (see the design
-// log). A store issues once both its address and its data are ready.
+// Select: per unit, the oldest ready entry (age = ROB index minus the ROB
+// head), as a tree in log2(IQ_DEPTH) rounds. A store issues once both its
+// address and data are ready.
 
 module issue_queue
   import core_pkg::*;
@@ -92,15 +89,8 @@ module issue_queue
   end
 
   // ---- Select: oldest ready entry for each unit ---------------------------------------
-  // Age is the ROB index minus the ROB head, in ROB_W bits, so it wraps like the ROB:
-  // with the head at 28, ROB index 1 has age 5 and is younger than index 30 (age 2).
-  //
-  // A tournament: entries 0 and 1, 2 and 3, ... meet in pairs, and the older of
-  // the ready ones goes on; then the winners meet in pairs, and so on, for
-  // log2(IQ_DEPTH) rounds. Every match in a round happens side by side, so the
-  // depth is 4 compare-and-mux steps for 16 entries, where walking the entries
-  // one after another took 16. Ages in flight are all different (different ROB
-  // indices), so the winner is the same as the chain's.
+  // Age = ROB index minus ROB head (wraps like the ROB). A tournament: entries
+  // meet in pairs and the older ready one goes on, for log2(IQ_DEPTH) rounds.
   logic            t_v   [IQ_W+1][IQ_DEPTH];     // round r, match n: a ready entry won
   rob_idx_t        t_age [IQ_W+1][IQ_DEPTH];     // ... its age
   logic [IQ_W-1:0] t_idx [IQ_W+1][IQ_DEPTH];     // ... and which entry it is

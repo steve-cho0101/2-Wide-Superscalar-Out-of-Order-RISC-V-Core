@@ -1,23 +1,20 @@
 // mul.sv
-// Pipelined multiplier: mul, mulh, mulhsu, mulhu (funct3 selects).
-// Three stages, so a result asks for the CDB three cycles after the multiplier
-// takes it, and a new multiply can start every cycle.
+// Pipelined multiplier: mul, mulh, mulhsu, mulhu. Three stages, one new
+// multiply per cycle:
 //
-//   stage 1: register the operands, extended to 33 bits (sign or zero, per variant)
+//   stage 1: register the operands, extended to 33 bits (sign or zero)
 //   stage 2: 33 x 33 -> 66-bit signed product
-//   stage 3: pick the low or high 32 bits; this is the output register
+//   stage 3: pick the low or high 32 bits (the output register)
 //
-// Extending each operand by one bit makes every variant one signed multiply:
-// an unsigned operand gets a 0 on top, so it stays positive.
+// The extra bit makes every variant one signed multiply.
 //
 //   funct3  op       rs1       rs2       result
-//   000     mul      either    either    product[31:0]  (the same for any signedness)
+//   000     mul      either    either    product[31:0]
 //   001     mulh     signed    signed    product[63:32]
 //   010     mulhsu   signed    unsigned  product[63:32]
 //   011     mulhu    unsigned  unsigned  product[63:32]
 //
-// The whole pipeline stops while the last stage holds a result the CDB has
-// not taken (out_ready low), so nothing is overwritten.
+// The pipeline stops while its result waits for the CDB.
 
 module mul
   import core_pkg::*;

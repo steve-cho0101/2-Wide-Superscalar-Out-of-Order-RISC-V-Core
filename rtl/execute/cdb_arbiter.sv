@@ -1,10 +1,7 @@
 // cdb_arbiter.sv
-// Picks up to NUM_CDB units' results per cycle for the common data buses.
-//
-// Policy: round robin. The search starts just after the unit granted last;
-// the first NUM_CDB requesters found win, the first on bus 0, the next on
-// bus 1, and so on. The last of them goes to the back of the line, so a
-// waiting result gets a bus within N cycles. Why: docs/design-log.md.
+// Picks up to NUM_CDB results per cycle for the common data buses, round
+// robin: the search starts just after the last unit granted, and the first
+// NUM_CDB requesters win (the first on bus 0). No unit waits more than N cycles.
 
 module cdb_arbiter
   import core_pkg::*;

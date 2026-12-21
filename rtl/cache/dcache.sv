@@ -1,48 +1,23 @@
 // dcache.sv
 // Data cache: direct-mapped, non-blocking, write-back, write-allocate.
+// Toward the LSQ: words, an id on each read, answers in any order. Toward
+// memory: whole lines, in order.
 //
-// Toward the core (the LSQ) it has the same word interface as memory, with an
-// id on each read; answers may come back in any order. Toward main memory it
-// moves whole lines, in order.
+//   hit:          a read answers the next cycle; a write makes the line dirty
+//   miss:         the line gets an MSHR and its read is sent. Meanwhile hits
+//                 are served, a miss to another line takes another MSHR, and
+//                 an access to a line already missing joins its MSHR (a read
+//                 waits there, a write's bytes are merged at the fill)
+//   line arrives: installed with the merged bytes; waiting reads are
+//                 answered one per cycle through the answer queue
+//   uncached:     outside the RAM (TOHOST): a read answers 0, a write is dropped
 //
-//   hit:          a read answers the next cycle (if no other answer is queued
-//                 ahead of it); a write goes into the line, which becomes dirty
-//   miss:         the line gets an MSHR (miss status holding register) and its
-//                 read is sent. The cache keeps taking requests meanwhile:
-//                   - hits are served as usual (hit under miss)
-//                   - a miss to another line gets another MSHR (miss under miss)
-//                   - a miss to a line already missing joins its MSHR: a read
-//                     waits there (up to MSHR_TARGETS of them), a write's bytes
-//                     are kept there and merged when the line arrives
-//   line arrives: the line, with the bytes written meanwhile, goes into the
-//                 cache; every read waiting on it is answered, one per cycle
-//                 through the answer queue
-//   uncached:     addresses outside the RAM (TOHOST): a read answers 0, a
-//                 write is dropped (soc_top sees it on the core side)
+// The victim is written back (if dirty) and invalidated when the MSHR is
+// allocated; its write-back goes to memory before the new line's read.
 //
-// The line being replaced is written back (if dirty) and invalidated when the
-// MSHR is allocated, not when the new line arrives. Its write-back and the new
-// line's read go into one queue toward memory, in that order, so a later miss
-// to the old line reads it after it has been written back.
-//
-// req_ready depends on the request. It is low when:
-//   - the request needs a new MSHR and none is free, or its index already has
-//     an MSHR for another line (both would land in the same place)
-//   - it is a read joining an MSHR that already has MSHR_TARGETS reads waiting
-//   - a line arrives this cycle (it is being installed)
-//
-// Reads waiting on a missing line get the line as it is when it arrives, with
-// every write accepted before then, including writes accepted after the read.
-// The LSQ never lets that matter: a store reaches the cache only after it has
-// committed, so a younger load cannot be waiting; and a load that read past an
-// older store to the same bytes is flushed anyway (load_violation).
-//
-// The answer queue has 2^MEM_ID_W entries and never overflows: a requester
-// keeps the ids of its reads in flight distinct, so no more than that many
-// reads wait for an answer at once.
-//
-// With MSHRS = 1 the cache handles one miss at a time but still serves hits
-// meanwhile: about what a blocking cache does, for comparison.
+// req_ready is low when a miss finds no free MSHR or its index already has
+// one, when a read's MSHR already has MSHR_TARGETS waiting, and in a fill
+// cycle.
 
 module dcache
   import core_pkg::*;

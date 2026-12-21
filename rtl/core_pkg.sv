@@ -1,7 +1,5 @@
 // core_pkg.sv
-// Parameters and types shared by every block of the core.
-// The sizes here are starting points; see docs/spec.md for the reasoning and
-// record any change in docs/design-log.md.
+// Parameters and types shared by every block of the core (sizes: docs/spec.md).
 
 package core_pkg;
 
@@ -65,9 +63,7 @@ package core_pkg;
   } fu_t;
   localparam int NUM_FUS = 4;
 
-  // Execution units: unit f < NUM_FUS is the unit of fu_t f (unit 0 is ALU 0);
-  // with WIDTH > 1, units NUM_FUS .. NUM_FUS + WIDTH - 2 are ALUs 1 .. WIDTH - 1.
-  // See unit_of below for which ALU a uop goes to.
+  // Units: 0..NUM_FUS-1 as fu_t (unit 0 is ALU 0), then ALUs 1..WIDTH-1.
   function automatic int num_units(int width);
     return NUM_FUS + width - 1;
   endfunction
@@ -84,9 +80,7 @@ package core_pkg;
   // Pipeline payloads
   // ---------------------------------------------------------------------------
 
-  // Fetch -> decode
-  // ghr and ras_ptr travel with every instruction so that a misprediction or a
-  // flush can put fetch's history and return stack back as they were there.
+  // Fetch -> decode (ghr and ras_ptr travel along, to restore on a redirect)
   typedef struct packed {
     word_t    pc;
     word_t    insn;
@@ -159,19 +153,14 @@ package core_pkg;
     return rob_idx_t'(a - head) > rob_idx_t'(b - head);
   endfunction
 
-  // Does this cycle's branch resolution kill the uop at ROB index idx?
-  // It does if the branch mispredicted and the uop is younger: it was fetched
-  // down the wrong path. Every block drops such uops in that same cycle, so
-  // nothing from the wrong path is left the cycle after.
+  // Does this cycle's misprediction kill the uop at ROB index idx (younger
+  // than the branch, so on the wrong path)?
   function automatic logic br_kills(br_resolve_t br, rob_idx_t head, rob_idx_t idx);
     return br.valid && br.mispredict && younger(idx, br.rob_idx, head);
   endfunction
 
-  // The unit a uop issues to. ALU uops are spread over the WIDTH ALUs by ROB
-  // index (consecutive instructions go to different ALUs), except branches and
-  // jumps, which all go to ALU 0: one branch resolves per cycle, as before.
-  // Fixed when the uop is dispatched (its ROB index does not change), so each
-  // ALU has its own select in the issue queue.
+  // The unit a uop issues to. ALU uops go to ALU rob_idx % width, except
+  // branches and jumps, which all go to ALU 0 (one resolves per cycle).
   function automatic int unit_of(uop_t u, int width);
     int k;
     if (u.d.fu != FU_ALU) return int'(u.d.fu);
@@ -183,16 +172,9 @@ package core_pkg;
   // ---------------------------------------------------------------------------
   // Memory interface (core <-> caches <-> memory)
   //
-  // A request is accepted on a cycle where req.valid && req_ready. Every read
-  // gets exactly one response, resp.valid with the data, some cycles later,
-  // carrying the id the read was sent with. Responses may come back in any
-  // order (the non-blocking D-cache answers a hit while an older miss waits);
-  // the requester matches them by id. Writes get no response. The number of
-  // cycles is not fixed: it is MEM_LATENCY without caches, and depends on hit
-  // or miss with them. req_ready may depend on the request itself.
-  //
-  // The LSQ uses the load-queue slot as the id; fetch has one request in
-  // flight and sends 0.
+  // A request is accepted when req.valid && req_ready. Every read gets one
+  // response some cycles later, with the read's id; responses may come in any
+  // order. Writes get none. The LSQ's id is the load-queue slot; fetch sends 0.
   // ---------------------------------------------------------------------------
   localparam int MEM_ID_W = LQ_W;
   typedef logic [MEM_ID_W-1:0] mem_id_t;
@@ -212,10 +194,8 @@ package core_pkg;
     mem_id_t id;           // the read's id
   } mem_resp_t;
 
-  // The instruction port answers with two words: rdata[0] is the word asked
-  // for, rdata[1] the one after it. rdata[1] is meaningful only inside the
-  // same 16-byte line (the I-cache answers 0 past the line's end); fetch only
-  // uses it there, and only when WIDTH > 1.
+  // The instruction port answers with two words: the one asked for and the
+  // next (0 past the end of a 16-byte line).
   typedef struct packed {
     logic        valid;
     word_t [1:0] rdata;
@@ -225,10 +205,7 @@ package core_pkg;
   // ---------------------------------------------------------------------------
   // Caches and the memory behind them (CACHES = 1 in soc_top)
   //
-  // The caches talk to main memory a line at a time, with the same handshake:
-  // a request is accepted when valid && req_ready, a read gets one response
-  // (the whole line) some cycles later, a write (a dirty line going back) gets
-  // none. Addresses are line-aligned.
+  // The caches talk to memory a line at a time, with the same handshake.
   // ---------------------------------------------------------------------------
   localparam int LINE_BYTES   = 16;                     // 4 words per line
   localparam int LINE_WORDS   = LINE_BYTES / 4;

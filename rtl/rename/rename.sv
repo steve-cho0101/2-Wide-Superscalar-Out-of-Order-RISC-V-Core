@@ -1,34 +1,23 @@
 // rename.sv
-// Maps architectural registers to physical registers, allocates a new
-// physical destination, and takes a checkpoint at every branch and jump so a
-// misprediction can be undone in one cycle.
+// Register renaming: the RAT, the busy table, the free list, and NUM_CKPTS
+// checkpoints so a misprediction is undone in one cycle.
 //
-// Contains: the register alias table (RAT), a busy table (which physical
-// registers do not have their value yet), the free list, and NUM_CKPTS
-// checkpoints of the RAT.
+// Every branch and jump takes a checkpoint (the RAT after it, and the
+// free-list head) and remembers its ROB index:
+//   - correct prediction: the checkpoint is freed
+//   - misprediction: the RAT is restored from it; it and every younger
+//     checkpoint are freed
+//   - flush: the RAT comes from the retirement RAT; all checkpoints are freed
+// A branch with no free checkpoint waits. The busy table is not restored:
+// wrong-path registers are set busy again when next handed out.
 //
-// Checkpoints: every branch, jal and jalr takes one as it is renamed. It holds
-// the RAT as it is after that instruction (a jump's own rd mapping is kept),
-// and the free-list head (kept in the free list). It also remembers the
-// branch's ROB index, so checkpoints can be ordered by age.
-//   - correct prediction: the branch's checkpoint is freed
-//   - misprediction: the RAT is copied back from it; it and every checkpoint of
-//     a younger branch are freed (those branches were on the wrong path)
-//   - flush: the RAT comes from the retirement RAT; every checkpoint is freed
-// A branch with no free checkpoint waits in rename.
-//
-// The busy table is not restored: registers handed out on the wrong path go
-// back to the free list and are set busy again when handed out next time.
-//
-// Up to WIDTH instructions per cycle (a rename group), oldest in slot 0. Slot
-// k goes only if slot k-1 does, and:
-//   - its sources and prd_old come from the RAT, or from the youngest older
-//     slot in the group that writes that register (then not ready: that
-//     result cannot be on a bus yet)
-//   - the k-th writer of the group gets the k-th free register
-//   - a branch or jump ends the group: nothing after it goes in that cycle, so
-//     its checkpoint is the RAT after the whole group, never after a younger
-//     instruction (and a group takes at most one checkpoint)
+// Up to WIDTH instructions per cycle, slot 0 oldest; slot k goes only if slot
+// k-1 does:
+//   - a source or prd_old written by an older slot takes that slot's prd
+//     (and is not ready)
+//   - the k-th writer gets the k-th free register
+//   - a branch or jump ends the group, so its checkpoint is the RAT after the
+//     whole group
 
 module rename
   import core_pkg::*;
@@ -138,16 +127,9 @@ module rename
   );
 
   // ---- Handshake and lookup -------------------------------------------------------
-  // Rename is combinational: the group passes straight through to dispatch.
-  // State (free list, RAT, busy bits) changes only on fire, so a stalled
-  // instruction is not renamed twice.
-  //
-  // Sources read the RAT as it is now; the RAT changes only at the clock edge,
-  // so `add x3, x3, x3` reads x3's old register, as it must. Within a group, a
-  // source written by an older slot reads that slot's new register instead.
-  //
-  // Two blocks: out_valid must not depend on out_ready (dispatch computes
-  // out_ready from out_valid), and one block for both would look like a loop.
+  // Combinational; state changes only on fire, so a stalled instruction is
+  // not renamed twice. Two blocks, because out_valid must not depend on
+  // out_ready (one block would look like a loop to Verilator).
   always_comb begin
     int  wb;                      // writers in older slots: this slot's free register
     logic ctrl_before, prev_valid;
@@ -177,9 +159,8 @@ module rename
       out[k].prd     = in[k].writes_rd ? fl_alloc_preg[wb] : '0;
       out[k].ckpt_id = ckpt_new;                       // meaningful for branches and jumps
 
-      // Ready if unused, already computed, or arriving on a bus this cycle.
-      // Without that last case the uop would wait for a wakeup that has already
-      // happened, and hang. From an older slot of the group: not computed yet.
+      // Ready if unused, already computed, or on a bus this cycle (else it
+      // would miss its wakeup). From an older slot of the group: not ready.
       out[k].prs1_ready = !in[k].uses_rs1 || (!from1 && (!busy[out[k].prs1] || on_cdb(out[k].prs1)));
       out[k].prs2_ready = !in[k].uses_rs2 || (!from2 && (!busy[out[k].prs2] || on_cdb(out[k].prs2)));
 
@@ -226,10 +207,7 @@ module rename
         if (commit_free_valid[k]) rrat[commit_rd[k]] <= commit_prd[k];
 
       if (flush) begin
-        // Back to the committed state. (Nothing commits in a flush cycle.)
-        // Clearing busy is not strictly needed: the only busy registers belong
-        // to flushed instructions, go back to the free list, and are set busy
-        // again when handed out. It keeps the table simple to reason about.
+        // Back to the committed state (nothing commits in a flush cycle).
         for (int i = 0; i < NUM_AREGS; i++) rat[i]  <= rrat[i];
         for (int i = 0; i < NUM_PREGS; i++) busy[i] <= 1'b0;
         for (int c = 0; c < NUM_CKPTS; c++) ckpt_valid[c] <= 1'b0;

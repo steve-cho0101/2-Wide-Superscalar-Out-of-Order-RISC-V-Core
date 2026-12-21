@@ -1,23 +1,10 @@
 // perf_counters.sv
-// Performance counters: where the cycles go.
-//
-// Every cycle is counted WIDTH times from the point of view of commit (one per
-// commit slot: did an instruction commit there, and if not, why not) and WIDTH
-// times from the point of view of dispatch (one per dispatch slot: did an
-// instruction go into the ROB there, and if not, why not). The first says
-// which instructions are slow; the second, which resource ran out first. Each
-// side adds up to WIDTH x cycles.
-//
-// In both, the slots that went count as such; the rest all count under the
-// reason the first of them did not go (an instruction held up holds up every
-// slot after it).
-//
-// Dispatch reasons are taken in pipeline order, from the back: a slot whose
-// instruction finds the ROB full and the issue queue also full counts as ROB
-// full.
-//
-// The counters are 32 bits and simply wrap. tb_top reads them through the
-// hierarchy; nothing in the core uses them (no CSRs yet).
+// Where the cycles go. Each cycle has WIDTH commit slots (did an instruction
+// commit, and if not, what the ROB head waits for) and WIDTH dispatch slots
+// (did one enter the ROB, and if not, which resource ran out). Slots that go
+// count as such; the rest count under the reason the first of them did not.
+// Each side adds up to WIDTH x cycles. Dispatch reasons are taken from the
+// back of the pipeline first (ROB full before issue queue full).
 
 module perf_counters
   import core_pkg::*;

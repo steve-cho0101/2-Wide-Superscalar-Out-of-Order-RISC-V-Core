@@ -7,34 +7,15 @@
 //                                    |
 //                                 commit -> free list, store queue, commit trace
 //
-// WIDTH: instructions fetched, decoded, renamed, dispatched and committed per
-// cycle, ALUs and CDBs (see docs/spec.md, Superscalar). 2 is the default; with
-// WIDTH = 1 the core is the same, cycle for cycle, as the scalar core before
-// the parameter existed.
-//
-// Dispatch slots are in program order, slot 0 oldest, and go as a prefix:
-// slot k goes only if slot k-1 does and the ROB, issue queue and (for a load
-// or store) LSQ have room for slots 0..k.
+// WIDTH (default 2): instructions per cycle through the in-order stages, and
+// the number of ALUs and CDBs. WIDTH = 1 is the scalar core, cycle for cycle.
 //
 // Units: 0..3 are ALU 0, MUL, DIV, LSU (fu_t); 4.. are ALUs 1..WIDTH-1.
-// Branches and jumps go to ALU 0 only (core_pkg::unit_of), so br comes from
-// there; the other ALUs only drop their wrong-path work.
+// Branches go to ALU 0 only, so br has one source.
 //
-// Misprediction: fetch goes on at pc + 4 past every branch. When the ALU finds
-// a branch went the other way (br.mispredict), in that same cycle every block
-// drops the uops younger than it (core_pkg::br_kills, by ROB index), rename
-// restores the RAT from the branch's checkpoint, and fetch restarts at the
-// correct PC. Nothing is dispatched in that cycle: it would be wrong-path.
-//
-// Flush: a load that read a stale value (an older store to the same bytes got
-// its address after the load bypassed it) is marked violated in the LSQ. When
-// it reaches the ROB head it does not commit, and the ROB raises flush: every
-// block drops everything not
-// committed, rename goes back to the committed mapping, and fetch restarts at
-// the load.
-//
-// Dispatch is the glue below: a renamed uop leaves rename only when the ROB,
-// the issue queue and (for loads and stores) the LSQ can all take it.
+// Dispatch slots go in order as a prefix: slot k goes only if slot k-1 does
+// and the ROB, issue queue and (for a load or store) LSQ have room for 0..k.
+// Nothing dispatches in a misprediction or flush cycle.
 
 module core_top
   import core_pkg::*;
@@ -242,10 +223,7 @@ module core_top
   );
 
   // ---------------------------------------------------------------------------
-  // Dispatch
-  // ecall / ebreak (is_halt) and illegal instructions get no special handling:
-  // they go to an ALU as no-ops. Programs end with a store to TOHOST instead;
-  // exceptions are not implemented.
+  // Dispatch (ecall, ebreak and illegal instructions go to an ALU as no-ops)
   // ---------------------------------------------------------------------------
   // Slot k gets the k-th free ROB entry, and the next load or store queue slot
   // after those the loads and stores in slots 0..k-1 take.

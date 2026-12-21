@@ -1,11 +1,7 @@
 // free_list.sv
-// FIFO of free physical registers. Starts holding registers NUM_AREGS..NUM_PREGS-1
-// (registers 0..31 hold the initial architectural state).
-//
-// Up to WIDTH registers are handed out per cycle (one per renamed instruction
-// that writes rd: alloc_preg[j] is the j-th), and up to WIDTH come back (one
-// per committing instruction that writes rd), at the tail in program order.
-//
+// FIFO of free physical registers, starting with NUM_AREGS..NUM_PREGS-1.
+// Up to WIDTH are handed out per cycle (alloc_preg[j] to the j-th writer) and
+// up to WIDTH come back at commit, at the tail in program order.
 
 module free_list
   import core_pkg::*;
@@ -90,20 +86,15 @@ module free_list
         if (commit_pop[k]) c = c + 1'b1;
       cmt_head <= c;
 
-      // Allocate (rename), restore (misprediction) or flush. A flush or restore
-      // wins: whatever is being renamed in that cycle is on the wrong path.
-      // The registers between cmt_head and head are still in their slots: free
-      // plus in-flight registers always number DEPTH, so the tail is exactly one
-      // lap ahead of cmt_head and only overwrites the slots of the instructions
-      // committing in that same cycle.
+      // Allocate, restore (misprediction) or flush; a restore or flush wins.
+      // The tail is exactly one lap ahead of cmt_head, so it never overwrites
+      // a slot a restore or flush brings back.
       if (flush) head <= cmt_head;
       else if (ckpt_restore) head <= saved_head[ckpt_restore_id];
       else head <= head + n_take;
 
-      // Checkpoint: the head after this cycle's allocations, because a jalr
-      // that takes a checkpoint also allocates its own prd, and that one is
-      // kept; a branch ends its rename group, so every other allocation of the
-      // cycle is older than it and is kept too.
+      // Checkpoint: the head after this cycle's allocations (a jalr's own prd
+      // is kept, and a branch ends its group, so the rest are older).
       if (ckpt_save) saved_head[ckpt_save_id] <= head + n_take;
     end
   end

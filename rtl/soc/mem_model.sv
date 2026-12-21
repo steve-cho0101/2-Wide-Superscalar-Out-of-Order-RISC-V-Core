@@ -1,17 +1,9 @@
 // mem_model.sv
-// Main memory for simulation: RAM_BYTES of storage with an instruction port
-// and a data port, using the request/response interface in core_pkg.
-//
-// Each port accepts one request per cycle (req_ready is always 1) and returns
-// read data LATENCY cycles later, in order, with the read's id. The
-// instruction port returns two words, the one asked for and the next
-// (core_pkg::imem_resp_t). With LATENCY = 1 it behaves like a
-// plain synchronous RAM. Raise LATENCY to model slow DRAM, which is what makes
-// the caches and out-of-order execution matter.
-//
-// Reads and writes happen at the moment the request is accepted, so requests
-// on the data port see each other in order. Addresses outside the RAM read as
-// 0 and ignore writes (soc_top handles TOHOST_ADDR).
+// Main memory for simulation, without caches: RAM_BYTES with an instruction
+// port (two words per answer) and a data port. Each port takes a request
+// every cycle and answers reads LATENCY cycles later, in order, with the
+// read's id. Reads and writes happen when the request is accepted. Outside
+// the RAM: reads are 0, writes are ignored (soc_top handles TOHOST_ADDR).
 
 module mem_model
   import core_pkg::*;

@@ -1,19 +1,13 @@
 // icache.sv
-// Instruction cache: direct-mapped, blocking, read-only.
-//
-// Toward fetch it has the same interface as memory, so fetch does not know it
-// is there: a word request, answered with that word and the next one in the
-// line (0 past the line's end; core_pkg::imem_resp_t). Toward main memory it
+// Instruction cache: direct-mapped, blocking, read-only. Toward fetch it looks
+// like memory (two words per answer, 0 past the line's end); toward memory it
 // reads whole lines.
 //
-//   hit:   the two words come back the next cycle, so fetch (one request in
-//          flight) gets one packet, up to two instructions, per cycle
-//   miss:  req_ready goes low, the line is read, then the two words come
-//          back and req_ready goes high again
+//   hit:   the two words come back the next cycle
+//   miss:  req_ready goes low until the line is read and the words come back
 //   outside the RAM: answers 0 the next cycle
 //
-// Nothing writes code, so the I-cache never has to be told about stores
-// (no self-modifying code; fence.i is not supported).
+// Nothing writes code (no fence.i), so the I-cache ignores stores.
 
 module icache
   import core_pkg::*;

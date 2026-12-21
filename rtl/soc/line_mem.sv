@@ -1,15 +1,8 @@
 // line_mem.sv
 // Main memory behind the caches: like mem_model, but a request moves a whole
-// line (LINE_BYTES). An instruction port (reads only, for the I-cache) and a
-// data port (line reads and writes, for the D-cache).
-//
-// Each port accepts one request per cycle (req_ready is always 1; the caches
-// do not rely on it) and returns a read LATENCY cycles later, in order. Reads
-// and writes happen when the request is accepted. Addresses outside the RAM
-// read as 0 and ignore writes.
-//
-// Storage is one 32-bit word per entry, as in mem_model, so the testbench
-// loads a program into either with the same $readmemh.
+// line. An instruction port (reads) and a data port (reads and writes), each
+// answering reads LATENCY cycles later, in order. One 32-bit word per entry,
+// as in mem_model, so the testbench loads either the same way.
 
 module line_mem
   import core_pkg::*;

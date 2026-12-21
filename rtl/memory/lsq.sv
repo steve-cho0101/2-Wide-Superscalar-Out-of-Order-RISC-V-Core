@@ -1,51 +1,28 @@
 // lsq.sv
-// Load queue and store queue with speculative load bypassing.
+// Load queue and store queue, with speculative load bypassing.
 //
-// Both are circular buffers in program order (with a lap bit, like the ROB).
+// Both are circular buffers in program order (lap bit, like the ROB). The
+// store queue has three pointers:
 //
-//   Store queue: three pointers
+//     sq_head          sq_cmt               sq_tl
+//        | committed,     | not committed:     |
+//        | not in memory  | may be flushed     |
 //
-//     sq_head          sq_cmt                     sq_tl
-//        | completed     | finished / waiting        |
-//        | (committed,   | (not committed: may       |
-//        |  not yet in   |  still be flushed)        |
-//        |  memory)      |                           |
+// Committing a store only moves sq_cmt, so commit never waits for memory;
+// completed stores drain from sq_head when the port is free.
 //
-//     Committing a store only moves sq_cmt, so commit never waits for memory.
-//     Completed stores drain to memory from sq_head when the port is free.
+// A load goes as soon as it has its address, checking every older store:
+//   - youngest match covering all its bytes -> forward that store's data
+//   - match covering only some               -> wait until that store is in memory
+//   - none                                   -> read memory
+// Older stores with unknown addresses are skipped, and the load records which.
 //
-//   Load queue: every load from dispatch until it commits. Once it has its
-//   value it is the "finished load buffer": it stays so that older stores can
-//   still check it.
+// When a store commits, a finished load that skipped it and overlaps it is
+// marked violated; the ROB flushes from it when it reaches the head.
 //
-// A load goes as soon as it has its address. It checks every older store
-// (finished and completed):
-//   - youngest match that covers its bytes  -> forward that store's data
-//   - match that covers only some bytes      -> wait until that store is in memory
-//   - otherwise                              -> read memory
-// Older stores whose address is not known yet are skipped (speculative load
-// bypassing), and the load remembers which ones it skipped.
-//
-// When a store completes (commits), it checks the finished loads: a load that
-// skipped this store and reads any byte it writes has a stale value. It is
-// marked violated. When it reaches the ROB head it does not commit: the ROB
-// flushes everything and fetch restarts at the load (load_violation, flush).
-// Up to WIDTH loads commit per cycle, and at most one store; the ROB keeps a
-// load from committing in the same cycle as an older store, so it always sees
-// the violation that store's check sets.
-//
-// A mispredicted branch drops the loads and stores younger than it. Both
-// queues are in program order, so those form the end of each queue: the tails
-// move back to the first one. (A surviving load only ever skipped older stores,
-// so none of its skipped bits name a dropped store.)
-//
-// Several loads can wait for memory at once. Each read carries its load-queue
-// slot as its id, and the answer (in any order) goes to that slot. A slot is
-// not handed out again while its read is outstanding (rd_out), so an answer
-// always belongs to the load that sent it, or to nobody: a load dropped by a
-// flush or a misprediction leaves its slot outside the queue, and what the
-// answer writes there is overwritten at the next dispatch. Dispatch of a load
-// into such a slot waits for the answer.
+// Loads read memory several at a time, with their slot as the id. A slot is
+// not reused until its read has answered (rd_out), so a late answer for a
+// dropped load lands in a free slot and is overwritten at dispatch.
 
 module lsq
   import core_pkg::*;

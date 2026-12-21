@@ -1,45 +1,26 @@
 // bpred.sv
-// Branch predictor: the direction of conditional branches, and the targets
-// of jalr jumps. Fetch computes every other target from the instruction
-// itself, and takes return targets from the return address stack (ras.sv).
+// Branch predictor: the direction of conditional branches, and jalr targets
+// (BTB). Fetch computes the other targets itself, and returns come from the RAS.
 //
-// PRED selects the direction predictor (see core_pkg):
+//   PRED_BIMODAL  BHT_ENTRIES 2-bit counters indexed by PC
+//   PRED_TAGE     the bimodal table as the base, plus TAGE_TABLES tagged tables
+//                 indexed by the PC hashed with the last 4, 8, 16 or 32 branch
+//                 directions. Each entry: a tag, a 3-bit counter, a 2-bit
+//                 useful count. The longest-history match predicts (provider);
+//                 the next match down, or the base, is the alternate.
 //
-//   PRED_BIMODAL  a table of BHT_ENTRIES 2-bit counters indexed by PC: taken
-//                 if the counter is 2 or 3. Learns each branch's usual way.
+// Training is at commit, in order, committed branches only; TAGE re-reads its
+// tables then. For a conditional branch:
+//   - the provider's counter moves toward the outcome
+//   - if provider and alternate disagreed, the provider's useful count goes
+//     up if it was right, down if not
+//   - on a misprediction, allocate in the first longer table with useful = 0
+//     (else lower their useful counts)
+//   - every 2048 branches, all useful counts are halved
+// For a jalr, the BTB gets the target.
 //
-//   PRED_TAGE     the bimodal table as the base, plus TAGE_TABLES tagged
-//                 tables. Table i is indexed by the PC hashed with the last
-//                 4, 8, 16 or 32 branch directions (global history), and each
-//                 entry has a tag (to tell whose it is), a 3-bit counter and
-//                 a 2-bit "useful" count. The table with the longest history
-//                 whose tag matches gives the prediction (the provider); the
-//                 next one down that matches, or the base, is the alternate.
-//                 This learns branches whose direction depends on the
-//                 branches before them: loop exits, alternating patterns,
-//                 correlated ifs.
-//
-// Training happens at commit, in program order and only for committed
-// branches, from the instruction's PC and the history it was predicted with.
-// TAGE re-reads its tables then instead of carrying what it read at fetch;
-// an entry may have changed in between, which only affects the training.
-//
-//   conditional branch:
-//     - the provider's counter moves toward the outcome (the base's, if no
-//       tagged table matched)
-//     - if the provider and the alternate disagreed, the provider's useful
-//       count goes up if it was right, down if not
-//     - if the prediction was wrong and a longer-history table exists: take an
-//       entry in the first longer table whose entry has useful = 0 (tag, weak
-//       counter in the outcome's direction); if none, lower all their useful counts
-//     - every 2048 branches, every useful count is halved, so old entries
-//       can be replaced
-//   jalr: the BTB entry for its PC gets the target
-//
-// The histories are folded (XORed down) to the index and tag widths straight
-// from the full history each time. Hardware would keep the folded values in
-// registers updated one bit per branch, and restore them on a misprediction;
-// in simulation the full history is enough.
+// Folded histories are recomputed from the full history each time (hardware
+// would keep them in registers).
 
 module bpred
   import core_pkg::*;

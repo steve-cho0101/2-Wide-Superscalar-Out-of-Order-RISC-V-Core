@@ -1,11 +1,7 @@
 // prf.sv
-// Physical register file: NUM_PREGS x 32 bits, written from the CDBs (one
-// write port per bus).
-// Physical register 0 is always zero (x0 maps to it).
-//
-// A read of a register a CDB is writing this cycle returns the CDB value
-// (bypass), so a uop woken by a broadcast can issue in that same cycle. Two
-// buses never name the same register in a cycle.
+// Physical register file: NUM_PREGS x 32 bits, one write port per CDB.
+// Register 0 is always zero. A read of a register a CDB writes this cycle
+// returns the CDB value (bypass), so a uop can issue the cycle it wakes up.
 
 module prf
   import core_pkg::*;

@@ -94,9 +94,7 @@ module alu
 
   assign in_ready = !res_valid_q || out_ready;   // empty, or emptying this cycle
   assign accept   = in_valid && in_ready;
-  // A uop arriving as a branch mispredicts is dropped if it is younger, and so
-  // is a younger result waiting for a bus (only possible in ALUs 1..: in ALU 0
-  // the result register then holds the branch that resolved, or something older).
+  // Drop younger work when a branch mispredicts (see the header).
   logic kill_q;
   assign keep_in  = accept && !br_kills(br_in, rob_head, uop.rob_idx);
   assign kill_q   = res_valid_q && br_kills(br_in, rob_head, res_q.rob_idx);

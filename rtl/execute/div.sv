@@ -1,25 +1,19 @@
 // div.sv
-// Iterative divider: div, divu, rem, remu. One operation at a time.
-//
-// Radix-2 restoring division on the magnitudes, one quotient bit per cycle:
+// Iterative divider: div, divu, rem, remu, one at a time. Radix-2 restoring
+// division on the magnitudes, one quotient bit per cycle:
 //
 //   rem = 0, quo = |dividend|
 //   32 times:  shift {rem, quo} left by one
-//              if rem >= |divisor|: rem -= |divisor|, set the new low bit of quo
-//   then fix the signs: quotient negative if the operands' signs differ,
-//   remainder takes the dividend's sign
+//              if rem >= |divisor|: rem -= |divisor|, set quo's new low bit
+//   then fix the signs: quotient negative if the signs differ, remainder takes
+//   the dividend's sign
 //
-// The result asks for the CDB 33 cycles after the divider takes the operation:
-// 32 steps, the last of which writes the result register. Only one is in
-// flight; in_ready is high when idle, or when the finished result is leaving
-// this cycle.
+// The result asks for the CDB 33 cycles after the divider takes the operation.
 //
-// RISC-V corner cases fall out of the algorithm (no exceptions):
-//   divide by zero:  every step subtracts 0, so quo = all ones (-1, or 2^32 - 1
-//                    unsigned) and rem = dividend. The quotient's sign fix is
-//                    skipped, so a negative dividend still gives -1.
-//   -2^31 / -1:      |-2^31| = 2^31 fits as an unsigned magnitude; 2^31 / 1 =
-//                    2^31, negated back to -2^31 (0x80000000), rem 0.
+// RISC-V corner cases fall out of the algorithm:
+//   divide by zero:  quo = all ones, rem = dividend (the quotient's sign fix is
+//                    skipped, so the result is -1)
+//   -2^31 / -1:      2^31 fits as an unsigned magnitude; the result is -2^31, rem 0
 //
 //   funct3  op     signed  result
 //   100     div    yes     quotient
@@ -128,9 +122,7 @@ module div
         default: state <= IDLE;
       endcase
 
-      // Misprediction: a wrong-path operation is dropped, whether it is
-      // arriving now or already in progress. (If one arrives, the one before
-      // it was leaving anyway, so either way the divider ends up idle.)
+      // Misprediction: drop a wrong-path operation, arriving or in progress.
       if (accept ? br_kills(br, rob_head, uop.rob_idx)
                  : (state != IDLE && br_kills(br, rob_head, rob_idx)))
         state <= IDLE;
