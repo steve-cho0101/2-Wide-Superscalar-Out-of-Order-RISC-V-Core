@@ -32,7 +32,9 @@ what was chosen and why, and what came of it. Step numbers refer to the
     line for cached writes; uncached writes are counted until acknowledged.
 - **Result**: the SoC lost its router and the bridge's MMIO-write rule; the
   software lost its dependency tricks (sw/common/soc.h). The LSQ grew
-  13,065 → 14,614 cells, 62 → 79 levels (2-wide). Existing programs:
+  13,065 → 14,614 cells, 62 → 79 levels (2-wide); core_top 202,032 →
+  204,814 cells, 150 → 153 levels (same path, LSQ → arbiter → IQ → PRF →
+  ALU). Existing programs:
   same cycles. Tests: `io_order.S` and `gen_random.py --io`
   (`rtl/soc/uc_dev.sv`: COUNT counts reads, SNAP copies an uncached RAM word,
   and I/O writes pass slower RAM writes). 590 random programs pass in six

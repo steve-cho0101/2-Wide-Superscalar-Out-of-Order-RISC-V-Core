@@ -239,11 +239,11 @@ Each block as in the 2-wide core (decode and the ALU: one copy each):
 | alu |  | 2447 | 155 | 24 |
 | mul |  | 7776 | 203 | 38 |
 | div |  | 1180 | 150 | 23 |
-| lsq (8 + 8) |  | 13065 | 1389 | 62 |
+| lsq (8 + 8) |  | 14614 | 1405 | 79 |
 | cdb_arbiter (5 units, 2 buses) |  | 3173 | 3 | 23 |
 | rob (32) |  | 40822 | 8780 | 18 |
 | perf_counters |  | 4904 | 865 | 18 |
-| **core_top** | 4608 | 202032 | 27984 | 150 |
+| **core_top** | 4608 | 204814 | 28000 | 153 |
 
 1-wide vs 2-wide (the blocks that change):
 
@@ -253,19 +253,19 @@ Each block as in the 2-wide core (decode and the ALU: one copy each):
 | rename | 6256 | 9521 | 1.52 | 1474 | 1474 | 19 | 28 |
 | issue_queue (16) | 21130 | 33933 | 1.61 | 3840 | 3840 | 59 | 57 |
 | prf (64 x 32) | 32210 | 42540 | 1.32 | 2048 | 2048 | 8 | 9 |
-| lsq (8 + 8) | 13152 | 13065 | 0.99 | 1389 | 1389 | 62 | 62 |
+| lsq (8 + 8) | 14483 | 14614 | 1.01 | 1405 | 1405 | 77 | 79 |
 | cdb_arbiter | 839 | 3173 | 3.78 | 2 | 3 | 15 | 23 |
 | rob (32) | 580 + 8672 SRAM bits | 40822 | | 113 | 8780 | 15 | 18 |
 | perf_counters | 2680 | 4904 | 1.83 | 865 | 865 | 12 | 18 |
-| **core_top** | 154154 + 12256 SRAM bits | 202032 + 4608 | 1.31 | 23940 | 27984 | 129 | 150 |
+| **core_top** | 155598 + 12288 SRAM bits | 204814 + 4608 | 1.32 | 23956 | 28000 | 130 | 153 |
 
 Configurations (2-wide):
 
 | Block | SRAM bits | Cells | Flip-flops | Longest path (gates) |
 |---|---:|---:|---:|---:|
-| core_top, no prediction |  | 110987 | 10189 | 147 |
-| core_top, bimodal | 4608 | 117310 | 11876 | 148 |
-| core_top, TAGE | 4608 | 202032 | 27984 | 150 |
+| core_top, no prediction |  | 113035 | 10205 | 150 |
+| core_top, bimodal | 4608 | 118505 | 11892 | 147 |
+| core_top, TAGE | 4608 | 204814 | 28000 | 153 |
 | icache (4 KiB) | 37888 | 2739 | 424 | 12 |
 | dcache (4 KiB), 1 MSHR | 37888 | 7114 | 1440 | 27 |
 | dcache (4 KiB), 2 MSHRs | 37888 | 8752 | 1956 | 43 |
@@ -273,12 +273,12 @@ Configurations (2-wide):
 
 What this shows:
 
-- **Critical path: 150 levels in one cycle** (129 at 1-wide), from the LSQ
+- **Critical path: 153 levels in one cycle** (130 at 1-wide), from the LSQ
   through the CDB arbiter (about 40), issue queue wakeup and select (about
   50), register read (about 10) and the ALU's branch check (about 25). The
   21 levels 2-wide added are all in the arbiter, whose two grants are found
   one after the other.
-- **TAGE is 40% of the core** (81K of 202K cells): its tables have too many
+- **TAGE is 40% of the core** (81K of 205K cells): its tables have too many
   read ports to be SRAM. Bimodal costs 6K cells over no prediction.
 - **The register file** is 43K cells: 12 read and 2 write ports.
 - **The ROB is the surprise**: with two writes and two reads per cycle its
@@ -418,7 +418,7 @@ What this shows:
   only moves the stall to the next resource.
 - **MSHRs matter more at 2-wide**: `stream` at latency 20 with caches runs
   0.621 / 1.136 / 1.279 with 1 / 2 / 4 MSHRs.
-- **Cost**: 1.31x the cells and 129 → 150 levels, mostly the ROB and the
+- **Cost**: 1.32x the cells and 130 → 153 levels, mostly the ROB and the
   arbiter (see [Synthesis](#synthesis)).
 
 ## Build steps
