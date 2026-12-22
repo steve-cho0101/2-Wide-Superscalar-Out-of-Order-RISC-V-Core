@@ -22,6 +22,11 @@ What it contains, so that the core's hard cases come up often:
   - branches that wait on a slow result, with multiplies, divides, loads and
     stores behind them that use the same result: these wake up with the branch,
     so some are issuing or in flight in the very cycle it mispredicts
+  - with --io (the core's own test system: rtl/soc/uc_dev.sv): some loads and
+    stores go to the uncached RAM instead; COUNT reads (each read counts, so
+    one down a wrong path changes every later value); a store to the uncached
+    RAM, FENCE, then SNAP (copies that word: without the fence it could copy
+    the old one); FENCEs on their own
 
 Every program ends: branches only jump forward, loops count down a register
 the random code never writes, and calls go to functions that only return.
@@ -32,6 +37,8 @@ Registers the random code never writes:
   s0  (x8)    base of the data area
   s1  (x9)    loop counter
   t6  (x31)   address scratch
+  s10 (x26)   base of the uncached RAM (--io)
+  s11 (x27)   base of the I/O registers COUNT, SNAP (--io)
 """
 
 import argparse
@@ -51,9 +58,10 @@ STORES = {"sb": 1, "sh": 2, "sw": 4}
 
 
 class Gen:
-    def __init__(self, seed: int, length: int):
+    def __init__(self, seed: int, length: int, io: bool = False):
         self.r = random.Random(seed)
         self.length = length
+        self.io = io
         self.lines = []
         self.labels = 0
         self.funcs = self.r.randint(2, 4)
@@ -67,6 +75,26 @@ class Gen:
 
     def emit(self, text: str) -> None:
         self.lines.append("    " + text)
+
+    # Base register of a data access: the cached area, or with --io sometimes
+    # the uncached RAM (same size)
+    def base(self) -> str:
+        return "s10" if self.io and self.r.random() < 0.25 else "s0"
+
+    # ---- I/O (--io) ------------------------------------------------------------------
+    def io_item(self) -> None:
+        r = self.r
+        x = r.random()
+        if x < 0.5:
+            op = r.choice(list(LOADS))
+            self.emit(f"{op} {self.reg()}, {r.randrange(0, 4, LOADS[op])}(s11)   # COUNT")
+        elif x < 0.85:
+            self.emit(f"sw {self.reg()}, 0(s10)")
+            self.emit("fence")
+            self.emit("sw zero, 4(s11)              # SNAP: copies the word just stored")
+            self.emit(f"lw {self.reg()}, 4(s11)")
+        else:
+            self.emit("fence")
 
     # ---- One straight-line instruction (or a short address sequence) --------------
     def simple(self) -> None:
@@ -91,15 +119,16 @@ class Gen:
             op = r.choice(list(ops))
             size = ops[op]
             data = rd if kind == "load" else rs2
+            b = self.base()
             if r.random() < 0.5:
                 # Fixed address: base + offset
                 off = r.randrange(0, DATA_BYTES, size)
-                self.emit(f"{op} {data}, {off}(s0)")
+                self.emit(f"{op} {data}, {off}({b})")
             else:
                 # Address from a register value: known only when that value is
                 mask = (DATA_BYTES - 1) & ~(size - 1)
                 self.emit(f"andi t6, {rs1}, {mask}")
-                self.emit("add t6, t6, s0")
+                self.emit(f"add t6, t6, {b}")
                 self.emit(f"{op} {data}, 0(t6)")
 
     # ---- A store whose address comes late, then a load of the same bytes -------------
@@ -144,9 +173,11 @@ class Gen:
         self.emit(f"{r.choice(BRANCHES)} {t}, {self.reg()}, {lbl}")
         for _ in range(r.randint(2, 6)):
             src = t if r.random() < 0.6 else self.reg()
-            kind = r.choice(["m", "m", "alu", "load", "store"])
+            kind = r.choice(["m", "m", "alu", "load", "store"] + (["count"] if self.io else []))
             rd = self.reg()
-            if kind == "m":
+            if kind == "count":
+                self.emit(f"lw {rd}, 0(s11)              # COUNT: must not be read if mispredicted")
+            elif kind == "m":
                 self.emit(f"{r.choice(M_OPS)} {rd}, {src}, {self.reg()}")
             elif kind == "alu":
                 self.emit(f"{r.choice(R_OPS)} {rd}, {src}, {self.reg()}")
@@ -156,7 +187,7 @@ class Gen:
                 size = ops[op]
                 mask = (DATA_BYTES - 1) & ~(size - 1)
                 self.emit(f"andi t6, {src}, {mask}")
-                self.emit("add t6, t6, s0")
+                self.emit(f"add t6, t6, {self.base()}")
                 self.emit(f"{op} {rd if kind == 'load' else self.reg()}, 0(t6)")
         self.lines.append(f"{lbl}:")
 
@@ -193,6 +224,8 @@ class Gen:
         out = ["# Random program (scripts/gen_random.py). Checked by trace comparison only.",
                "", "    .section .text.init", "    .globl _start", "_start:",
                "    la s0, data"]
+        if self.io:
+            out += ["    li s10, 0x40000000", "    li s11, 0x20000000"]
         for reg in POOL:
             v = r.choice(EDGE) if r.random() < 0.4 else r.randint(-(1 << 31), (1 << 31) - 1)
             out.append(f"    li {reg}, {v}")
@@ -210,6 +243,8 @@ class Gen:
                 self.late_store_alias()
             elif x < 0.36:
                 self.slow_branch()
+            elif self.io and x < 0.42:
+                self.io_item()
             else:
                 self.simple()
 
@@ -232,8 +267,9 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--length", type=int, default=300, help="top-level items (default 300)")
+    p.add_argument("--io", action="store_true", help="uncached RAM and I/O (the core's test system)")
     a = p.parse_args()
-    print(Gen(a.seed, a.length).program(), end="")
+    print(Gen(a.seed, a.length, a.io).program(), end="")
 
 
 if __name__ == "__main__":

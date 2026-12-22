@@ -15,7 +15,9 @@
 //
 // Dispatch slots go in order as a prefix: slot k goes only if slot k-1 does
 // and the ROB, issue queue and (for a load or store) LSQ have room for 0..k.
-// Nothing dispatches in a misprediction or flush cycle.
+// Nothing dispatches in a misprediction or flush cycle. A FENCE goes only in
+// slot 0 with the ROB empty and the LSQ idle (every store sent and, if
+// uncached, acknowledged), so nothing after it starts before that.
 
 module core_top
   import core_pkg::*;
@@ -31,10 +33,16 @@ module core_top
   input  logic          imem_req_ready,
   input  imem_resp_t    imem_resp,
 
-  // Data memory (or D-cache)
+  // Data memory (or D-cache): addresses below RAM_BYTES
   output mem_req_t      dmem_req,
   input  logic          dmem_req_ready,
   input  mem_resp_t     dmem_resp,
+
+  // Uncached data: every other address (core_pkg regions)
+  output mem_req_t      umem_req,
+  input  logic          umem_req_ready,
+  input  mem_resp_t     umem_resp,
+  input  logic          umem_wack,           // one uncached write has taken effect
 
   // Retired instructions, for verification: up to WIDTH per cycle, slot 0 oldest
   output commit_trace_t [WIDTH-1:0] trace
@@ -76,6 +84,9 @@ module core_top
   logic     [WIDTH-1:0] iq_in_ready;
   logic     [WIDTH-1:0] stall_preg, stall_ckpt, stall_group;
   logic     [WIDTH-1:0] r_is_load;
+  logic     [WIDTH-1:0] r_fence_wait;        // a FENCE that may not dispatch yet
+  logic                 mem_idle;
+  logic                 rob_empty;
 
   // issue -> units (indexed by fu_t)
   localparam int NUM_UNITS = NUM_FUS + WIDTH - 1;
@@ -241,7 +252,9 @@ module core_top
       disp_uop[k].sq_idx  = sq_i;
       disp_needs_lsq[k]   = r_uop[k].d.is_load || r_uop[k].d.is_store;
       r_is_load[k]        = r_uop[k].d.is_load;
-      ok = ok && rob_alloc_ready[k] && iq_in_ready[k] && (!disp_needs_lsq[k] || lsq_alloc_ready[k]);
+      r_fence_wait[k]     = r_uop[k].d.is_fence && !(k == 0 && rob_empty && mem_idle);
+      ok = ok && rob_alloc_ready[k] && iq_in_ready[k] && (!disp_needs_lsq[k] || lsq_alloc_ready[k]) &&
+           !r_fence_wait[k];
       r_ready[k]   = ok;
       disp_fire[k] = r_valid[k] && ok;
       if (r_uop[k].d.is_load)  lq_i = lq_i + 1'b1;
@@ -363,7 +376,12 @@ module core_top
     .rob_head           (rob_head),
     .dmem_req           (dmem_req),
     .dmem_req_ready     (dmem_req_ready),
-    .dmem_resp          (dmem_resp)
+    .dmem_resp          (dmem_resp),
+    .umem_req           (umem_req),
+    .umem_req_ready     (umem_req_ready),
+    .umem_resp          (umem_resp),
+    .umem_wack          (umem_wack),
+    .mem_idle           (mem_idle)
   );
 
   // ALUs 1..WIDTH-1: no branches, so their br_out is always idle
@@ -431,6 +449,7 @@ module core_top
   perf_t          perf;
   assign rob_count = (rob_head == rob_tail) ? (rob_alloc_ready[0] ? '0 : (ROB_W+1)'(ROB_DEPTH))
                                             : {1'b0, rob_idx_t'(rob_tail - rob_head)};
+  assign rob_empty = rob_count == '0;
 
   perf_counters #(.WIDTH(WIDTH)) u_perf (
     .clk               (clk),
@@ -439,6 +458,7 @@ module core_top
     .recover           (mispredict || flush),
     .r_valid           (r_valid),
     .r_is_load         (r_is_load),
+    .r_fence_wait      (r_fence_wait),
     .rob_ready         (rob_alloc_ready),
     .iq_ready          (iq_in_ready),
     .d_valid           (d_valid),

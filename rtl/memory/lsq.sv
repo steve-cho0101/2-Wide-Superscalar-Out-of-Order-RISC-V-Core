@@ -23,6 +23,12 @@
 // Loads read memory several at a time, with their slot as the id. A slot is
 // not reused until its read has answered (rd_out), so a late answer for a
 // dropped load lands in a free slot and is overwritten at dispatch.
+//
+// Two ports, by address (core_pkg regions): cached addresses go to dmem,
+// the rest to umem. A load from I/O goes only from the ROB head, once every
+// older store has left: never down a wrong path, and never forwarded. Uncached
+// writes not yet acknowledged are counted; mem_idle (no older store waiting,
+// none unacknowledged) lets a FENCE dispatch.
 
 module lsq
   import core_pkg::*;
@@ -70,7 +76,15 @@ module lsq
   // Data memory (or D-cache): request / response
   output mem_req_t        dmem_req,
   input  logic            dmem_req_ready,
-  input  mem_resp_t       dmem_resp
+  input  mem_resp_t       dmem_resp,
+
+  // Uncached: request / response, write acknowledgements
+  output mem_req_t        umem_req,
+  input  logic            umem_req_ready,
+  input  mem_resp_t       umem_resp,
+  input  logic            umem_wack,
+
+  output logic            mem_idle              // committed stores sent and acknowledged
 );
 
   // ---- Entries --------------------------------------------------------------------
@@ -107,6 +121,7 @@ module lsq
   logic [LQ_W:0] lq_head, lq_tl;   // oldest uncommitted load, next free
 
   logic            rd_out [LQ_DEPTH];  // the slot's memory read has not answered yet
+  logic [15:0]     uc_wr;              // uncached writes not yet acknowledged
 
   // ---- Byte lanes -------------------------------------------------------------------
   // Bytes a 1/2/4-byte access touches within its word.
@@ -236,7 +251,8 @@ module lsq
     for (int k = 0; k < LQ_DEPTH; k++) begin
       lp = lq_head + (LQ_W+1)'(k);
       if (!ld_found && (LQ_W+1)'(k) < (lq_tl - lq_head) &&
-          lq[lp[LQ_W-1:0]].addr_ok && !lq[lp[LQ_W-1:0]].issued) begin
+          lq[lp[LQ_W-1:0]].addr_ok && !lq[lp[LQ_W-1:0]].issued &&
+          (!is_io(lq[lp[LQ_W-1:0]].addr) || (lq[lp[LQ_W-1:0]].rob_idx == rob_head && sq_head == sq_cmt))) begin
         ld_found = 1'b1;
         ld_pick  = lp[LQ_W-1:0];
       end
@@ -277,26 +293,32 @@ module lsq
 
   // ---- Memory port: a load read first, else drain a completed store ------------------
   // A full store queue drains first, so a stream of loads cannot keep stores
-  // out forever.
-  logic ld_want, st_drain, ld_req_fire, st_fire;
+  // out forever. One request a cycle, to the port its address belongs to.
+  logic     ld_want, st_drain, ld_req_fire, st_fire, req_uc, port_ready;
+  mem_req_t req;
   assign ld_want     = ld_mem;
   assign st_drain    = (sq_head != sq_cmt) && (!ld_want || sq_full);
-  assign ld_req_fire = ld_want && !st_drain && dmem_req_ready;
-  assign st_fire     = st_drain && dmem_req_ready;
+  assign req_uc      = !cacheable(st_drain ? sq_h.addr : lq[ld_pick].addr);
+  assign port_ready  = req_uc ? umem_req_ready : dmem_req_ready;
+  assign ld_req_fire = ld_want && !st_drain && port_ready;
+  assign st_fire     = st_drain && port_ready;
+  assign mem_idle    = (sq_head == sq_cmt) && (uc_wr == '0);
 
   always_comb begin
-    dmem_req = '0;
+    req = '0;
     if (st_drain) begin
-      dmem_req.valid = 1'b1;
-      dmem_req.we    = 1'b1;
-      dmem_req.addr  = sq_h.addr;
-      dmem_req.be    = byte_mask(sq_h.funct3, sq_h.addr[1:0]);
-      dmem_req.wdata = lanes(sq_h.funct3, sq_h.data);
+      req.valid = 1'b1;
+      req.we    = 1'b1;
+      req.addr  = sq_h.addr;
+      req.be    = byte_mask(sq_h.funct3, sq_h.addr[1:0]);
+      req.wdata = lanes(sq_h.funct3, sq_h.data);
     end else if (ld_want) begin
-      dmem_req.valid = 1'b1;
-      dmem_req.addr  = lq[ld_pick].addr;
-      dmem_req.id    = ld_pick;
+      req.valid = 1'b1;
+      req.addr  = lq[ld_pick].addr;
+      req.id    = ld_pick;
     end
+    dmem_req = req_uc ? '0 : req;
+    umem_req = req_uc ? req : '0;
   end
 
   // ---- To the CDB: a finished load first, else a store's done packet --------------
@@ -381,6 +403,7 @@ module lsq
       sq_head <= '0;
       sq_cmt  <= '0;
       sq_tl   <= '0;
+      uc_wr   <= '0;
       for (int i = 0; i < LQ_DEPTH; i++) lq[i]     <= '0;
       for (int i = 0; i < LQ_DEPTH; i++) rd_out[i] <= 1'b0;
       for (int i = 0; i < SQ_DEPTH; i++) sq[i] <= '0;
@@ -388,15 +411,19 @@ module lsq
       // The memory port runs on through a flush: a read already sent still
       // answers, and completed stores keep draining.
       if (ld_req_fire) rd_out[ld_pick] <= 1'b1;
-      if (dmem_resp.valid) begin
-        rd_out[dmem_resp.id] <= 1'b0;
-        // To the load that sent it. If that load has been dropped, its slot is
-        // outside the queue and nobody can have it until now (rd_out), so the
-        // write is harmless: dispatch rewrites the whole entry.
-        lq[dmem_resp.id].done  <= 1'b1;
-        lq[dmem_resp.id].value <= load_value(lq[dmem_resp.id].funct3, lq[dmem_resp.id].addr[1:0],
-                                             dmem_resp.rdata);
+      // Answers from either port (to different slots: one read per slot)
+      for (int p = 0; p < 2; p++) begin
+        automatic mem_resp_t r = (p == 0) ? dmem_resp : umem_resp;
+        if (r.valid) begin
+          rd_out[r.id] <= 1'b0;
+          // To the load that sent it. If that load has been dropped, its slot is
+          // outside the queue and nobody can have it until now (rd_out), so the
+          // write is harmless: dispatch rewrites the whole entry.
+          lq[r.id].done  <= 1'b1;
+          lq[r.id].value <= load_value(lq[r.id].funct3, lq[r.id].addr[1:0], r.rdata);
+        end
       end
+      uc_wr <= uc_wr + 16'(st_fire && req_uc) - 16'(umem_wack);
 
       if (st_fire) begin
         sq[sq_head[SQ_W-1:0]] <= '0;

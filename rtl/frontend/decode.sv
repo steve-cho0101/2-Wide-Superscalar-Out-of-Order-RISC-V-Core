@@ -176,8 +176,9 @@ module decode
       end
 
       // ---- Memory ordering ----------------------------------------------------
-      7'h0F: begin                               // FENCE: a no-op on one core without caches.
-        out.fu = FU_ALU;                         // Flows through as an ALU op that writes nothing.
+      7'h0F: begin                               // FENCE (any pred/succ: all of them). An ALU op
+        out.fu       = FU_ALU;                   // that writes nothing; dispatch holds it until
+        out.is_fence = 1'b1;                     // older work is done (core_top).
         if (out.funct3 != 3'd0) out.illegal = 1'b1;   // FENCE.I (Zifencei) is not supported
       end
 
@@ -196,6 +197,7 @@ module decode
       out.writes_rd = 1'b0;
       out.is_load   = 1'b0;
       out.is_store  = 1'b0;
+      out.is_fence  = 1'b0;
     end
   end
 

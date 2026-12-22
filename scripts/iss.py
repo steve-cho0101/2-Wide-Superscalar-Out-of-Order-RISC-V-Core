@@ -9,6 +9,15 @@ line, the core computed the same result.
 
 The program ends when it stores to TOHOST; the stored value is the exit code.
 
+Memory map (as rtl/soc/soc_top.sv and uc_dev.sv):
+  0x0000_0000  RAM_BYTES of RAM (cached in the core)
+  0x1000_0000  TOHOST
+  0x2000_0000  COUNT: a read returns how many reads of COUNT came before it
+  0x2000_0004  SNAP: a write copies the uncached RAM word at UC_BASE into it;
+               a read returns it
+  0x4000_0000  UC_BYTES of uncached RAM
+  elsewhere    reads 0, writes are dropped
+
 Supports all of RV32IM; see docs/isa.md for each instruction.
 """
 
@@ -16,6 +25,9 @@ import sys
 
 RAM_BYTES = 64 * 1024
 TOHOST_ADDR = 0x1000_0000
+COUNT_ADDR = 0x2000_0000
+SNAP_ADDR = 0x2000_0004
+UC_BASE, UC_BYTES = 0x4000_0000, 4096
 MASK = 0xFFFF_FFFF
 
 
@@ -80,21 +92,40 @@ class Machine:
             self.mem[4 * i:4 * i + 4] = word.to_bytes(4, "little")
         self.x = [0] * 32
         self.pc = 0
+        self.uc = bytearray(UC_BYTES)
+        self.count = 0                  # reads of COUNT so far
+        self.snap = 0
 
     # Memory ----------------------------------------------------------------
     def load(self, addr: int, size: int) -> int:
-        return int.from_bytes(self.mem[addr:addr + size], "little")
+        if addr < RAM_BYTES:
+            return int.from_bytes(self.mem[addr:addr + size], "little")
+        if UC_BASE <= addr < UC_BASE + UC_BYTES:
+            return int.from_bytes(self.uc[addr - UC_BASE:addr - UC_BASE + size], "little")
+        if addr & ~3 in (COUNT_ADDR, SNAP_ADDR):  # the word, then the bytes asked for
+            if addr & ~3 == COUNT_ADDR:
+                word, self.count = self.count, self.count + 1
+            else:
+                word = self.snap
+            return (word >> (8 * (addr & 3))) & ((1 << (8 * size)) - 1)
+        return 0
 
     def store(self, addr: int, size: int, value: int) -> None:
         if addr == TOHOST_ADDR:
             raise Halt(value & MASK)
-        self.mem[addr:addr + size] = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
+        data = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
+        if addr < RAM_BYTES:
+            self.mem[addr:addr + size] = data
+        elif UC_BASE <= addr < UC_BASE + UC_BYTES:
+            self.uc[addr - UC_BASE:addr - UC_BASE + size] = data
+        elif addr & ~3 == SNAP_ADDR:
+            self.snap = int.from_bytes(self.uc[0:4], "little")
 
     # One instruction --------------------------------------------------------
     def step(self) -> str:
         """Execute one instruction and return its trace line."""
         pc = self.pc
-        insn = self.load(pc, 4)
+        insn = int.from_bytes(self.mem[pc:pc + 4], "little")
         opcode = insn & 0x7F
         rd = (insn >> 7) & 0x1F
         funct3 = (insn >> 12) & 0x7
@@ -237,7 +268,7 @@ class Machine:
             self.store(addr, size, value)
             mem_write = (addr, value)
 
-        # Memory ordering: FENCE is a no-op on one core without caches
+        # Memory ordering: in program order here, so FENCE has nothing to do
         elif opcode == 0x0F and funct3 == 0:
             pass
 

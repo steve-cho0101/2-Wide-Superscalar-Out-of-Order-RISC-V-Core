@@ -32,8 +32,8 @@ redirects fetch and restores the branch's rename checkpoint.
 | Issue | 16-entry unified issue queue, oldest ready first |
 | Units | Two ALUs (branches on the first), pipelined multiplier, iterative divider, load/store |
 | Branches | TAGE, BTB for `jalr`, return address stack; 4 checkpoints, 1-cycle recovery |
-| Load/store | 8 + 8 entries, forwarding, speculative load bypassing |
-| Memory | Variable-latency request/response interface |
+| Load/store | 8 + 8 entries, forwarding, speculative load bypassing; I/O loads only at the ROB head; FENCE |
+| Memory | Variable-latency request/response interface: a cached port and an uncached one (write acknowledgements) |
 | Caches | 4 KiB direct-mapped I-cache and D-cache (`CACHES=1`); the D-cache is non-blocking with 4 MSHRs |
 
 Details: [docs/spec.md](docs/spec.md). Decisions: [docs/design-log.md](docs/design-log.md).

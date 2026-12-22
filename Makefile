@@ -108,7 +108,7 @@ $(BUILD)/sw/%.elf: sw/tests/%.c sw/common/crt0.S sw/common/link.ld
 # Random programs: generated from the seed in the name
 $(BUILD)/random/rand_%.S: scripts/gen_random.py
 	@mkdir -p $(dir $@)
-	$(PYTHON) scripts/gen_random.py --seed $* > $@
+	$(PYTHON) scripts/gen_random.py --seed $* --io > $@
 
 $(BUILD)/sw/%.elf: $(BUILD)/random/%.S sw/common/link.ld
 	@mkdir -p $(dir $@)

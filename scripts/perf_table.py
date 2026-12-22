@@ -34,7 +34,7 @@ COMMIT = [("c_commit", "commit"), ("c_empty", "ROB empty"), ("c_load", "load"),
           ("c_flush", "flush")]
 DISPATCH = [("d_disp", "dispatch"), ("d_recover", "recovery"), ("d_refill", "refill"),
             ("d_fetch", "fetch"), ("d_rob", "ROB full"), ("d_iq", "IQ full"),
-            ("d_lq", "LQ full"), ("d_sq", "SQ full"), ("d_preg", "no register"),
+            ("d_lq", "LQ full"), ("d_sq", "SQ full"), ("d_fence", "fence"), ("d_preg", "no register"),
             ("d_ckpt", "no checkpoint")]
 # Only at WIDTH > 1 (at 1 they are always zero, and the tables stay as they were)
 COMMIT_W = [("c_group", "group rule")]

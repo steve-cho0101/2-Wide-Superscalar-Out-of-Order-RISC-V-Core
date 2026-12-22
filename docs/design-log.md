@@ -6,6 +6,42 @@ what was chosen and why, and what came of it. Step numbers refer to the
 
 ---
 
+## Uncached port, I/O loads at the ROB head, a real FENCE
+
+*2026-12-22, for the SoC (heterogeneous-llm-soc)*
+
+- **Problem**: the SoC drives accelerators by MMIO. With one data port, no
+  notion of I/O and FENCE as a no-op, it needed glue and tricks around the
+  core: a router splitting addresses and merging answers, a bridge that held
+  MMIO writes until earlier writes were acknowledged, result reads with an
+  address dependency on the DONE count, and chained polls (a spin loop could
+  keep its own doorbell in the store queue).
+- **Options**: (a) keep the core unchanged (the SoC's first version);
+  (b) a cached and an uncached port, I/O loads non-speculative, FENCE that
+  waits for acknowledged writes; (c) also make uncached stores wait for the
+  previous one's acknowledgement (strong I/O order, no FENCE needed).
+- **Choice: (b).** (c) would serialize every command word on a round trip.
+  - Ports by a fixed PMA: below `RAM_BYTES` cached, `0x1000_0000`–`0x3FFF_FFFF`
+    I/O, the rest uncached memory (read speculatively, like RAM).
+  - I/O load: only from the ROB head, after older stores have left. The
+    load pick skips it until then, so younger loads still go.
+  - FENCE at dispatch, not in the LSQ: slot 0, ROB empty, LSQ idle. One
+    condition in dispatch instead of a barrier entry the loads must check;
+    it drains the window, which is fine for the few fences a program has.
+  - Write acknowledgements on `umem` only: the D-cache is the end of the
+    line for cached writes; uncached writes are counted until acknowledged.
+- **Result**: the SoC lost its router and the bridge's MMIO-write rule; the
+  software lost its dependency tricks (sw/common/soc.h). The LSQ grew
+  13,065 → 14,614 cells, 62 → 79 levels (2-wide). Existing programs:
+  same cycles. Tests: `io_order.S` and `gen_random.py --io`
+  (`rtl/soc/uc_dev.sv`: COUNT counts reads, SNAP copies an uncached RAM word,
+  and I/O writes pass slower RAM writes). 590 random programs pass in six
+  configurations. Without the I/O-load rule, or without the FENCE rule, 20
+  of 20 fail; `io_order` fails without the head rule (exit 1) and without its
+  fence instruction (exit 2).
+
+---
+
 ## 2-wide is the default; the window stays as it is
 
 *2026-12-20, step 16*

@@ -19,6 +19,7 @@ module perf_counters
   input  logic              recover,          // misprediction or flush this cycle
   input  logic [WIDTH-1:0]  r_valid,          // rename has an instruction for dispatch
   input  logic [WIDTH-1:0]  r_is_load,        // (held for the load or store queue otherwise)
+  input  logic [WIDTH-1:0]  r_fence_wait,     // ... or a FENCE waiting for older work
   input  logic [WIDTH-1:0]  rob_ready,
   input  logic [WIDTH-1:0]  iq_ready,
   input  logic [WIDTH-1:0]  d_valid,          // decode has an instruction for rename
@@ -80,7 +81,7 @@ module perf_counters
 
   // ---- Dispatch slots: how many went, and what stopped the first that did not
   typedef enum logic [3:0] {
-    D_NONE, D_RECOVER, D_ROB, D_IQ, D_LQ, D_SQ, D_GROUP, D_PREG, D_CKPT, D_REFILL, D_FETCH
+    D_NONE, D_RECOVER, D_ROB, D_IQ, D_LQ, D_SQ, D_FENCE, D_GROUP, D_PREG, D_CKPT, D_REFILL, D_FETCH
   } d_reason_t;
 
   count_t    n_disp, n_dlost;
@@ -96,6 +97,7 @@ module perf_counters
         else if (r_valid[k]) begin
           if (!rob_ready[k])                  dwhy = D_ROB;
           else if (!iq_ready[k])              dwhy = D_IQ;
+          else if (r_fence_wait[k])           dwhy = D_FENCE;
           else if (r_is_load[k])              dwhy = D_LQ;
           else                                dwhy = D_SQ;
         end
@@ -147,6 +149,7 @@ module perf_counters
         D_IQ:      perf.d_iq      <= perf.d_iq      + n_dlost;
         D_LQ:      perf.d_lq      <= perf.d_lq      + n_dlost;
         D_SQ:      perf.d_sq      <= perf.d_sq      + n_dlost;
+        D_FENCE:   perf.d_fence   <= perf.d_fence   + n_dlost;
         D_GROUP:   perf.d_group   <= perf.d_group   + n_dlost;
         D_PREG:    perf.d_preg    <= perf.d_preg    + n_dlost;
         D_CKPT:    perf.d_ckpt    <= perf.d_ckpt    + n_dlost;

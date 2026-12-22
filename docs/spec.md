@@ -78,8 +78,14 @@ does.
   next (0 past the end of a 16-byte line).
 - Fetch has one read in flight (id 0). The LSQ uses the load's queue slot as
   the id, up to 8 reads in flight.
-- Responses have no ready signal: whatever drives `dmem_resp` must deliver
-  at most one per cycle and never hold one back.
+- Responses have no ready signal: whatever drives `dmem_resp` or
+  `umem_resp` must deliver at most one per cycle and never hold one back.
+- Two data ports, by address (`core_pkg`): below `RAM_BYTES` to `dmem`
+  (the D-cache), everything else to `umem` (uncached). `umem` acknowledges
+  each write once it has taken effect (`umem_wack`), and a read sent after a
+  write sees it.
+- `0x1000_0000`–`0x3FFF_FFFF` is I/O (TOHOST, device registers); above it,
+  uncached memory.
 
 ## Using the core in a larger system
 
@@ -87,18 +93,20 @@ What a system around the core (memory-mapped devices, accelerators, DMA)
 must allow for:
 
 - **Stores** go to memory only after they commit, so they are never on a
-  wrong path. A store counts as done once its request is accepted: there is
-  no write acknowledgement, so ordering a later access behind it is up to
-  the system.
-- **Loads** are speculative: they can run before older branches resolve and
-  before older stores' addresses are known, and may run again after a
-  flush. Device registers that loads read must have no side effects.
-- **FENCE is a no-op** and FENCE.I is illegal: the core gives no way to order
-  memory accesses or to synchronize instruction fetch with stores.
-- **Cacheable range**: with `CACHES=1`, only addresses below `RAM_BYTES`
-  (64 KiB) are cached. Above it, the I-cache answers 0, and the D-cache
-  answers reads with 0 and drops writes, so any other address range needs
-  its own path in front of the D-cache.
+  wrong path. The LSQ counts a store as sent once its request is accepted;
+  on `umem` the system must acknowledge it (`umem_wack`) once it has taken
+  effect, and FENCE waits for that.
+- **Loads** to RAM and uncached memory are speculative: they can run before
+  older branches resolve and before older stores' addresses are known, and
+  may run again after a flush. **I/O loads** are not: they go only from the
+  ROB head, after every older store has left, so device registers may have
+  read side effects.
+- **FENCE** orders everything: it dispatches only with the ROB empty, no
+  store waiting and no uncached write unacknowledged. FENCE.I is illegal:
+  there is no way to synchronize instruction fetch with stores.
+- **Cacheable range**: only addresses below `RAM_BYTES` (64 KiB) go to the
+  D-cache; the core sends the rest to `umem`. Instruction fetch is from
+  RAM only (the I-cache answers 0 above it).
 - **No interrupts, exceptions or CSRs.**
 
 ## Caches
@@ -297,6 +305,19 @@ addresses and records which. Stores write memory only after they commit.
 When a store commits, a finished load that skipped it and overlaps it is
 marked violated and flushes from the ROB head.
 
+Uncached memory is ordered like RAM. Two more rules, for devices:
+
+- **I/O loads** go only from the ROB head, once every older store has left
+  the store queue: never down a wrong path, never forwarded from a store.
+- **FENCE** dispatches only in slot 0 with the ROB empty and the LSQ idle
+  (no committed store waiting, no uncached write unacknowledged), so nothing
+  after it starts before everything before it is done. Waiting shows as the
+  `fence` dispatch slot.
+
+The test system's `uc_dev` makes both visible: COUNT counts its reads (a
+wrong-path read changes later values), and SNAP copies an uncached RAM word,
+with I/O writes passing slower RAM writes unless a FENCE is between them.
+
 ## Verification
 
 1. **Reference model**: `scripts/iss.py`, an in-order RV32IM simulator.
@@ -306,7 +327,7 @@ marked violated and flushes from the ROB head.
    blocks that change with `WIDTH` are tested at 1 and 2. See
    [tb/README.md](../tb/README.md).
 4. **Programs**: hand-written assembly, C programs, and random programs
-   (`make random`).
+   (`make random`; with uncached RAM, COUNT and fenced SNAP accesses).
 5. **Performance counters**: `make perf`.
 
 ## Superscalar

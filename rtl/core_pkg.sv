@@ -43,6 +43,20 @@ package core_pkg;
   localparam logic [31:0] TOHOST_ADDR = 32'h1000_0000;  // store here ends the test
   localparam int          MEM_LATENCY = 1;              // default cycles from request to read data
 
+  // Regions (a fixed PMA): below RAM_BYTES cached (dmem port); the rest
+  // uncached (umem port). IO_BASE..IO_END is I/O: reads may have side effects,
+  // so a load there goes only from the ROB head, after older stores have left.
+  // Elsewhere uncached memory, read speculatively like RAM.
+  localparam logic [31:0] IO_BASE     = 32'h1000_0000;
+  localparam logic [31:0] IO_END      = 32'h4000_0000;
+
+  function automatic logic cacheable(logic [31:0] a);
+    return a < 32'(RAM_BYTES);
+  endfunction
+  function automatic logic is_io(logic [31:0] a);
+    return a >= IO_BASE && a < IO_END;
+  endfunction
+
   // ---------------------------------------------------------------------------
   // Basic types
   // ---------------------------------------------------------------------------
@@ -104,6 +118,7 @@ package core_pkg;
     logic       op2_is_imm;
     logic       is_branch, is_jal, is_jalr;
     logic       is_load, is_store;
+    logic       is_fence;    // dispatches alone, once older work is done (core_top)
     logic       is_halt;     // ecall / ebreak
     logic       illegal;
     logic       pred_taken;
@@ -174,7 +189,9 @@ package core_pkg;
   //
   // A request is accepted when req.valid && req_ready. Every read gets one
   // response some cycles later, with the read's id; responses may come in any
-  // order. Writes get none. The LSQ's id is the load-queue slot; fetch sends 0.
+  // order. Writes get none, except on the uncached port (umem), where each
+  // write is acknowledged (umem_wack) once it has taken effect; a read sent
+  // after a write sees it. The LSQ's id is the load-queue slot; fetch sends 0.
   // ---------------------------------------------------------------------------
   localparam int MEM_ID_W = LQ_W;
   typedef logic [MEM_ID_W-1:0] mem_id_t;
@@ -273,6 +290,7 @@ package core_pkg;
     count_t d_recover;            // a misprediction or flush this cycle
     count_t d_rob, d_iq;          // the ROB, the issue queue,
     count_t d_lq, d_sq;           // the load queue or the store queue is full
+    count_t d_fence;              // a FENCE waits for older work to finish
     count_t d_group;              // rename: a branch or jump ahead of it in the group
     count_t d_preg, d_ckpt;       // rename: no free register, no free checkpoint
     count_t d_refill;             // nothing to dispatch since a redirect

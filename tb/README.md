@@ -26,6 +26,8 @@ lists the failures (logs in `build/random/`). Each program has:
 - forward branches, counted loops, calls and returns
 - branches waiting on slow results, with work behind them that uses the same
   result (so wrong-path work is in flight when they mispredict)
+- uncached RAM accesses, COUNT reads (also on wrong paths), and a store to
+  uncached RAM, FENCE, SNAP write and read (`rtl/soc/uc_dev.sv`)
 
 Besides the trace, [tb_top](tb_top.sv) checks:
 
@@ -43,6 +45,7 @@ Programs run (all passed):
 | 1-wide | caches of 32 B to 4 KiB, blocking and non-blocking, 1–4 MSHRs, latency 1–20 | 430 |
 | 2-wide, steps 12–15 | latency 1–20, caches, all three predictors, 1 MSHR | 300 per step |
 | 2-wide, step 16 | defaults | 40 |
+| 2-wide, uncached port and FENCE | latency 1–30, caches, 1 MSHR, 1-wide, all three predictors | 590 |
 
 The first random seed found a real bug: the trace showed the whole `rs2` of
 an `sb` / `sh` instead of the bytes stored.

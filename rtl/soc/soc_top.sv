@@ -6,8 +6,9 @@
 //                core --dmem--> dcache --line--> line_mem
 //
 // Memory answers MEM_LAT cycles after a request either way, and is g_mem.u_mem
-// in both, so the testbench loads it the same way. A store to TOHOST_ADDR ends
-// the program; the value stored is the exit code (0 = pass).
+// in both, so the testbench loads it the same way. The core's uncached port
+// goes to uc_dev (uncached RAM and two I/O registers). A store to TOHOST_ADDR
+// ends the program; the value stored is the exit code (0 = pass).
 
 module soc_top
   import core_pkg::*;
@@ -30,10 +31,10 @@ module soc_top
   output cache_stats_t  dc_stats
 );
 
-  mem_req_t  imem_req,  dmem_req;
-  logic      imem_req_ready, dmem_req_ready;
+  mem_req_t  imem_req,  dmem_req,  umem_req;
+  logic      imem_req_ready, dmem_req_ready, umem_req_ready, umem_wack;
   imem_resp_t imem_resp;
-  mem_resp_t  dmem_resp;
+  mem_resp_t  dmem_resp, umem_resp;
 
   core_top #(.PRED(PRED), .WIDTH(WIDTH)) u_core (
     .clk            (clk),
@@ -44,7 +45,20 @@ module soc_top
     .dmem_req       (dmem_req),
     .dmem_req_ready (dmem_req_ready),
     .dmem_resp      (dmem_resp),
+    .umem_req       (umem_req),
+    .umem_req_ready (umem_req_ready),
+    .umem_resp      (umem_resp),
+    .umem_wack      (umem_wack),
     .trace          (trace)
+  );
+
+  uc_dev #(.LAT(MEM_LAT + 11)) u_uc (
+    .clk       (clk),
+    .rst       (rst),
+    .req       (umem_req),
+    .req_ready (umem_req_ready),
+    .resp      (umem_resp),
+    .wack      (umem_wack)
   );
 
   if (CACHES != 0) begin : g_mem
@@ -106,9 +120,9 @@ module soc_top
     if (rst) begin
       halt      <= 1'b0;
       exit_code <= '0;
-    end else if (dmem_req.valid && dmem_req_ready && dmem_req.we && dmem_req.addr == TOHOST_ADDR) begin
+    end else if (umem_req.valid && umem_req_ready && umem_req.we && umem_req.addr == TOHOST_ADDR) begin
       halt      <= 1'b1;
-      exit_code <= dmem_req.wdata;
+      exit_code <= umem_req.wdata;
     end
   end
 

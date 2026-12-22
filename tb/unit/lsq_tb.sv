@@ -90,7 +90,8 @@ module lsq_tb;
   cdb_t            out;
   logic [LQ_W-1:0] lq_tail;
   logic [SQ_W-1:0] sq_tail;
-  mem_req_t        dmem_req;
+  mem_req_t        dmem_req, umem_req;
+  logic            mem_idle;
   mem_resp_t       dmem_resp;
   br_resolve_t     br;
   rob_idx_t        rob_head;
@@ -123,7 +124,12 @@ module lsq_tb;
     .rob_head           (rob_head),
     .dmem_req           (dmem_req),
     .dmem_req_ready     (dmem_req_ready),
-    .dmem_resp          (dmem_resp)
+    .dmem_resp          (dmem_resp),
+    .umem_req           (umem_req),         // every address here is cached: never used
+    .umem_req_ready     (1'b1),
+    .umem_resp          ('0),
+    .umem_wack          (1'b0),
+    .mem_idle           (mem_idle)
   );
 
   int errors = 0;
@@ -438,6 +444,7 @@ module lsq_tb;
 
     // ---- Checks: always-true outputs
     check(in_ready && store_commit_ready, "in_ready and store_commit_ready are always 1");
+    check(!umem_req.valid, "a cached address went to the uncached port");
 
     // ---- Memory port
     if (dmem_req.valid && dmem_req_ready) begin
