@@ -11,7 +11,8 @@ EE 560L: Digital System Design, and CMU 18-740: Modern Computer Architecture and
 2-wide by default, with TAGE prediction, one-cycle
 checkpoint recovery, speculative load bypassing and a non-blocking D-cache:
 1.4–1.5x the IPC of the 1-wide core (`WIDTH=1`) on the longer programs, for
-1.3x the cells. See [Superscalar](docs/spec.md#superscalar) and
+1.3x the cells. Placed and routed in 45 nm with OpenROAD: 0.46 mm² of cells at
+116 MHz. See [Superscalar](docs/spec.md#superscalar) and
 [possible extensions](docs/spec.md#possible-extensions).
 
 ## Design
@@ -37,6 +38,26 @@ redirects fetch and restores the branch's rename checkpoint.
 | Caches | 4 KiB direct-mapped I-cache and D-cache (`CACHES=1`); the D-cache is non-blocking with 4 MSHRs |
 
 Details: [docs/spec.md](docs/spec.md). Decisions: [docs/design-log.md](docs/design-log.md).
+
+## Physical design
+
+The 2-wide core with TAGE, without caches, through OpenROAD-flow-scripts
+(Yosys, OpenROAD, KLayout) on the open Nangate 45 nm library, with a 10 ns clock
+target and 40% cell density:
+
+| Result | Value |
+|---|---|
+| Cell area | 0.456 mm² (about 570K NAND2 equivalents) |
+| Die | 1.14 mm² (1.07 x 1.07 mm, set by the 40% density) |
+| Clock | 116 MHz (8.6 ns), setup and hold met, no routing DRC errors |
+| Cells | 248K, of which 33K flip-flops |
+| Power | 57 mW at 100 MHz (tool estimate) |
+
+- TAGE is about half the area (0.34 vs 0.18 mm² with bimodal, before layout):
+  its tables need several reads per cycle, so they are flip-flops, like the
+  ROB, register file and issue queue.
+- 116 MHz is what the 10 ns target reached, not a pushed maximum.
+- Nangate 45 nm is a research library: the layout cannot be manufactured.
 
 ## Layout
 
