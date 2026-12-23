@@ -188,6 +188,7 @@
   <path class="wire" d="M470,592 V626"/>
   <path class="wire" d="M760,380 H780 V626"/>
   <path class="wire" d="M135,628 V554"/>
+  <path class="wire" d="M510,626 V484 H452"/>
 
   <!-- commit (green): free old register, release stores -->
   <path class="commit" d="M158,348 V282 H283"/>
