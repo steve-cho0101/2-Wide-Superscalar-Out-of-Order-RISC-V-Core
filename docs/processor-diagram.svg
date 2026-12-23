@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 700" width="820" height="700" font-family="'Times New Roman', Times, Georgia, serif">
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+    <marker id="arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M0,1 L10,5 L0,9 z" fill="#111"/>
     </marker>
-    <marker id="arrow-thick" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+    <marker id="arrow-thick" viewBox="0 0 10 10" refX="2.7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
       <path d="M0,1 L10,5 L0,9 z" fill="#111"/>
     </marker>
     <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
@@ -84,33 +84,38 @@
     <rect class="slot-b" x="454" y="382" width="16" height="18"/>
   </g>
 
-  <rect class="box back" x="560" y="348" width="200" height="64"/>
-  <text class="title" x="660" y="370">Load/store queue</text>
+  <rect class="box back" x="560" y="348" width="90" height="64"/>
+  <text class="title" x="605" y="370">Store queue</text>
   <g>
-    <rect class="full-b" x="584" y="382" width="16" height="18"/>
-    <rect class="full-b" x="604" y="382" width="16" height="18"/>
-    <rect class="slot-b" x="624" y="382" width="16" height="18"/>
-    <rect class="slot-b" x="644" y="382" width="16" height="18"/>
-    <rect class="full-b" x="664" y="382" width="16" height="18"/>
-    <rect class="slot-b" x="684" y="382" width="16" height="18"/>
-    <rect class="slot-b" x="704" y="382" width="16" height="18"/>
-    <rect class="slot-b" x="724" y="382" width="16" height="18"/>
+    <rect class="full-b" x="567" y="382" width="11" height="18"/>
+    <rect class="full-b" x="580" y="382" width="11" height="18"/>
+    <rect class="slot-b" x="593" y="382" width="11" height="18"/>
+    <rect class="slot-b" x="606" y="382" width="11" height="18"/>
+    <rect class="slot-b" x="619" y="382" width="11" height="18"/>
+    <rect class="slot-b" x="632" y="382" width="11" height="18"/>
+  </g>
+
+  <rect class="box back" x="670" y="348" width="90" height="64"/>
+  <text class="title" x="715" y="370">Load queue</text>
+  <g>
+    <rect class="full-b" x="677" y="382" width="11" height="18"/>
+    <rect class="slot-b" x="690" y="382" width="11" height="18"/>
+    <rect class="full-b" x="703" y="382" width="11" height="18"/>
+    <rect class="slot-b" x="716" y="382" width="11" height="18"/>
+    <rect class="slot-b" x="729" y="382" width="11" height="18"/>
+    <rect class="slot-b" x="742" y="382" width="11" height="18"/>
   </g>
 
   <!-- ===================== Execute ===================== -->
-  <rect class="box exec" x="290" y="452" width="200" height="48"/>
-  <text class="title" x="390" y="472">Register file</text>
+  <rect class="box exec" x="330" y="452" width="120" height="40"/>
+  <text class="title" x="390" y="469">Register file</text>
   <g>
-    <rect class="full-e" x="320" y="480" width="12" height="10"/>
-    <rect class="full-e" x="334" y="480" width="12" height="10"/>
-    <rect class="slot-e" x="348" y="480" width="12" height="10"/>
-    <rect class="full-e" x="362" y="480" width="12" height="10"/>
-    <rect class="full-e" x="376" y="480" width="12" height="10"/>
-    <rect class="slot-e" x="390" y="480" width="12" height="10"/>
-    <rect class="full-e" x="404" y="480" width="12" height="10"/>
-    <rect class="full-e" x="418" y="480" width="12" height="10"/>
-    <rect class="slot-e" x="432" y="480" width="12" height="10"/>
-    <rect class="full-e" x="446" y="480" width="12" height="10"/>
+    <rect class="full-e" x="352" y="475" width="11" height="9"/>
+    <rect class="full-e" x="365" y="475" width="11" height="9"/>
+    <rect class="slot-e" x="378" y="475" width="11" height="9"/>
+    <rect class="full-e" x="391" y="475" width="11" height="9"/>
+    <rect class="slot-e" x="404" y="475" width="11" height="9"/>
+    <rect class="full-e" x="417" y="475" width="11" height="9"/>
   </g>
 
   <rect class="box" x="560" y="452" width="80" height="48"/>
@@ -143,25 +148,31 @@
   <path class="wire" d="M384,184 V222"/>
   <path class="wire" d="M396,184 V222"/>
 
-  <!-- dispatch to ROB, issue queue, LSQ -->
-  <path fill="none" stroke="#111" stroke-width="1" d="M384,288 V318 M396,288 V318 M129,318 H666"/>
+  <!-- dispatch to ROB, issue queue, store queue, load queue -->
+  <path fill="none" stroke="#111" stroke-width="1" d="M384,288 V318 M396,288 V318 M129,318 H721"/>
   <path class="wire" d="M129,318 V346"/>
   <path class="wire" d="M141,318 V346"/>
   <path class="wire" d="M384,318 V346"/>
   <path class="wire" d="M396,318 V346"/>
-  <path class="wire" d="M654,318 V346"/>
-  <path class="wire" d="M666,318 V346"/>
+  <path class="wire" d="M599,318 V346"/>
+  <path class="wire" d="M611,318 V346"/>
+  <path class="wire" d="M709,318 V346"/>
+  <path class="wire" d="M721,318 V346"/>
 
   <!-- issue, register read, execute -->
   <path class="wire" d="M390,412 V450"/>
-  <path class="wire" d="M308,500 V538"/>
-  <path class="wire" d="M364,500 V538"/>
-  <path class="wire" d="M418,500 V538"/>
-  <path class="wire" d="M470,500 V538"/>
-  <path class="wire" d="M490,476 H530 V380 H558"/>
+  <path fill="none" stroke="#111" stroke-width="1" d="M390,492 V514 M308,514 H470"/>
+  <path class="wire" d="M308,514 V538"/>
+  <path class="wire" d="M364,514 V538"/>
+  <path class="wire" d="M418,514 V538"/>
+  <path class="wire" d="M470,514 V538"/>
+  <path class="wire" d="M450,472 H530 V380 H558"/>
+  <path class="wire" d="M530,424 H700 V414"/>
 
-  <!-- memory side of the LSQ -->
-  <path class="wire both" d="M600,414 V450"/>
+  <!-- memory side: stores write the D-cache, loads read it; forwarding store -> load -->
+  <path class="wire" d="M600,414 V450"/>
+  <path class="wire both" d="M735,414 V440 H630 V450"/>
+  <path class="wire" d="M652,380 H668"/>
   <path class="wire both" d="M642,476 H678"/>
 
   <!-- results onto the CDB, CDB to the ROB -->
@@ -173,9 +184,9 @@
   <path class="wire" d="M135,628 V554"/>
 
   <!-- commit (green): free old register, release stores -->
-  <path class="commit" d="M158,348 V282 H288"/>
-  <path class="commit" d="M172,348 V268 H288"/>
-  <path class="commit" d="M190,436 H545 V400 H558"/>
+  <path class="commit" d="M158,348 V282 H283"/>
+  <path class="commit" d="M172,348 V268 H283"/>
+  <path class="commit" d="M190,436 H545 V400 H553"/>
 
   <!-- branch recovery (red) -->
   <path class="flush" d="M282,566 H15 V20 H390 V38"/>
@@ -185,7 +196,7 @@
   <g transform="translate(70,682)">
     <path class="wire"   d="M0,0 H34"/>
     <text class="legend" x="42" y="4">data flow</text>
-    <path class="commit" d="M140,0 H174"/>
+    <path class="commit" d="M140,0 H167"/>
     <text class="legend" x="182" y="4">commit</text>
     <path class="flush"  d="M265,0 H299"/>
     <text class="legend" x="307" y="4">branch misprediction recovery</text>
