@@ -214,7 +214,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--only", nargs="+", help="modules to run (default: all)")
+    ap.add_argument("--verilog", metavar="FILE", help="only write the RTL as Verilog 2005 (for make pnr)")
     a = ap.parse_args()
+    if a.verilog:
+        pathlib.Path(a.verilog).parent.mkdir(parents=True, exist_ok=True)
+        convert(pathlib.Path(a.verilog))
+        return
 
     OUT.mkdir(parents=True, exist_ok=True)
     src = OUT / "rtl.v"

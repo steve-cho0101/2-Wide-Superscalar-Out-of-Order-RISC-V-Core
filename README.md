@@ -43,7 +43,7 @@ Details: [docs/spec.md](docs/spec.md). Decisions: [docs/design-log.md](docs/desi
 
 The 2-wide core with TAGE, without caches, through OpenROAD-flow-scripts
 (Yosys, OpenROAD, KLayout) on the open Nangate 45 nm library, with a 10 ns clock
-target and 40% cell density:
+target and 40% cell density (`make pnr`, config in [pnr/](pnr/)):
 
 | Result | Value |
 |---|---|
@@ -88,13 +88,15 @@ scripts/
   run_random.py      runs a range of random programs (make random)
   perf_table.py      IPC and stall tables over programs, latencies, predictors
   synth.py           Yosys synthesis: cells, SRAM bits, longest path per block
+  pnr_report.py      OpenROAD results (make pnr)
   bin2hex.py         program image for $readmemh
+pnr/                 OpenROAD-flow-scripts config and clock constraint
 docs/                spec, design log, ISA reference, block diagram
 ```
 
 ## Running
 
-Requires Verilator 5, a RISC-V GCC (`riscv64-unknown-elf-gcc`) and Python 3; `make synth` also needs Yosys and sv2v (`brew install yosys sv2v`).
+Requires Verilator 5, a RISC-V GCC (`riscv64-unknown-elf-gcc`) and Python 3; `make synth` also needs Yosys and sv2v (`brew install yosys sv2v`); `make pnr` needs sv2v and Docker.
 
 ```sh
 make lint               # lint the RTL
@@ -109,6 +111,7 @@ make random N=100       # 100 random programs vs. the reference model
 make unit  UNIT=alu     # unit test
 make perf               # IPC and stall tables (WIDTH=1 for 1-wide)
 make synth              # Yosys: cells and longest path per block (needs yosys, sv2v)
+make pnr                # OpenROAD place and route: area, clock, GDSII (Docker, ~40 min)
 ```
 
 Each run ends with the performance counters (see

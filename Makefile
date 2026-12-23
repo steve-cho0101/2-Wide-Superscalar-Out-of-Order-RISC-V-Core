@@ -19,6 +19,8 @@
 #   make unit UNIT=alu        run tb/unit/alu_tb.sv
 #   make synth                Yosys: cells, SRAM bits and longest path per block
 #                             (scripts/synth.py; needs yosys and sv2v)
+#   make pnr                  OpenROAD place and route, Nangate 45 nm: area,
+#                             clock, GDSII (pnr/; needs sv2v and Docker; ~40 min)
 #   make clean
 
 TEST       ?= smoke
@@ -43,6 +45,8 @@ OBJCOPY := $(RISCV_PREFIX)objcopy
 OBJDUMP := $(RISCV_PREFIX)objdump
 PYTHON  ?= python3
 VERILATOR ?= verilator
+# OpenROAD-flow-scripts image (pinned: the results in the README come from it)
+PNR_IMAGE ?= openroad/orfs@sha256:60412864ad8263fdcb9a8e94458be1feee635479593f21f462f13b97b4c2fd34
 
 BUILD := build
 
@@ -58,7 +62,7 @@ TESTS  := $(sort $(basename $(notdir $(wildcard sw/tests/*.S sw/tests/*.c))))
 CFLAGS := -march=rv32im_zicsr -mabi=ilp32 -O2 -nostdlib -nostartfiles -ffreestanding \
           -mno-relax -T sw/common/link.ld
 
-.PHONY: all lint sw sim iss check test random perf unit synth clean
+.PHONY: all lint sw sim iss check test random perf unit synth pnr clean
 .SECONDARY:
 
 all: lint
@@ -144,6 +148,14 @@ perf:
 
 synth:
 	$(PYTHON) scripts/synth.py
+
+# Results in build/pnr (GDSII: results/nangate45/core/base/6_final.gds)
+pnr:
+	$(PYTHON) scripts/synth.py --verilog $(BUILD)/pnr/rtl.v
+	docker run --rm --platform linux/amd64 -v $(CURDIR):/work $(PNR_IMAGE) bash -c \
+	  'cd /OpenROAD-flow-scripts/flow && source ../env.sh > /dev/null && \
+	   make DESIGN_CONFIG=/work/pnr/config.mk WORK_HOME=/work/$(BUILD)/pnr'
+	$(PYTHON) scripts/pnr_report.py
 
 clean:
 	rm -rf $(BUILD) wave.vcd
