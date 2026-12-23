@@ -118,8 +118,11 @@
     <rect class="full-e" x="417" y="475" width="11" height="9"/>
   </g>
 
-  <rect class="box" x="560" y="452" width="80" height="48"/>
-  <text class="title" x="600" y="481">D-cache</text>
+  <rect class="box" x="580" y="452" width="68" height="48"/>
+  <text class="title" x="614" y="481">D-cache</text>
+
+  <rect class="box mem" x="580" y="530" width="120" height="48"/>
+  <text class="title" x="640" y="559">I/O, uncached</text>
 
   <rect class="box mem" x="680" y="452" width="80" height="48"/>
   <text class="title" x="720" y="481">Memory</text>
@@ -170,10 +173,13 @@
   <path class="wire" d="M530,424 H700 V414"/>
 
   <!-- memory side: stores write the D-cache, loads read it; forwarding store -> load -->
-  <path class="wire" d="M600,414 V450"/>
-  <path class="wire both" d="M735,414 V440 H630 V450"/>
+  <path class="wire" d="M620,414 V450"/>
+  <path class="wire both" d="M735,414 V440 H645 V450"/>
+  <!-- uncached port: stores (acknowledged) and loads bypass the D-cache -->
+  <path class="wire both" d="M566,414 V554 H578"/>
+  <path class="wire both" d="M762,404 H770 V554 H702"/>
   <path class="wire" d="M652,380 H668"/>
-  <path class="wire both" d="M642,476 H678"/>
+  <path class="wire both" d="M650,476 H678"/>
 
   <!-- results onto the CDB, CDB to the ROB -->
   <path class="wire" d="M308,592 V626"/>

@@ -17,7 +17,7 @@ checkpoint recovery, speculative load bypassing and a non-blocking D-cache:
 
 ## Design
 
-![Block diagram of the processor](docs/processor-diagram.svg?v=8)
+![Block diagram of the processor](docs/processor-diagram.svg?v=9)
 
 Instructions are renamed in order, execute out of order when their operands
 are ready, and commit in order (thick lines). A misprediction (dashed lines)
