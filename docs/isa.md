@@ -102,9 +102,7 @@ Address for both: `addr = (a + imm) & 0xFFFFFFFF`, with `imm_i` for loads and `i
 | `sh`  | S | `0x23` | 1 | `M16[addr] = b & 0xFFFF` |
 | `sw`  | S | `0x23` | 2 | `M32[addr] = b` |
 
-Stores write no register. In `iss.py`, set `mem_write = (addr, value)` so the store
-appears in the trace, and call `self.store(...)`, which also ends the program on a
-store to `TOHOST_ADDR`.
+Stores write no register.
 
 Misaligned accesses (a `lw` whose address is not a multiple of 4): GCC never
 generates them for normal code; this core does not need to support them.

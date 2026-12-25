@@ -30,17 +30,17 @@ what was chosen and why, and what came of it. Step numbers refer to the
     it drains the window, which is fine for the few fences a program has.
   - Write acknowledgements on `umem` only: the D-cache is the end of the
     line for cached writes; uncached writes are counted until acknowledged.
-- **Result**: the SoC lost its router and the bridge's MMIO-write rule; the
-  software lost its dependency tricks (sw/common/soc.h). The LSQ grew
-  13,065 → 14,614 cells, 62 → 79 levels (2-wide); core_top 202,032 →
-  204,814 cells, 150 → 153 levels (same path, LSQ → arbiter → IQ → PRF →
-  ALU). Existing programs:
-  same cycles. Tests: `io_order.S` and `gen_random.py --io`
-  (`rtl/soc/uc_dev.sv`: COUNT counts reads, SNAP copies an uncached RAM word,
-  and I/O writes pass slower RAM writes). 590 random programs pass in six
-  configurations. Without the I/O-load rule, or without the FENCE rule, 20
-  of 20 fail; `io_order` fails without the head rule (exit 1) and without its
-  fence instruction (exit 2).
+- **Result**: the SoC lost its router and the bridge's MMIO-write rule, and
+  its software lost the dependency tricks (sw/common/soc.h). Existing
+  programs run in the same cycles.
+  - Cost (2-wide): LSQ 13,065 → 14,614 cells, 62 → 79 levels; core_top
+    202,032 → 204,814 cells, 150 → 153 levels (same path).
+  - Tests: `io_order.S` and `gen_random.py --io`, on `rtl/soc/uc_dev.sv`
+    (COUNT counts reads, SNAP copies an uncached RAM word, I/O writes pass
+    slower RAM writes). 590 random programs pass in six configurations.
+  - Without the I/O-load rule or the FENCE rule, 20 of 20 random programs
+    fail; `io_order` fails without the head rule (exit 1) or its fence
+    (exit 2).
 
 ---
 

@@ -92,21 +92,18 @@ does.
 What a system around the core (memory-mapped devices, accelerators, DMA)
 must allow for:
 
-- **Stores** go to memory only after they commit, so they are never on a
-  wrong path. The LSQ counts a store as sent once its request is accepted;
-  on `umem` the system must acknowledge it (`umem_wack`) once it has taken
-  effect, and FENCE waits for that.
+- **Stores** go to memory only after they commit, so never down a wrong
+  path. On `umem` the system acknowledges each one (`umem_wack`) once it has
+  taken effect; FENCE waits for that.
 - **Loads** to RAM and uncached memory are speculative: they can run before
   older branches resolve and before older stores' addresses are known, and
-  may run again after a flush. **I/O loads** are not: they go only from the
-  ROB head, after every older store has left, so device registers may have
-  read side effects.
-- **FENCE** orders everything: it dispatches only with the ROB empty, no
-  store waiting and no uncached write unacknowledged. FENCE.I is illegal:
-  there is no way to synchronize instruction fetch with stores.
-- **Cacheable range**: only addresses below `RAM_BYTES` (64 KiB) go to the
-  D-cache; the core sends the rest to `umem`. Instruction fetch is from
-  RAM only (the I-cache answers 0 above it).
+  may run again after a flush. I/O loads are not (see
+  [Memory ordering](#memory-ordering)), so device registers may have read
+  side effects.
+- **FENCE** orders everything (see [Memory ordering](#memory-ordering)).
+  FENCE.I is illegal: there is no way to synchronize instruction fetch with
+  stores.
+- **Instruction fetch** is from RAM only (the I-cache answers 0 above it).
 - **No interrupts, exceptions or CSRs.**
 
 ## Caches
@@ -439,8 +436,6 @@ What this shows:
 14. Rename and dispatch `WIDTH` per cycle
 15. Fetch and decode `WIDTH` per cycle
 16. Measure 1-wide vs 2-wide; 2 becomes the default
-
-Every superscalar step (12–16) kept `WIDTH=1` identical to the cycle.
 
 ## Possible extensions
 

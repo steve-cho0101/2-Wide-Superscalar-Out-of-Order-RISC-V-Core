@@ -4,7 +4,3 @@ __pycache__/
 # Build output
 build/
 *.vcd
-*.fst
-
-# Yosys
-synth/out/
